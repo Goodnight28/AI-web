@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Fake ufw for tests: rules live in $T/ufw.rules as "to|iface|from|comment".
+echo "ufw $*" >> "$T/calls.log"
+RULES="$T/ufw.rules"
+touch "$RULES"
+print() {
+  local numbered=$1 n=0 to iface from comment on
+  echo "Status: active"; echo
+  echo "     To                         Action      From"
+  echo "     --                         ------      ----"
+  while IFS='|' read -r to iface from comment; do
+    n=$((n + 1))
+    on=""; [[ $iface != - ]] && on=" on $iface"
+    if [[ $numbered == 1 ]]; then
+      printf '[%2d] %-26s ALLOW IN    %-26s # %s\n' "$n" "$to$on" "$from" "$comment"
+    else
+      printf '%-26s ALLOW       %-26s # %s\n' "$to$on" "$from" "$comment"
+    fi
+  done < "$RULES"
+}
+add() { grep -qxF "$1" "$RULES" || echo "$1" >> "$RULES"; }
+case "$*" in
+  "status") print 0 ;;
+  "status numbered") print 1 ;;
+  "--force delete "*)
+    [[ -e "$T/ufw.nodelete" ]] && { echo "ERROR: Could not delete" >&2; exit 1; }
+    sed -i "${3}d" "$RULES" ;;
+  allow\ from\ *\ to\ any\ port\ *\ proto\ tcp\ comment\ *)
+    add "$7/tcp|-|$3|${11}" ;;
+  allow\ in\ on\ *\ to\ any\ port\ *\ proto\ tcp\ comment\ *)
+    add "$8/tcp|$4|Anywhere|${12}"
+    add "$8/tcp (v6)|$4|Anywhere (v6)|${12}" ;;
+  delete\ allow\ from\ *\ to\ any\ port\ *\ proto\ tcp)
+    grep -v "^$8/tcp|-|$4|" "$RULES" > "$RULES.tmp"; mv "$RULES.tmp" "$RULES" ;;
+  *) echo "fake ufw: unsupported: $*" >&2; exit 2 ;;
+esac

@@ -1,0 +1,173 @@
+import { useEffect, useRef, useState } from 'react';
+import { useStore } from '../lib/store';
+import { chatEngine, compact, money, shortPath } from '../lib/format';
+import { copyWithToast } from '../lib/markdown';
+import { toast } from '../lib/toast';
+import { filesUrl } from '../lib/files';
+import { navigate } from '../lib/router';
+import { openTerminal } from '../lib/terminals';
+import { ScrollingTitle } from './ScrollingTitle';
+import type { RunnerState, SessionItem } from '../lib/types';
+import { IconArchive, IconClaude, IconCopy, IconEdit, IconFolder, IconMenu, IconMore, IconOpenAI, IconTerminal, IconUnarchive } from './icons';
+
+interface Props {
+  id: string;
+  onMenu: () => void;
+  session?: SessionItem;
+  onArchive: (archived: boolean) => void;
+  onRename: (title: string) => Promise<void>;
+  runner: RunnerState | null;
+}
+
+export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }: Props) {
+  const home = useStore((s) => s.bootstrap?.home);
+  const names = useStore((s) => s.projectNames);
+  const [editing, setEditing] = useState(false);
+  const [title, setTitle] = useState('');
+  const [menu, setMenu] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!menu) return;
+    const close = (e: MouseEvent) => {
+      if (!menuRef.current?.contains(e.target as Node)) setMenu(false);
+    };
+    document.addEventListener('mousedown', close);
+    return () => document.removeEventListener('mousedown', close);
+  }, [menu]);
+
+  const codex = chatEngine(runner) === 'codex' || chatEngine(session) === 'codex';
+  const cost = session?.cost ?? runner?.lastResult?.costUsd ?? null;
+
+  async function saveTitle() {
+    const t = title.trim();
+    setEditing(false);
+    if (t && t !== session?.title) {
+      try {
+        await onRename(t);
+      } catch (err) {
+        toast((err as Error).message, 'error');
+      }
+    }
+  }
+
+  return (
+    <header className="chat-header">
+      <div className="chat-header-main">
+        <button className="icon-btn only-mobile" onClick={onMenu} aria-label="Меню">
+          <IconMenu />
+        </button>
+        <span className={`session-engine ${codex ? 'codex' : 'claude'}`} role="img" aria-label={codex ? 'Codex' : 'Claude'} title={codex ? 'Чат Codex' : 'Чат Claude'}>
+          {codex ? <IconOpenAI size={32} /> : <IconClaude size={32} />}
+        </span>
+        <div className="chat-title-wrap">
+          {editing ? (
+            <input
+              className="title-input"
+              autoFocus
+              value={title}
+              onChange={(e) => setTitle(e.target.value)}
+              onBlur={saveTitle}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') void saveTitle();
+                if (e.key === 'Escape') setEditing(false);
+              }}
+            />
+          ) : (
+            <h2
+              className="chat-title"
+              title="Нажмите, чтобы переименовать"
+              onClick={() => {
+                setTitle(session?.title || '');
+                setEditing(true);
+              }}
+            >
+              <ScrollingTitle text={session?.title || 'Новый чат'} />
+            </h2>
+          )}
+          <div className="chat-sub">
+            <span className="ellipsis" title={session?.cwd || runner?.cwd || ''}>{names[session?.cwd || runner?.cwd || ''] || shortPath(session?.cwd || runner?.cwd, home)}</span>
+            {session?.live && (
+              <span className="badge" title="Открыт в терминале">
+                <IconTerminal size={11} /> терминал
+              </span>
+            )}
+            {session?.archived && <span className="badge">архив</span>}
+          </div>
+        </div>
+        <div className="header-stats" title={session ? `Вход: ${compact(session.tokens.input)} · Выход: ${compact(session.tokens.output)} · Кеш чтение: ${compact(session.tokens.cacheRead)} · Кеш запись: ${compact(session.tokens.cacheWrite)}` : ''}>
+          <span className="stat">{cost !== null ? money(cost) : ''}</span>
+        </div>
+        <div className="menu-wrap" ref={menuRef}>
+          <button className="icon-btn" onClick={() => setMenu(!menu)} aria-label="Ещё" aria-expanded={menu}>
+            <IconMore />
+          </button>
+          {menu && (
+            <div className="menu" role="menu">
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setMenu(false);
+                  setTitle(session?.title || '');
+                  setEditing(true);
+                }}
+              >
+                <IconEdit size={14} /> Переименовать
+              </button>
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setMenu(false);
+                  onArchive(!session?.archived);
+                }}
+              >
+                {session?.archived ? <IconUnarchive size={14} /> : <IconArchive size={14} />}
+                {session?.archived ? 'Вернуть из архива' : 'В архив'}
+              </button>
+              {!codex && (
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    setMenu(false);
+                    copyWithToast(`cd ${session?.cwd || '~'} && claude --resume ${id}`, 'Команда скопирована');
+                  }}
+                >
+                  <IconTerminal size={14} /> Продолжить в терминале
+                </button>
+              )}
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setMenu(false);
+                  void openTerminal(session?.cwd || runner?.cwd || undefined);
+                }}
+              >
+                <IconTerminal size={14} /> Терминал в папке чата
+              </button>
+              {(session?.cwd || runner?.cwd) && (
+                <button
+                  role="menuitem"
+                  onClick={() => {
+                    setMenu(false);
+                    navigate(filesUrl((session?.cwd || runner?.cwd)!));
+                  }}
+                >
+                  <IconFolder size={14} /> Файлы в папке чата
+                </button>
+              )}
+              <button
+                role="menuitem"
+                onClick={() => {
+                  setMenu(false);
+                  copyWithToast(id, 'ID скопирован');
+                }}
+              >
+                <IconCopy size={14} /> Скопировать ID
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+    </header>
+  );
+}

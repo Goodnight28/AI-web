@@ -1,0 +1,121 @@
+import { STATE_FILE, readJson, writeJsonSync } from './config.ts';
+import type { Engine } from './engine.ts';
+
+/** Valid values depend on the model and engine; routes check them against the model's list. */
+export type EffortLevel = string;
+export type PermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan' | 'dontAsk' | 'auto';
+
+export interface SessionSettings {
+  model?: string;
+  effort?: EffortLevel;
+  permissionMode?: PermissionMode;
+  /** fast mode (faster output, billed as extra usage) */
+  fast?: boolean;
+  engine?: Engine;
+}
+
+export interface WebSession {
+  id: string;
+  createdAt: number;
+  lastSeenAt: number;
+  ip: string;
+  userAgent: string;
+}
+
+export type Repeat = 'once' | 'daily' | 'weekly';
+
+/** A prompt that starts a new chat on a schedule. Times are wall clock in `tz`, the browser's zone when it was saved. */
+export interface ScheduledTask {
+  id: string;
+  name: string;
+  cwd: string;
+  prompt: string;
+  settings: SessionSettings;
+  repeat: Repeat;
+  /** 'HH:MM' */
+  time: string;
+  /** 'YYYY-MM-DD', for a one-off */
+  date?: string;
+  /** weekdays for 'weekly', 0 = Sunday */
+  days?: number[];
+  tz: string;
+  enabled: boolean;
+  createdAt: number;
+  /** absent while disabled; in the past after downtime, then it runs at once */
+  nextRunAt?: number;
+  lastRun?: { at: number; chatId?: string; error?: string };
+}
+
+export interface SidebarOrder {
+  groups: string[];
+  chats: Record<string, string[]>;
+}
+
+export interface AppState {
+  archived: Record<string, number>;
+  sessionSettings: Record<string, SessionSettings>;
+  /** keyed by sha256(cookie token) */
+  webSessions: Record<string, WebSession>;
+  knownIps: string[];
+  totpLastStep: number;
+  defaults: SessionSettings & { cwd?: string };
+  /** Last Codex choices, kept separate from Claude's defaults. */
+  codexDefaults?: SessionSettings;
+  /** custom names for project groups in the sidebar, by working directory */
+  projectNames: Record<string, string>;
+  /** the user's sidebar order: groups by working directory ('' = no folder), chat ids per group. Anything missing goes on top. */
+  sidebarOrder?: SidebarOrder;
+  /** Telegram chat bot (`bot` = its id): topic per chat, when writing was unlocked with a 2FA code, polling offset */
+  chatBot: { bot: string; topics: Record<string, number>; unlockedAt: number; offset: number };
+  schedules: ScheduledTask[];
+  /** chats run by a non-Claude engine, by chat id; absent = Claude */
+  engines: Record<string, Engine>;
+  /** the time zone of the browser that last opened the app: `claude-web schedule` times go by it */
+  browserZone?: string;
+}
+
+const EMPTY: AppState = {
+  archived: {},
+  sessionSettings: {},
+  webSessions: {},
+  knownIps: [],
+  totpLastStep: 0,
+  defaults: {},
+  projectNames: {},
+  chatBot: { bot: '', topics: {}, unlockedAt: 0, offset: 0 },
+  schedules: [],
+  engines: {},
+};
+
+class StateStore {
+  data: AppState;
+  private timer: NodeJS.Timeout | null = null;
+
+  constructor() {
+    this.data = { ...EMPTY, ...readJson<Partial<AppState>>(STATE_FILE, {}) };
+  }
+
+  /** Debounced. Writes are synchronous so an older snapshot can never land after a newer one. */
+  save() {
+    if (this.timer) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      try {
+        writeJsonSync(STATE_FILE, this.data);
+      } catch (err) {
+        console.error('state save failed', err);
+      }
+    }, 250);
+  }
+
+  /** For security-relevant changes (TOTP step, revocations) that must not be lost on crash. */
+  saveNow() {
+    if (this.timer) {
+      clearTimeout(this.timer);
+      this.timer = null;
+    }
+    writeJsonSync(STATE_FILE, this.data);
+  }
+}
+
+export const state = new StateStore();

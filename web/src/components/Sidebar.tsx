@@ -1,0 +1,852 @@
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { flushSync } from 'react-dom';
+import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
+import { api } from '../lib/api';
+import { arrangeSessions, groupKey, moveKey, type DropTarget } from '../lib/order';
+import { getState, patchSession, saveSidebarOrder, useStore } from '../lib/store';
+import { closeTerminal, openTerminal, renameTerminal, terminalTitle } from '../lib/terminals';
+import { navigate, useRoute } from '../lib/router';
+import { handoff, toast } from '../lib/toast';
+import { baseName, money, relTime, shortPath } from '../lib/format';
+import type { Activity, SessionItem, TerminalItem } from '../lib/types';
+import {
+  IconArchive,
+  IconChevron,
+  IconClock,
+  IconClaude,
+  IconEdit,
+  IconFolder,
+  IconPlus,
+  IconOpenAI,
+  IconPenWrite,
+  IconReset,
+  IconSearch,
+  IconSettings,
+  IconTerminal,
+  IconUnarchive,
+  IconX,
+} from './icons';
+import { AccessMenu } from './AccessMenu';
+import { RateLimitMini } from './RateLimits';
+import { cancelDrag, dragByMouse, dragByTouch, dragPointer, holdScrollWhileDragging, setDragHost, snapToHeld, useDragView, type DragItem } from './rowDrag';
+import { SystemMini } from './SystemPage';
+import { ScrollingTitle } from './ScrollingTitle';
+
+const COLLAPSED_KEY = 'cw:collapsed-groups';
+const TERMINALS_COLLAPSED_KEY = 'cw:terminals-collapsed';
+const PROJECT_CHAT_LIMIT = 4;
+
+/** `index`: position among the groups shown, or among the chats shown in the group, for dragging. */
+type ListRow =
+  | { type: 'group'; cwd: string; name: string; count: number; collapsed: boolean; custom: boolean; index: number }
+  | { type: 'more'; cwd: string; expanded: boolean }
+  | { type: 'session'; s: SessionItem; index: number; markArchived: boolean };
+
+function readCollapsed(): Set<string> {
+  try {
+    return new Set(JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '[]'));
+  } catch {
+    return new Set();
+  }
+}
+
+/** Inline text editor: Enter saves, Escape or blur-without-change cancels. */
+function InlineEdit({ value, onSave, onDone, placeholder }: { value: string; onSave: (v: string) => void; onDone: () => void; placeholder?: string }) {
+  const [v, setV] = useState(value);
+  const finish = (save: boolean) => {
+    if (save && v.trim() !== value) onSave(v.trim());
+    onDone();
+  };
+  return (
+    <input
+      className="inline-edit"
+      autoFocus
+      value={v}
+      placeholder={placeholder}
+      onChange={(e) => setV(e.target.value)}
+      onClick={(e) => e.stopPropagation()}
+      onFocus={(e) => e.target.select()}
+      onBlur={() => finish(true)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') finish(true);
+        if (e.key === 'Escape') finish(false);
+        e.stopPropagation();
+      }}
+    />
+  );
+}
+
+// ---------- touch: swipe a row left (or long-press it) to reveal its actions ----------
+
+const touchUI = typeof matchMedia !== 'undefined' && matchMedia('(hover: none)').matches;
+const SWIPE_W = 160;
+/** Only one row is swiped open at a time. */
+let openRowId: string | null = null;
+const openRowSubs = new Set<() => void>();
+function setOpenRow(id: string | null) {
+  if (openRowId === id) return;
+  openRowId = id;
+  openRowSubs.forEach((f) => f());
+}
+const subscribeOpenRow = (f: () => void) => {
+  openRowSubs.add(f);
+  return () => openRowSubs.delete(f);
+};
+if (touchUI) {
+  // A tap anywhere outside the open row closes it.
+  document.addEventListener(
+    'touchstart',
+    (e) => {
+      if (openRowId && !(e.target as Element).closest?.('.session-swipe.open')) setOpenRow(null);
+    },
+    { passive: true },
+  );
+}
+
+/**
+ * Swipe/long-press state of one row; `id` must be unique across every swipeable list.
+ * With `reorder`, a long press picks the row up to drag it; let go without moving and its actions open.
+ */
+function useSwipe(id: string, enabled: boolean, reorder?: DragItem) {
+  const open = useSyncExternalStore(subscribeOpenRow, () => openRowId === id);
+  const [drag, setDrag] = useState<number | null>(null);
+  const dragRef = useRef<number | null>(null);
+  const gesture = useRef<{
+    x: number;
+    y: number;
+    lastY: number;
+    row: HTMLElement;
+    target: EventTarget;
+    axis?: 'x' | 'y';
+    long?: boolean;
+    lifted?: boolean;
+    timer?: number;
+  } | null>(null);
+  /** Until when a click is the tail of a swipe or long-press. A swipe usually fires no click at all, so a flag would linger. */
+  const swallowUntil = useRef(0);
+
+  const moveTo = (v: number | null) => {
+    dragRef.current = v;
+    setDrag(v);
+  };
+
+  const handlers =
+    touchUI && enabled
+      ? {
+          onTouchStart: (e: React.TouchEvent) => {
+            const p = e.touches[0];
+            const g: NonNullable<typeof gesture.current> = { x: p.clientX, y: p.clientY, lastY: p.clientY, row: e.currentTarget as HTMLElement, target: e.target };
+            g.timer = window.setTimeout(() => {
+              if (gesture.current !== g || g.axis) return;
+              g.long = true;
+              navigator.vibrate?.(10);
+              const lifted =
+                reorder &&
+                dragByTouch(reorder, g.row, g.target, g.lastY, (moved) => {
+                  swallowUntil.current = Date.now() + 400;
+                  if (!moved) setOpenRow(id);
+                });
+              if (lifted) g.lifted = true;
+              setOpenRow(lifted ? null : id);
+            }, 500);
+            gesture.current = g;
+          },
+          onTouchMove: (e: React.TouchEvent) => {
+            const g = gesture.current;
+            // A picked-up row is followed by the drag itself.
+            if (!g || g.lifted) return;
+            const p = e.touches[0];
+            g.lastY = p.clientY;
+            const dx = p.clientX - g.x;
+            const dy = p.clientY - g.y;
+            if (!g.axis && (Math.abs(dx) > 8 || Math.abs(dy) > 8)) {
+              g.axis = Math.abs(dx) > Math.abs(dy) ? 'x' : 'y';
+              clearTimeout(g.timer);
+            }
+            if (g.axis === 'x') moveTo(Math.max(-SWIPE_W - 24, Math.min(0, (open ? -SWIPE_W : 0) + dx)));
+          },
+          onTouchEnd: () => {
+            const g = gesture.current;
+            gesture.current = null;
+            if (!g || g.lifted) return;
+            clearTimeout(g.timer);
+            if (g.axis === 'x') {
+              const d = dragRef.current ?? 0;
+              setOpenRow(d < -SWIPE_W / 2 ? id : openRowId === id ? null : openRowId);
+            }
+            if (g.axis === 'x' || g.long) swallowUntil.current = Date.now() + 400;
+            moveTo(null);
+          },
+          onTouchCancel: () => {
+            const g = gesture.current;
+            gesture.current = null;
+            if (!g || g.lifted) return;
+            clearTimeout(g.timer);
+            moveTo(null);
+          },
+        }
+      : {};
+
+  const offset = drag ?? (open ? -SWIPE_W : 0);
+  return {
+    open,
+    swiping: drag !== null,
+    offset,
+    handlers,
+    style: offset ? { transform: `translateX(${offset}px)` } : undefined,
+    /** True when the tap ended a swipe or closed the open row, so it must not open the row. */
+    consumeClick() {
+      if (Date.now() < swallowUntil.current) return true;
+      if (open) {
+        setOpenRow(null);
+        return true;
+      }
+      return false;
+    },
+  };
+}
+
+/** The buttons a swiped row slides over: two of them, SWIPE_W wide together. `inline` for one-line rows. */
+function SwipeActions({ open, offset, inline, children }: { open: boolean; offset: number; inline?: boolean; children: React.ReactNode }) {
+  if (!touchUI) return null;
+  // Clipped to the strip the row has uncovered (plus its rounded corner), so they never show through the row
+  // and slide away together with it when it closes.
+  const shown = Math.min(SWIPE_W, -offset + Math.min(8, -offset));
+  return (
+    <div className={`swipe-actions${inline ? ' inline' : ''}`} aria-hidden={!open} style={{ clipPath: `inset(0 0 0 calc(100% - ${shown}px))` }}>
+      {children}
+    </div>
+  );
+}
+
+const SessionRow = memo(function SessionRow({
+  s,
+  index,
+  active,
+  act,
+  held,
+  markArchived,
+}: {
+  s: SessionItem;
+  index: number;
+  active: boolean;
+  act?: Activity[string];
+  held: boolean;
+  /** search results mix both tabs */
+  markArchived: boolean;
+}) {
+  const [editing, setEditing] = useState(false);
+  const group = groupKey(s);
+  const reorder = useMemo((): DragItem => ({ kind: 'chat', key: s.id, group }), [s.id, group]);
+  const swipe = useSwipe(s.id, !editing, reorder);
+  const open = swipe.open;
+  const running = act && (act.status === 'running' || act.status === 'starting');
+  const waiting = act && (act.status === 'requires_action' || act.pending > 0);
+
+  async function rename(title: string) {
+    if (!title) return;
+    try {
+      await api.post(`/api/sessions/${s.id}/rename`, { title });
+      patchSession(s.id, { title });
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    }
+  }
+
+  async function archive() {
+    try {
+      await api.post(`/api/sessions/${s.id}/archive`, { archived: !s.archived });
+      patchSession(s.id, { archived: !s.archived });
+      toast(s.archived ? 'Чат возвращён из архива' : 'Чат в архиве', 'ok');
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    }
+  }
+
+  function onClick() {
+    if (!swipe.consumeClick() && !editing) navigate(`/s/${s.id}`);
+  }
+
+  return (
+    <div
+      className={`session-swipe${open ? ' open' : ''}${swipe.swiping ? ' swiping' : ''}${held ? ' drag-source' : ''}`}
+      data-drag-kind="chat"
+      data-drag-key={s.id}
+      data-drag-group={group}
+      data-drag-index={index}
+    >
+      <SwipeActions open={open} offset={swipe.offset}>
+        <button
+          className="swipe-btn rename"
+          tabIndex={open ? 0 : -1}
+          onClick={() => {
+            setOpenRow(null);
+            setEditing(true);
+          }}
+        >
+          <IconEdit size={17} />
+          Имя
+        </button>
+        <button
+          className="swipe-btn archive"
+          tabIndex={open ? 0 : -1}
+          onClick={() => {
+            setOpenRow(null);
+            void archive();
+          }}
+        >
+          {s.archived ? <IconUnarchive size={17} /> : <IconArchive size={17} />}
+          {s.archived ? 'Вернуть' : 'В архив'}
+        </button>
+      </SwipeActions>
+      <div
+        className={`session-row${active ? ' active' : ''}${swipe.swiping ? ' dragging' : ''}`}
+        style={swipe.style}
+        role="button"
+        tabIndex={0}
+        onClick={onClick}
+        onKeyDown={(e) => e.key === 'Enter' && !editing && navigate(`/s/${s.id}`)}
+        onPointerDown={(e) => !editing && dragByMouse(e, reorder)}
+        {...swipe.handlers}
+      >
+        <div className="session-title">
+          {waiting && <span className="dot dot-warn" title="Ждёт вашего ответа" />}
+          {s.live && <IconTerminal size={13} className="live-icon" aria-label="Открыт в терминале" />}
+          <span className={`session-engine ${s.engine === 'codex' ? 'codex' : 'claude'}`} role="img" aria-label={s.engine === 'codex' ? 'Codex' : 'Claude'} title={s.engine === 'codex' ? 'Чат Codex' : 'Чат Claude'}>
+            {s.engine === 'codex' ? <IconOpenAI size={14} /> : <IconClaude size={14} />}
+          </span>
+          {markArchived && <IconArchive size={13} className="archived-icon" aria-label="В архиве" />}
+          {editing ? (
+            <InlineEdit value={s.title} onSave={(t) => void rename(t)} onDone={() => setEditing(false)} />
+          ) : (
+            <ScrollingTitle text={s.title} />
+          )}
+        </div>
+        {!editing && (
+          <div className="session-meta">
+            {running && !waiting ? (
+              <span className="session-typing">
+                <IconPenWrite size={12} className="session-typing-icon" />
+                <span>Печатает <span className="session-typing-dots" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span></span>
+              </span>
+            ) : (
+              <span>{relTime(s.updatedAt)}</span>
+            )}
+            <span className="session-cost">{s.cost ? money(s.cost) : ''}</span>
+          </div>
+        )}
+        {!editing && (
+          <div className="row-actions">
+            <button
+              className="icon-btn tiny"
+              title="Переименовать"
+              aria-label="Переименовать"
+              onClick={(e) => {
+                e.stopPropagation();
+                setEditing(true);
+              }}
+            >
+              <IconEdit size={13} />
+            </button>
+            <button
+              className="icon-btn tiny"
+              title={s.archived ? 'Вернуть из архива' : 'В архив'}
+              aria-label={s.archived ? 'Вернуть из архива' : 'В архив'}
+              onClick={(e) => {
+                e.stopPropagation();
+                void archive();
+              }}
+            >
+              {s.archived ? <IconUnarchive size={13} /> : <IconArchive size={13} />}
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
+/** Touch: a long press on a group header picks it up to drag. */
+function useHoldToDrag(item: DragItem, enabled: boolean) {
+  const hold = useRef<{ x: number; y: number; lastY: number; timer: number } | null>(null);
+  const swallowUntil = useRef(0);
+  const release = () => {
+    if (hold.current) clearTimeout(hold.current.timer);
+    hold.current = null;
+  };
+  const handlers =
+    touchUI && enabled
+      ? {
+          onTouchStart: (e: React.TouchEvent) => {
+            if ((e.target as Element).closest('button, input')) return;
+            const p = e.touches[0];
+            const row = e.currentTarget as HTMLElement;
+            const target = e.target;
+            const h = { x: p.clientX, y: p.clientY, lastY: p.clientY, timer: 0 };
+            h.timer = window.setTimeout(() => {
+              if (hold.current !== h) return;
+              hold.current = null;
+              if (dragByTouch(item, row, target, h.lastY, () => (swallowUntil.current = Date.now() + 400))) navigator.vibrate?.(10);
+            }, 500);
+            hold.current = h;
+          },
+          onTouchMove: (e: React.TouchEvent) => {
+            const h = hold.current;
+            if (!h) return;
+            const p = e.touches[0];
+            h.lastY = p.clientY;
+            if (Math.abs(p.clientX - h.x) > 8 || Math.abs(p.clientY - h.y) > 8) {
+              clearTimeout(h.timer);
+              hold.current = null;
+            }
+          },
+          onTouchEnd: release,
+          onTouchCancel: release,
+        }
+      : {};
+  return { handlers, consumeClick: () => Date.now() < swallowUntil.current };
+}
+
+function GroupRow({ row, home, held, onToggle }: { row: Extract<ListRow, { type: 'group' }>; home?: string; held: boolean; onToggle: (cwd: string) => void }) {
+  const [editing, setEditing] = useState(false);
+  const reorder = useMemo((): DragItem => ({ kind: 'group', key: row.cwd }), [row.cwd]);
+  const hold = useHoldToDrag(reorder, !editing);
+
+  async function rename(name: string) {
+    try {
+      // Empty name resets to the folder name.
+      await api.post('/api/projects/name', { cwd: row.cwd, name });
+    } catch (err) {
+      toast((err as Error).message, 'error');
+    }
+  }
+
+  return (
+    <div
+      className={`group-row${row.collapsed ? ' collapsed' : ''}${held ? ' drag-source' : ''}`}
+      role="button"
+      tabIndex={0}
+      data-drag-kind="group"
+      data-drag-key={row.cwd}
+      data-drag-index={row.index}
+      onClick={() => !editing && !hold.consumeClick() && onToggle(row.cwd)}
+      onPointerDown={(e) => !editing && dragByMouse(e, reorder)}
+      title={row.cwd ? shortPath(row.cwd, home) : undefined}
+      {...hold.handlers}
+    >
+      <IconChevron size={11} className="group-chev" />
+      <IconFolder size={13} className="group-icon" />
+      {editing ? (
+        <InlineEdit value={row.custom ? row.name : ''} placeholder={baseName(row.cwd)} onSave={(n) => void rename(n)} onDone={() => setEditing(false)} />
+      ) : (
+        <span className="group-name ellipsis">{row.name}</span>
+      )}
+      {!editing && <span className="group-count">{row.count}</span>}
+      {!editing && row.cwd && (
+        <span className="row-actions">
+          <button
+            className="icon-btn tiny"
+            title="Переименовать группу"
+            aria-label="Переименовать группу"
+            onClick={(e) => {
+              e.stopPropagation();
+              setEditing(true);
+            }}
+          >
+            <IconEdit size={12} />
+          </button>
+          <button
+            className="icon-btn tiny"
+            title="Новый чат в этой папке"
+            aria-label="Новый чат в этой папке"
+            onClick={(e) => {
+              e.stopPropagation();
+              handoff.newChatCwd = row.cwd;
+              navigate('/new');
+            }}
+          >
+            <IconPlus size={13} />
+          </button>
+        </span>
+      )}
+    </div>
+  );
+}
+
+// ---------- terminals: pinned under the chat list ----------
+
+const TerminalRow = memo(function TerminalRow({ t, active, home }: { t: TerminalItem; active: boolean; home?: string }) {
+  const [editing, setEditing] = useState(false);
+  const swipe = useSwipe(`t:${t.id}`, !editing);
+  return (
+    <div className={`session-swipe${swipe.open ? ' open' : ''}${swipe.swiping ? ' swiping' : ''}`}>
+      <SwipeActions open={swipe.open} offset={swipe.offset} inline>
+        <button
+          className="swipe-btn rename"
+          tabIndex={swipe.open ? 0 : -1}
+          onClick={() => {
+            setOpenRow(null);
+            setEditing(true);
+          }}
+        >
+          <IconEdit size={13} />
+          Имя
+        </button>
+        <button
+          className="swipe-btn close"
+          tabIndex={swipe.open ? 0 : -1}
+          onClick={() => {
+            setOpenRow(null);
+            void closeTerminal(t);
+          }}
+        >
+          <IconX size={13} />
+          Закрыть
+        </button>
+      </SwipeActions>
+      <div
+        className={`session-row term-row${active ? ' active' : ''}${swipe.swiping ? ' dragging' : ''}`}
+        style={swipe.style}
+        role="button"
+        tabIndex={0}
+        title={shortPath(t.cwd, home)}
+        onClick={() => !swipe.consumeClick() && !editing && navigate(`/t/${t.id}`)}
+        onKeyDown={(e) => e.key === 'Enter' && !editing && navigate(`/t/${t.id}`)}
+        {...swipe.handlers}
+      >
+        <div className="session-title">
+          {editing ? (
+            <InlineEdit value={t.title} placeholder={terminalTitle({ ...t, title: '' }, home)} onSave={(v) => void renameTerminal(t.id, v)} onDone={() => setEditing(false)} />
+          ) : (
+            <span className="ellipsis">{terminalTitle(t, home)}</span>
+          )}
+          {!editing && t.command && <span className="term-cmd">{t.command}</span>}
+        </div>
+        {!editing && (
+          <div className="row-actions">
+            <button
+              className="icon-btn tiny"
+              title="Переименовать"
+              aria-label="Переименовать"
+              onClick={(e) => {
+                e.stopPropagation();
+                setEditing(true);
+              }}
+            >
+              <IconEdit size={13} />
+            </button>
+            <button
+              className="icon-btn tiny"
+              title="Закрыть терминал"
+              aria-label="Закрыть терминал"
+              onClick={(e) => {
+                e.stopPropagation();
+                void closeTerminal(t);
+              }}
+            >
+              <IconX size={13} />
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
+function TerminalSection({ activeId, home }: { activeId: string | null; home?: string }) {
+  const terminals = useStore((s) => s.terminals);
+  const [collapsed, setCollapsed] = useState(() => localStorage.getItem(TERMINALS_COLLAPSED_KEY) === '1');
+
+  const toggle = () => {
+    setCollapsed(!collapsed);
+    try {
+      localStorage.setItem(TERMINALS_COLLAPSED_KEY, collapsed ? '0' : '1');
+    } catch {
+      /* storage unavailable */
+    }
+  };
+
+  return (
+    <div className="term-section">
+      <div className={`group-row term-group${collapsed ? ' collapsed' : ''}`} role="button" tabIndex={0} onClick={toggle} onKeyDown={(e) => e.key === 'Enter' && toggle()}>
+        <IconChevron size={11} className="group-chev" />
+        <IconTerminal size={13} className="group-icon" />
+        <span className="group-name ellipsis">Терминалы</span>
+        {terminals.length > 0 && <span className="group-count">{terminals.length}</span>}
+        <button
+          className="icon-btn tiny term-add"
+          title="Новый терминал"
+          aria-label="Новый терминал"
+          onClick={(e) => {
+            e.stopPropagation();
+            void openTerminal();
+          }}
+        >
+          <IconPlus size={13} />
+        </button>
+      </div>
+      {!collapsed && terminals.length > 0 && (
+        <div className="term-list">
+          {terminals.map((t) => (
+            <TerminalRow key={t.id} t={t} active={t.id === activeId} home={home} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function Sidebar({ onClose }: { onClose: () => void }) {
+  const sessions = useStore((s) => s.sessions);
+  const loaded = useStore((s) => s.sessionsLoaded);
+  const activity = useStore((s) => s.activity);
+  const connected = useStore((s) => s.connected);
+  const names = useStore((s) => s.projectNames);
+  const order = useStore((s) => s.sidebarOrder);
+  const home = useStore((s) => s.bootstrap?.home);
+  const route = useRoute();
+  const [query, setQuery] = useState('');
+  const [searching, setSearching] = useState(false);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const [tab, setTab] = useState<'active' | 'archive'>('active');
+  const [collapsed, setCollapsed] = useState(readCollapsed);
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
+  const held = useDragView();
+  // While a group is dragged, every group is folded to its header: the whole list is in reach.
+  const draggedGroup = held?.moving && held.item.kind === 'group' ? held.item.key : null;
+  const virtuoso = useRef<VirtuosoHandle>(null);
+  const scroller = useRef<HTMLElement | null>(null);
+  const listEl = useRef<HTMLDivElement>(null);
+  /** A group let go: once the list unfolds again, scroll it back under the finger. */
+  const dropped = useRef<{ cwd: string; top: number } | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsed]));
+    } catch {
+      /* storage unavailable */
+    }
+  }, [collapsed]);
+
+  const toggle = useCallback((cwd: string) => {
+    setCollapsed((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(cwd)) next.add(cwd);
+      return next;
+    });
+  }, []);
+
+  // Chats grouped by working directory, groups and chats in the order the user dragged them into.
+  const rows = useMemo((): ListRow[] => {
+    const q = query.trim().toLowerCase();
+    const shown = (s: SessionItem) => {
+      // The search covers both tabs: they are hidden while it is open.
+      if (!q && (tab === 'archive' ? !s.archived : s.archived)) return false;
+      const name = (s.cwd && names[s.cwd]) || '';
+      return (
+        !q ||
+        s.title.toLowerCase().includes(q) ||
+        (s.firstPrompt || '').toLowerCase().includes(q) ||
+        (s.lastPrompt || '').toLowerCase().includes(q) ||
+        (s.cwd || '').toLowerCase().includes(q) ||
+        name.toLowerCase().includes(q) ||
+        s.id.startsWith(q)
+      );
+    };
+    const out: ListRow[] = [];
+    let index = 0;
+    for (const g of arrangeSessions(sessions.values(), order)) {
+      const list = g.list.filter(shown);
+      if (!list.length) continue;
+      const cwd = g.cwd;
+      // While searching every group is open, so matches are never hidden.
+      const isCollapsed = draggedGroup !== null || (!q && collapsed.has(cwd));
+      const custom = Boolean(cwd && names[cwd]);
+      out.push({ type: 'group', cwd, name: custom ? names[cwd] : cwd ? baseName(cwd) : 'Без папки', count: list.length, collapsed: isCollapsed, custom, index: index++ });
+      if (!isCollapsed) {
+        const expanded = expandedGroups.has(cwd);
+        const visible = q || expanded ? list : list.slice(0, PROJECT_CHAT_LIMIT);
+        visible.forEach((s, i) => out.push({ type: 'session', s, index: i, markArchived: Boolean(q) && s.archived }));
+        if (!q && list.length > PROJECT_CHAT_LIMIT) out.push({ type: 'more', cwd, expanded });
+      }
+    }
+    return out;
+  }, [sessions, order, query, tab, names, collapsed, expandedGroups, draggedGroup]);
+
+  const onDragEnd = useCallback((item: DragItem, target: DropTarget | null, top: number) => {
+    if (item.kind === 'group') dropped.current = { cwd: item.key, top };
+    if (!target) return;
+    // The full order, both tabs: the move is made next to a neighbour the user saw, which keeps hidden rows in place.
+    const all = arrangeSessions(getState().sessions.values(), getState().sidebarOrder);
+    if (item.kind === 'group') {
+      void saveSidebarOrder({ groups: moveKey(all.map((g) => g.cwd), item.key, target) });
+    } else {
+      const g = all.find((x) => x.cwd === item.group);
+      if (g) void saveSidebarOrder({ cwd: g.cwd, chats: moveKey(g.list.map((s) => s.id), item.key, target) });
+    }
+  }, []);
+
+  const dragEnabled = !query.trim();
+  useEffect(() => setDragHost({ scroller: () => scroller.current, enabled: dragEnabled, onEnd: onDragEnd }));
+  useEffect(() => {
+    const off = holdScrollWhileDragging(listEl.current!);
+    return () => {
+      off();
+      cancelDrag();
+    };
+  }, []);
+
+  /** Puts a group header at `top` (viewport px, kept inside the list), as the list folds or unfolds under a held group. */
+  const keepUnder = (cwd: string, top: number) => {
+    const i = rows.findIndex((r) => r.type === 'group' && r.cwd === cwd);
+    const box = scroller.current?.getBoundingClientRect();
+    if (i >= 0 && box) virtuoso.current?.scrollToIndex({ index: i, align: 'start', offset: box.top - Math.max(box.top, Math.min(box.bottom - 40, top)) });
+  };
+  useLayoutEffect(() => {
+    const p = dragPointer();
+    if (draggedGroup === null || !p) return;
+    keepUnder(draggedGroup, p.y - p.grab);
+    // A short folded list can't scroll that far: then the held copy goes to where its header ended up.
+    let frame = requestAnimationFrame(() => (frame = requestAnimationFrame(snapToHeld)));
+    return () => cancelAnimationFrame(frame);
+  }, [draggedGroup]); // eslint-disable-line react-hooks/exhaustive-deps
+  useLayoutEffect(() => {
+    const d = dropped.current;
+    if (!d || draggedGroup !== null) return;
+    dropped.current = null;
+    keepUnder(d.cwd, d.top);
+  }, [rows]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const openSearch = () => {
+    // Focused within the tap itself, or iOS won't bring up the keyboard.
+    flushSync(() => setSearching(true));
+    searchInput.current?.focus();
+  };
+  const closeSearch = () => {
+    setQuery('');
+    setSearching(false);
+  };
+
+  const activeId = route.name === 'session' ? route.id : null;
+  const empty = !rows.some((r) => r.type === 'session') && !rows.some((r) => r.type === 'group');
+
+  return (
+    <aside className="sidebar">
+      <div className="sidebar-head">
+        <div className="brand">
+          <span>AI</span>
+          <span className={`conn ${connected ? 'on' : 'off'}`} />
+        </div>
+        <div className="sidebar-head-actions">
+          <button className="icon-btn" onClick={() => location.reload()} title="Обновить страницу" aria-label="Обновить страницу">
+            <IconReset size={15} />
+          </button>
+          <AccessMenu />
+          <button className="icon-btn only-mobile" onClick={onClose} aria-label="Закрыть меню">
+            <IconX />
+          </button>
+        </div>
+      </div>
+      <div className="new-chat-row">
+        <button className="btn btn-primary new-chat" onClick={() => navigate('/new')}>
+          <IconPlus /> Новый чат
+        </button>
+        <button
+          className={`btn schedules-btn${route.name === 'schedules' || route.name === 'schedule' ? ' on' : ''}`}
+          onClick={() => navigate('/schedules')}
+          title="Запланированные задачи"
+          aria-label="Запланированные задачи"
+        >
+          <IconClock size={17} />
+        </button>
+      </div>
+      <div className="sidebar-filters">
+        {searching ? (
+          <div className="search">
+            <IconSearch size={14} />
+            <input
+              ref={searchInput}
+              placeholder="Поиск по чатам"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => e.key === 'Escape' && closeSearch()}
+              onBlur={() => !query.trim() && closeSearch()}
+            />
+            <button className="icon-btn tiny" onMouseDown={(e) => e.preventDefault()} onClick={closeSearch} aria-label="Закрыть поиск">
+              <IconX size={13} />
+            </button>
+          </div>
+        ) : (
+          <>
+            <div className="tabs">
+              <button className={tab === 'active' ? 'on' : ''} onClick={() => setTab('active')}>Чаты</button>
+              <button className={tab === 'archive' ? 'on' : ''} onClick={() => setTab('archive')}>
+                Архив
+              </button>
+            </div>
+            <button className="search-btn" onClick={openSearch} title="Поиск по чатам" aria-label="Поиск по чатам">
+              <IconSearch size={15} />
+            </button>
+          </>
+        )}
+      </div>
+      <div className="session-list" ref={listEl}>
+        {!loaded ? (
+          <div className="empty-note">Загрузка…</div>
+        ) : empty ? (
+          <div className="empty-note">{query ? 'Ничего не найдено' : tab === 'archive' ? 'Архив пуст' : 'Чатов пока нет'}</div>
+        ) : (
+          <Virtuoso
+            ref={virtuoso}
+            scrollerRef={(el) => {
+              scroller.current = el instanceof HTMLElement ? el : null;
+            }}
+            data={rows}
+            computeItemKey={(_, r) => (r.type === 'session' ? r.s.id : `${r.type}:${r.cwd}`)}
+            itemContent={(_, r) =>
+              r.type === 'group' ? (
+                <GroupRow row={r} home={home} held={held?.moving === true && held.item.kind === 'group' && held.item.key === r.cwd} onToggle={toggle} />
+              ) : r.type === 'more' ? (
+                <button
+                  type="button"
+                  className="group-more"
+                  aria-expanded={r.expanded}
+                  onClick={() => setExpandedGroups((prev) => {
+                    const next = new Set(prev);
+                    if (!next.delete(r.cwd)) next.add(r.cwd);
+                    return next;
+                  })}
+                >
+                  {r.expanded ? 'Показать меньше' : 'Показать ещё'}
+                </button>
+              ) : (
+                <SessionRow
+                  s={r.s}
+                  index={r.index}
+                  active={r.s.id === activeId}
+                  act={activity[r.s.id]}
+                  held={held?.moving === true && held.item.key === r.s.id}
+                  markArchived={r.markArchived}
+                />
+              )
+            }
+            increaseViewportBy={400}
+          />
+        )}
+      </div>
+      <TerminalSection activeId={route.name === 'terminal' ? route.id : null} home={home} />
+      <div className="sidebar-foot">
+        <RateLimitMini />
+        <SystemMini />
+        <div className="foot-links">
+          <button className={`foot-link${route.name === 'files' ? ' on' : ''}`} onClick={() => navigate('/files')}>
+            <IconFolder size={15} /> Файлы
+          </button>
+          <button className={`foot-link${route.name === 'settings' ? ' on' : ''}`} onClick={() => navigate('/settings')}>
+            <IconSettings size={15} /> Настройки
+          </button>
+        </div>
+      </div>
+    </aside>
+  );
+}

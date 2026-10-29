@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Fake runuser for tests: drop everything up to "--" and run the rest as the current user.
+while [[ $# -gt 0 && $1 != -- ]]; do shift; done
+shift
+exec "$@"

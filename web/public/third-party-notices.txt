@@ -1,0 +1,13 @@
+content-pen-write icon by Streamline
+Source: https://icon-sets.iconify.design/streamline-ultimate/content-pen-write/
+Author: https://github.com/webalys-hq/streamline-vectors
+License: Creative Commons Attribution 4.0 International (CC BY 4.0)
+https://creativecommons.org/licenses/by/4.0/
+
+Adapted to React and displayed using the application's color and size.
+
+noVNC 1.7.0
+https://github.com/novnc/noVNC
+Copyright (C) The noVNC Authors.
+Licensed under Mozilla Public License 2.0 (MPL-2.0).
+Source and license: https://github.com/novnc/noVNC/tree/v1.7.0

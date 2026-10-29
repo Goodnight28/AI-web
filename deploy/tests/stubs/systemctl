@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Fake systemctl for tests: unit state in $T/units/<unit> ("active"), installed units marked by <unit>.exists.
+echo "systemctl $*" >> "$T/calls.log"
+[[ $1 == --quiet ]] && shift
+cmd=$1; shift
+[[ ${1:-} == --quiet ]] && shift
+u=${1:-}
+case $cmd in
+  is-active) [[ -e "$T/units/$u" ]] ;;
+  cat) [[ -e "$T/units/$u.exists" ]] ;;
+  start) [[ -e "$T/units/$u.nostart" ]] && exit 1; touch "$T/units/$u" ;;
+  stop) [[ -e "$T/units/$u.sticky" ]] && exit 0; rm -f "$T/units/$u" ;;
+  reload|restart|enable|disable|daemon-reload) : ;;
+  *) echo "fake systemctl: unsupported: $cmd" >&2; exit 2 ;;
+esac

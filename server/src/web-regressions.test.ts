@@ -1,0 +1,334 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
+import { after, test } from 'node:test';
+
+// Bundle the actual web modules for Node; their TS/Vite extension resolution stays the same as in the app.
+const web = path.resolve(import.meta.dirname, '../../web');
+const requireWeb = createRequire(path.join(web, 'package.json'));
+const { build } = await import(pathToFileURL(requireWeb.resolve('rolldown')).href);
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-web-regressions-'));
+after(() => fs.rmSync(dir, { recursive: true, force: true }));
+const modules = new Map<string, Promise<any>>();
+function moduleOf(name: string) {
+  if (!modules.has(name)) modules.set(name, (async () => {
+    const outfile = path.join(dir, `${name}.mjs`);
+    await build({ input: path.join(web, `src/lib/${name}.ts`), platform: 'node', output: { file: outfile, format: 'esm' }, logLevel: 'silent' });
+    return import(pathToFileURL(outfile).href);
+  })());
+  return modules.get(name)!;
+}
+const partial = (seq: number, blockIndex: number, type: string, text: string) => ({ seq, uuid: `item-${seq}`, kind: 'assistant', msgId: 'turn', blockIndex, provisional: true, blocks: [{ type, text }] });
+
+test('empty reasoning creates no activity row and does not hide the next assistant heading', async () => {
+  const { buildRows } = await moduleOf('chatRows');
+  const user = { seq: 0, uuid: 'question', kind: 'user', text: 'question' };
+  const answer = partial(3, 2, 'text', 'answer');
+  for (const text of [undefined, '', ' \n\t ']) {
+    const empty = { ...partial(1, 0, 'thinking', ''), blocks: [{ type: 'thinking', text }, { type: 'thinking', text: '' }] };
+    const rows = buildRows([user, empty, answer]);
+    assert.deepEqual(rows.map((row: any) => row.kind), ['item', 'item']);
+    assert.equal(rows[1].item, answer);
+    assert.equal(rows[1].prev, user, 'the answer still gets its assistant heading');
+    assert.deepEqual(buildRows([empty]), [], 'empty reasoning alone takes no space');
+  }
+  const thought = partial(2, 1, 'thinking', 'readable thought');
+  const tool = { ...partial(4, 3, 'thinking', ''), blocks: [{ type: 'thinking', text: '' }, { type: 'tool_use', id: 'read', name: 'Read' }] };
+  const rows = buildRows([user, thought, partial(5, 4, 'thinking', ''), tool, answer]);
+  assert.deepEqual(rows.map((row: any) => row.kind), ['item', 'group', 'item']);
+  assert.deepEqual(rows[1].items, [thought, tool], 'real reasoning and tools remain grouped');
+});
+
+test('a provisional history snapshot cannot hide a growing live block and does not duplicate it', async () => {
+  const { historyForStream, persistedBlockIndices } = await moduleOf('chatDisplay');
+  const items = [partial(0, 0, 'thinking', 'first thought'), partial(1, 1, 'text', 'first ')];
+  const stream = { msgId: 'turn', blocks: [{ i: 0, type: 'thinking', text: 'first thought, more' }, { i: 1, type: 'text', text: 'first final answer' }] };
+  assert.deepEqual(historyForStream(items, null).map((i: any) => i.blocks[0].text), ['first thought', 'first '], 'show the snapshot if no live copy exists');
+  assert.deepEqual(historyForStream(items, stream), [], 'live copies replace preliminary rows');
+  assert.deepEqual([...persistedBlockIndices(items, stream)], [], 'live copies must remain visible');
+  const completed = items.map((i, n) => ({ ...i, provisional: undefined, blocks: [{ ...i.blocks[0], text: n ? 'first final answer' : 'first thought, final reasoning' }] }));
+  assert.equal(historyForStream(completed, stream).length, 2);
+  assert.deepEqual([...persistedBlockIndices(completed, stream)].sort((a, b) => a - b), [0, 1], 'only finalized blocks suppress the matching stream');
+  assert.equal(historyForStream(completed, null).filter((i: any) => i.blocks[0].type === 'text').map((i: any) => i.blocks[0].text).join(''), 'first final answer');
+  assert.equal(historyForStream(items, { ...stream, msgId: 'other-turn' }).length, 2);
+});
+
+test('an independent dispatch error is visible despite previous successful, interrupted, or failed turns and deduplicates the same error', async () => {
+  const { visibleRunnerError } = await moduleOf('chatDisplay');
+  for (const lastResult of [undefined, { isError: false }, { isError: false, interrupted: true }, { isError: true, errors: ['old error'] }]) {
+    const runner = { status: 'running', error: 'steer failed', lastResult, stream: { msgId: 'current', blocks: [] } };
+    assert.equal(visibleRunnerError(runner, { msgId: 'old', text: 'old error' }), 'steer failed');
+    assert.equal(visibleRunnerError(runner, { msgId: 'old', text: 'steer failed' }), 'steer failed', 'the same error text from an older turn must not hide a new send failure');
+    assert.equal(visibleRunnerError(runner, { msgId: 'current', text: 'steer failed' }), undefined);
+  }
+  assert.equal(visibleRunnerError({ status: 'idle', error: 'send failed', queued: [{ uuid: 'failed-send' }], lastResult: { isError: true, errors: ['send failed'] } }, { msgId: 'old', text: 'send failed' }), 'send failed');
+  assert.equal(visibleRunnerError({ status: 'idle', error: 'turn failed', lastResult: { isError: true, errors: ['turn failed'] } }, { msgId: 'finished', text: 'turn failed' }), undefined);
+  assert.equal(visibleRunnerError({ status: 'idle', lastResult: { interrupted: true, isError: true } }), undefined, 'stopping is not an error');
+  assert.equal(visibleRunnerError({ status: 'error', error: 'process failed' }), undefined, 'fatal errors have their own UI');
+});
+
+test('picking a Codex model with an empty effort list clears effort and unsupported fast mode', async () => {
+  const { settingsForModel } = await moduleOf('engine');
+  const models = [{ value: 'with-effort', supportedEffortLevels: ['none', 'minimal', 'high'], supportsFastMode: true }, { value: 'no-effort', supportedEffortLevels: [], supportsFastMode: false }];
+  assert.deepEqual(settingsForModel(models, 'no-effort', { effort: 'high', fast: true }), { model: 'no-effort', effort: undefined, fast: false });
+  assert.deepEqual(settingsForModel(models, 'with-effort', { effort: 'minimal', fast: true }), { model: 'with-effort', effort: 'minimal', fast: true });
+  assert.deepEqual(settingsForModel(models, 'with-effort', { effort: 'max', fast: false }), { model: 'with-effort', effort: undefined, fast: false });
+});
+
+test('local effort validation uses the selected/current/default Codex model, including none and minimal', async () => {
+  const { effortLevelsFor } = await moduleOf('engine');
+  const models = [{ value: 'default', isDefault: true, supportedEffortLevels: ['none', 'minimal', 'low'] }, { value: 'chosen', supportedEffortLevels: ['medium', 'high'] }, { value: 'empty', supportedEffortLevels: [] }];
+  assert.deepEqual(effortLevelsFor('codex', models, undefined, undefined, ['low', 'medium', 'high']), ['none', 'minimal', 'low']);
+  assert.deepEqual(effortLevelsFor('codex', models, 'chosen', 'default', ['max']), ['medium', 'high']);
+  assert.deepEqual(effortLevelsFor('codex', models, undefined, 'chosen', ['max']), ['medium', 'high']);
+  assert.deepEqual(effortLevelsFor('codex', models, 'empty', undefined, ['max']), []);
+  assert.deepEqual(effortLevelsFor('claude', models, 'chosen', undefined, ['low', 'medium', 'high', 'max']), ['low', 'medium', 'high', 'max']);
+});
+
+test('successful chat creation remembers local engine and cwd for both engines while preserving their own settings', async (t) => {
+  (globalThis as any).document = { querySelector: () => null };
+  t.after(() => { delete (globalThis as any).document; });
+  const store = await moduleOf('store');
+  t.mock.method(globalThis, 'fetch', async () => Response.json({ models: [{ value: 'haiku' }], activity: {}, defaults: {}, lastUsed: { engine: 'claude', cwd: '/old', model: 'haiku', effort: 'high' } }));
+  await store.loadBootstrap();
+  store.rememberNewChat('codex', '/codex-project', { model: 'gpt-test', effort: 'minimal', permissionMode: 'default', fast: false });
+  let boot = store.getState().bootstrap;
+  assert.equal(boot.lastUsed.engine, 'codex');
+  assert.equal(boot.lastUsed.cwd, '/codex-project');
+  assert.equal(boot.lastUsed.model, 'haiku', 'Codex settings must not contaminate Claude defaults');
+  assert.equal(boot.codexLastUsed.model, 'gpt-test');
+  assert.equal(boot.codexLastUsed.effort, 'minimal');
+  store.rememberNewChat('claude', '/claude-project', { model: 'sonnet', effort: 'low', permissionMode: 'plan', fast: false });
+  boot = store.getState().bootstrap;
+  assert.equal(boot.lastUsed.engine, 'claude');
+  assert.equal(boot.lastUsed.cwd, '/claude-project');
+  assert.equal(boot.lastUsed.model, 'sonnet');
+  assert.equal(boot.codexLastUsed.model, 'gpt-test');
+});
+
+test('live text and completed blocks keep their start order through finalization', async () => {
+  const { displayItems } = await moduleOf('chatDisplay');
+  const stream = { msgId: 'turn', blocks: [{ i: 0, type: 'text', text: 'earlier live' }, { i: 1, type: 'text', text: 'later complete' }] };
+  const later = { ...partial(0, 1, 'text', 'later complete'), provisional: undefined };
+  const live = displayItems([later], stream);
+  assert.deepEqual(live.map((i: any) => i.blocks[0].text), ['earlier live', 'later complete']);
+  assert.equal(live[0].streaming, true);
+  const earlier = { ...partial(1, 0, 'text', 'earlier final'), provisional: undefined };
+  const final = displayItems([later, earlier], stream);
+  assert.deepEqual(final.map((i: any) => i.blocks[0].text), ['earlier final', 'later complete']);
+  assert.ok(final.every((i: any) => !i.streaming));
+  assert.deepEqual(displayItems([later, earlier], null).map((i: any) => i.blockIndex), [0, 1]);
+  assert.deepEqual([later.seq, earlier.seq], [0, 1], 'sorting the display must not change history pagination');
+});
+
+test('Codex live answer carries the model and effort into its visible row', async () => {
+  const { displayItems } = await moduleOf('chatDisplay');
+  const stream = { msgId: 'turn', model: 'gpt-6.1-sol', effort: 'high', blocks: [{ i: 0, type: 'text', text: 'Ответ' }] };
+  const [row] = displayItems([], stream);
+  assert.equal(row.model, 'gpt-6.1-sol');
+  assert.equal(row.effort, 'high');
+});
+
+test('completed text never reappears from the stream after more than forty blocks', async () => {
+  const { displayItems, persistedBlockIndices } = await moduleOf('chatDisplay');
+  const items = Array.from({ length: 65 }, (_, i) => ({ ...partial(i, i, 'text', 'text ' + i), provisional: undefined }));
+  const stream = { msgId: 'turn', blocks: items.map((i) => ({ i: i.blockIndex, type: 'text', text: i.blocks[0].text })) };
+  assert.equal(persistedBlockIndices(items, stream).size, 65);
+  assert.equal(displayItems(items, stream).length, 65);
+  assert.ok(displayItems(items, stream).every((i: any) => !i.streaming));
+});
+
+test('late completed blocks prepended by start order preserve existing absolute row indices', async () => {
+  const { displayItems } = await moduleOf('chatDisplay');
+  const { buildRows, firstRowIndex } = await moduleOf('chatRows');
+  const text = (seq: number, blockIndex: number) => ({ ...partial(seq, blockIndex, 'text', 'text ' + blockIndex), provisional: undefined });
+  const old = [text(79, 9), text(80, 10)];
+  const rows = buildRows(old);
+  const late = { ...text(81, 0), blocks: [{ type: 'tool_use', id: 'late-tool', name: 'Bash', input: {} }] };
+  const next = buildRows(displayItems([...old, late], null));
+  assert.equal(firstRowIndex(rows, 9999999, next), 9999998);
+  assert.equal(next[1].key, rows[0].key);
+  assert.equal(firstRowIndex(next, 9999998, rows), 9999999, 'removing a temporary first row must restore the origin');
+});
+
+test('history pagination counts display rows and handles groups merging across a page boundary', async () => {
+  const { buildRows, firstRowIndex } = await moduleOf('chatRows');
+  const thought = (seq: number) => ({ ...partial(seq, seq, 'thinking', 'thought ' + seq), provisional: undefined });
+  const text = { ...thought(82), blocks: [{ type: 'text', text: 'answer' }] };
+  const previous = buildRows([thought(80), thought(81), text]);
+  const next = buildRows([thought(78), thought(79), thought(80), thought(81), text]);
+  assert.equal(firstRowIndex(previous, 10000000, next), 10000000, 'older items merge into the existing first group');
+  const prepended = buildRows([{ ...thought(77), kind: 'user', blocks: undefined, text: 'question' }, thought(78), thought(79), thought(80), thought(81), text]);
+  assert.equal(firstRowIndex(previous, 10000000, prepended), 9999999, 'only one additional row was prepended');
+});
+
+test('live text stays visible when turn-end arrives before history catches up', async () => {
+  const { retainStream, displayItems } = await moduleOf('chatDisplay');
+  const stream = { msgId: 'turn', blocks: [{ i: 0, type: 'text', text: 'complete streamed answer' }] };
+  const held = retainStream(stream, null, []);
+  assert.equal(displayItems([], held)[0].blocks[0].text, 'complete streamed answer');
+  const final = { ...partial(0, 0, 'text', 'complete streamed answer'), provisional: undefined };
+  assert.equal(retainStream(held, null, [final]), null);
+  assert.equal(displayItems([final], held).length, 1);
+  assert.equal(retainStream(stream, { msgId: 'next', blocks: [] }, [] as any[]).msgId, 'next');
+});
+
+test('prepending activity preserves the existing group identity and expanded controls', async () => {
+  const { buildRows } = await moduleOf('chatRows');
+  const thought = (seq: number) => ({ ...partial(seq, seq, 'thinking', 'thought'), provisional: undefined });
+  const previous = buildRows([thought(80), thought(81)]);
+  const next = buildRows([thought(79), thought(80), thought(81)], previous);
+  assert.equal(next[0].key, previous[0].key);
+});
+
+test('replacing live rows with older history does not count as prepending new rows', async () => {
+  const { displayItems } = await moduleOf('chatDisplay');
+  const { buildRows, firstRowIndex } = await moduleOf('chatRows');
+  const items = Array.from({ length: 90 }, (_, i) => ({ ...partial(i, i, 'text', 'text ' + i), provisional: undefined }));
+  const stream = { msgId: 'turn', blocks: items.map((i) => ({ i: i.blockIndex, type: 'text', text: i.blocks[0].text })) };
+  const previous = buildRows(displayItems(items.slice(80), stream));
+  const next = buildRows(displayItems(items, stream), previous);
+  assert.equal(firstRowIndex(previous, 10000000, next), 10000000);
+  assert.deepEqual(next.map((r: any) => r.key), previous.map((r: any) => r.key));
+});
+
+test('splitting a previously extended activity group cannot duplicate React keys', async () => {
+  const { buildRows } = await moduleOf('chatRows');
+  const thought = (seq: number) => ({ ...partial(seq, seq, 'thinking', 'thought'), provisional: undefined });
+  const first = buildRows([thought(2), thought(3)]);
+  const extended = buildRows([thought(1), thought(2), thought(3)], first);
+  const split = buildRows([thought(1), { ...thought(4), blocks: [{ type: 'text', text: 'late text' }] }, thought(2), thought(3)], extended);
+  assert.equal(new Set(split.map((r: any) => r.key)).size, split.length);
+});
+
+test('insertion above the reader preserves the visible row even when a user row precedes the turn', async () => {
+  const { buildRows, firstRowIndex } = await moduleOf('chatRows');
+  const { displayItems } = await moduleOf('chatDisplay');
+  const user = { seq: 0, uuid: 'question', kind: 'user', text: 'question' };
+  const answer = { ...partial(1, 2, 'text', 'answer'), provisional: undefined };
+  const previous = buildRows([user, answer]);
+  const late = { ...partial(2, 0, 'thinking', 'late thought'), provisional: undefined };
+  const next = buildRows(displayItems([user, answer, late], null), previous);
+  assert.equal(firstRowIndex(previous, 10000000, next, previous[1].key), 9999999);
+});
+
+test('saved text replaces a retained legacy stream even when history block numbering differs', async () => {
+  const { displayItems, retainStream } = await moduleOf('chatDisplay');
+  const stream = { msgId: 'turn', blocks: [{ i: 7, type: 'text', text: 'finished answer' }] };
+  const saved = { ...partial(0, 5, 'text', 'finished answer'), provisional: undefined };
+  assert.equal(displayItems([saved], stream).length, 1, 'one saved answer, no lingering streaming duplicate');
+  assert.equal(retainStream(stream, null, [saved]), null);
+});
+
+test('finished text awaiting history has no writing cursor and still remains visible', async () => {
+  const { displayItems, retainStream } = await moduleOf('chatDisplay');
+  const stream = { msgId: 'turn', blocks: [{ i: 0, type: 'text', text: 'finished answer' }] };
+  const held = retainStream(stream, null, []);
+  assert.equal(displayItems([], held)[0].streaming, false);
+  assert.equal(displayItems([], held)[0].blocks[0].text, 'finished answer');
+});
+
+test('a Codex item ID takes precedence over snapshot block numbering and identical text in another item', async () => {
+  const { persistedBlockIndices, displayItems } = await moduleOf('chatDisplay');
+  const stream = { msgId: 'turn', blocks: [{ i: 7, itemId: 'answer', type: 'text', text: 'same words' }] };
+  const saved = { ...partial(0, 5, 'text', 'same words'), uuid: 'answer', provisional: undefined };
+  assert.deepEqual([...persistedBlockIndices([saved], stream)], [7]);
+  assert.equal(displayItems([saved], stream).length, 1);
+  assert.deepEqual([...persistedBlockIndices([{ ...saved, uuid: 'different', blockIndex: 7 }], stream)], [], 'another item cannot suppress this text');
+});
+
+test('Claude history without a block index replaces its matching live text', async () => {
+  const { displayItems, retainStream } = await moduleOf('chatDisplay');
+  const stream = { msgId: 'turn', blocks: [{ i: 1, type: 'text', text: 'finished answer' }] };
+  const saved = { ...partial(0, 0, 'text', 'finished answer'), blockIndex: undefined, provisional: undefined };
+  assert.equal(displayItems([saved], stream).length, 1);
+  assert.equal(retainStream(stream, null, [saved]), null);
+});
+
+test('Codex row identity survives a history snapshot assigning another block index', async () => {
+  const { displayItems, displayItemKey } = await moduleOf('chatDisplay');
+  const stream = { msgId: 'turn', blocks: [{ i: 7, itemId: 'answer', type: 'text', text: 'finished answer' }] };
+  const live = displayItems([], stream)[0];
+  const saved = { ...partial(0, 5, 'text', 'finished answer'), uuid: 'answer', itemId: 'answer', provisional: undefined };
+  assert.equal(displayItemKey(live), displayItemKey(displayItems([saved], stream)[0]));
+});
+
+test('a legacy saved answer with different numbering preserves the visible row anchor', async () => {
+  const { displayItems } = await moduleOf('chatDisplay');
+  const { buildRows, firstRowIndex } = await moduleOf('chatRows');
+  const first = { seq: 0, uuid: 'user', kind: 'user', text: 'question' };
+  const stream = { msgId: 'turn', ended: true, blocks: [{ i: 7, type: 'text', text: 'finished answer' }] };
+  const previous = buildRows(displayItems([first], stream));
+  const saved = { ...partial(1, 5, 'text', 'finished answer'), provisional: undefined };
+  const next = buildRows(displayItems([first, saved], stream), previous);
+  assert.equal(firstRowIndex(previous, 10000000, next, previous[1].key), 10000000);
+});
+
+test('saved Codex blocks keep live order when snapshot numbering differs, including after the stream clears', async () => {
+  const { displayItems } = await moduleOf('chatDisplay');
+  const stream = { msgId: 'turn', blocks: [{ i: 0, itemId: 'a', type: 'text', text: 'earlier' }, { i: 1, itemId: 'b', type: 'text', text: 'later' }] };
+  const a = { ...partial(0, 17, 'text', 'earlier'), uuid: 'a', itemId: 'a', provisional: undefined };
+  const b = { ...partial(1, 18, 'text', 'later'), uuid: 'b', itemId: 'b', provisional: undefined };
+  assert.deepEqual(displayItems([a], stream).map((i: any) => i.blocks[0].text), ['earlier', 'later']);
+  assert.deepEqual(displayItems([b], stream).map((i: any) => i.blocks[0].text), ['earlier', 'later']);
+  assert.deepEqual(displayItems([a, b], stream).map((i: any) => i.blocks[0].text), ['earlier', 'later']);
+  assert.deepEqual(displayItems([a, b], null).map((i: any) => i.blocks[0].text), ['earlier', 'later']);
+});
+
+test('legacy text matching takes precedence when another saved block reuses its old index', async () => {
+  const { displayItems } = await moduleOf('chatDisplay');
+  const { buildRows } = await moduleOf('chatRows');
+  const stream = { msgId: 'turn', blocks: [{ i: 7, type: 'text', text: 'A' }, { i: 8, type: 'text', text: 'B' }] };
+  const previous = buildRows(displayItems([], stream));
+  const a = { ...partial(0, 5, 'text', 'A'), provisional: undefined };
+  const b = { ...partial(1, 7, 'text', 'B'), provisional: undefined };
+  assert.deepEqual(displayItems([b, a], stream).map((i: any) => i.blocks[0].text), ['A', 'B']);
+  const next = buildRows([a, b], previous);
+  assert.equal(new Set(next.map((r: any) => r.key)).size, 2);
+});
+
+test('remote browser keyboard preserves Unicode edits and sends one Enter for pasted CRLF', async () => {
+  const { browserTextKeys } = await moduleOf('browserKeyboard');
+  assert.deepEqual(browserTextKeys('a', 'ab'), [98]);
+  assert.deepEqual(browserTextKeys('abc', 'ax'), [0xff08, 0xff08, 120]);
+  assert.deepEqual(browserTextKeys('', 'Я🙂'), [0x0100042f, 0x0101f642]);
+  assert.deepEqual(browserTextKeys('', 'a\r\nb\t'), [97, 0xff0d, 98, 0xff09]);
+});
+
+test('a paginated live turn does not resurrect text older than the loaded history window', async () => {
+  const { displayItems } = await moduleOf('chatDisplay');
+  const old = { ...partial(0, 0, 'text', 'earlier commentary'), uuid: 'old', itemId: 'old', provisional: undefined };
+  const tool = { ...partial(80, 50, 'tool_use', ''), uuid: 'tool', itemId: 'tool', provisional: undefined };
+  const stream = { msgId: 'turn', blocks: [
+    { i: 0, itemId: 'old', type: 'text', text: 'earlier commentary' },
+    { i: 1, itemId: 'tool', type: 'tool_use', text: '' },
+    { i: 2, itemId: 'answer', type: 'text', text: 'current answer' },
+  ] };
+  const tail = displayItems([tool], stream, 80);
+  assert.deepEqual(tail.flatMap((i: any) => i.blocks?.filter((b: any) => b.type === 'text').map((b: any) => b.text) || []), ['current answer']);
+  const expanded = displayItems([old, tool], stream, 0);
+  assert.deepEqual(expanded.flatMap((i: any) => i.blocks?.filter((b: any) => b.type === 'text').map((b: any) => b.text) || []), ['earlier commentary', 'current answer']);
+});
+
+test('a paginated window ending before a new live turn keeps its entire answer', async () => {
+  const { displayItems } = await moduleOf('chatDisplay');
+  const previous = { ...partial(80, 0, 'text', 'previous turn'), msgId: 'previous', provisional: undefined };
+  const stream = { msgId: 'next', blocks: [{ i: 0, itemId: 'new', type: 'text', text: 'new answer' }] };
+  assert.deepEqual(displayItems([previous], stream, 80).map((i: any) => i.blocks[0].text), ['previous turn', 'new answer']);
+});
+
+test('a persisted send cannot reappear as pending after more than 100 newer history items', async () => {
+  const { isPersisted } = await moduleOf('chatDisplay');
+  const at = Date.parse('2026-10-25T21:53:54Z');
+  const pending = { uuid: 'sent-command', text: '/compact', at };
+  const command = { seq: 0, uuid: 'cli-command', kind: 'user', command: { name: 'compact', args: '' }, ts: new Date(at).toISOString() };
+  const later = Array.from({ length: 160 }, (_, i) => ({ seq: i + 1, uuid: `reply-${i}`, kind: 'assistant', blocks: [{ type: 'text', text: 'reply' }] }));
+  assert.equal(isPersisted(pending, [command, ...later]), true);
+  assert.equal(isPersisted({ ...pending, text: 'hello' }, [{ ...command, uuid: pending.uuid, command: undefined, text: 'hello' }, ...later]), true);
+  assert.equal(isPersisted({ ...pending, text: 'hello' }, [{ ...command, command: undefined, text: 'hello' }, ...later]), true);
+  assert.equal(isPersisted({ ...pending, text: 'hello', at: at + 60000 }, [{ ...command, command: undefined, text: 'hello' }, ...later]), false, 'an old identical prompt does not acknowledge a new send');
+  assert.equal(isPersisted(pending, later), false, 'unseen sends still remain visible');
+});

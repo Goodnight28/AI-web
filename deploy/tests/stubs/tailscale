@@ -1,0 +1,3 @@
+#!/usr/bin/env bash
+# Fake tailscale CLI for tests: only records that it was called (the helper must not use it).
+echo "tailscale $*" >> "$T/calls.log"

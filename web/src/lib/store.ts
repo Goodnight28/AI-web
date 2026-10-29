@@ -1,0 +1,224 @@
+import { useSyncExternalStore } from 'react';
+import { api } from './api';
+import { socket } from './ws';
+import type { SidebarOrder } from './order';
+import { toast } from './toast';
+import type { AccessToggle, Activity, Bootstrap, CodexLimits, Engine, RateLimits, ScheduledTask, SessionItem, SessionSettings, SystemNow, TerminalItem } from './types';
+
+interface GlobalState {
+  bootstrap: Bootstrap | null;
+  sessions: Map<string, SessionItem>;
+  sessionsLoaded: boolean;
+  activity: Activity;
+  rateLimits: RateLimits | null;
+  /** host CPU / memory / disk, pushed every few seconds */
+  system: SystemNow | null;
+  connected: boolean;
+  /** the server has a newer frontend build than the one running in this tab */
+  updateAvailable: boolean;
+  /** custom sidebar group names by working directory */
+  projectNames: Record<string, string>;
+  sidebarOrder: SidebarOrder;
+  /** web terminals (tmux sessions), oldest first */
+  terminals: TerminalItem[];
+  /** scheduled tasks; null until first loaded */
+  schedules: ScheduledTask[] | null;
+  /** site and Tailscale toggles; empty when none are set up */
+  access: AccessToggle[];
+}
+
+let state: GlobalState = {
+  bootstrap: null,
+  sessions: new Map(),
+  sessionsLoaded: false,
+  activity: {},
+  rateLimits: null,
+  system: null,
+  connected: false,
+  updateAvailable: false,
+  projectNames: {},
+  sidebarOrder: { groups: [], chats: {} },
+  terminals: [],
+  schedules: null,
+  access: [],
+};
+
+const ownBuild = document.querySelector('script[type="module"][src*="/index-"]')?.getAttribute('src') || '';
+
+/** Reload into a new deploy — right away if the tab is in the background, else on leaving it. */
+function checkBuild(build: unknown) {
+  if (!ownBuild || typeof build !== 'string' || !build || build === ownBuild) return;
+  if (document.hidden) {
+    location.reload();
+    return;
+  }
+  if (state.updateAvailable) return;
+  set({ updateAvailable: true });
+  document.addEventListener('visibilitychange', () => document.hidden && location.reload());
+}
+const listeners = new Set<() => void>();
+
+function set(patch: Partial<GlobalState>) {
+  state = { ...state, ...patch };
+  for (const l of listeners) l();
+}
+
+export function useStore<T>(select: (s: GlobalState) => T): T {
+  return useSyncExternalStore(
+    (l) => {
+      listeners.add(l);
+      return () => listeners.delete(l);
+    },
+    () => select(state),
+  );
+}
+
+export function getState() {
+  return state;
+}
+
+export async function loadSessions() {
+  const r = await api.get<{ sessions: SessionItem[]; activity: Activity; sidebarOrder: SidebarOrder }>('/api/sessions');
+  set({ sessions: new Map(r.sessions.map((s) => [s.id, s])), sessionsLoaded: true, activity: r.activity, sidebarOrder: r.sidebarOrder ?? state.sidebarOrder });
+}
+
+/** Server clock minus browser clock, for timestamps the server hands out. */
+let clockOffset = 0;
+export const toLocalTime = (serverMs: number) => serverMs - clockOffset;
+export const toServerTime = (localMs: number) => localMs + clockOffset;
+
+export function rememberCodexSettings(settings: SessionSettings) {
+  if (state.bootstrap) set({ bootstrap: { ...state.bootstrap, codexLastUsed: { ...settings } } });
+}
+
+/** Remember a successful creation immediately: navigating to /new need not wait for another bootstrap. */
+export function rememberNewChat(engine: Engine, cwd: string, settings: SessionSettings) {
+  const boot = state.bootstrap;
+  if (!boot) return;
+  set({ bootstrap: { ...boot,
+    lastUsed: { ...boot.lastUsed, ...(engine === 'claude' ? settings : {}), engine, cwd },
+    ...(engine === 'codex' ? { codexLastUsed: { ...settings, engine } } : {}),
+  } });
+}
+
+export async function loadBootstrap() {
+  // the zone tells the server what "12:00" means for scheduled tasks set up from the command line
+  const b = await api.get<Bootstrap>(`/api/bootstrap?tz=${encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone)}`);
+  if (b.serverTime) clockOffset = b.serverTime - Date.now();
+  set({ bootstrap: b, activity: b.activity, rateLimits: b.rateLimits, projectNames: b.projectNames || {}, access: b.access || [] });
+  // The server could not list models (probe failed): the picker would be empty, so ask again.
+  if (!b.models.length) setTimeout(() => void loadBootstrap().catch(() => {}), 30_000);
+  return b;
+}
+
+/** Обновляет `bootstrap.codex` по сообщению сервера; без bootstrap (ещё не загружен) ничего не делает — он придёт уже свежим. */
+function patchCodex(patch: Partial<NonNullable<Bootstrap['codex']>>) {
+  const b = state.bootstrap;
+  if (!b?.codex) return;
+  const codex = { ...b.codex, ...patch };
+  if (codex.pending === undefined) delete codex.pending;
+  set({ bootstrap: { ...b, codex } });
+}
+
+export function recordCodexLimits(limits: CodexLimits | null) {
+  patchCodex({ limits });
+}
+
+export async function loadSchedules() {
+  const r = await api.get<{ tasks: ScheduledTask[] }>('/api/schedules');
+  set({ schedules: r.tasks });
+}
+
+export function setSchedules(schedules: ScheduledTask[]) {
+  set({ schedules });
+}
+
+export function setAccessToggles(access: AccessToggle[]) {
+  set({ access });
+}
+
+export function setTerminals(terminals: TerminalItem[]) {
+  set({ terminals });
+}
+
+export function patchSession(id: string, patch: Partial<SessionItem>) {
+  const cur = state.sessions.get(id);
+  if (!cur) return;
+  const sessions = new Map(state.sessions);
+  sessions.set(id, { ...cur, ...patch });
+  set({ sessions });
+}
+
+/** Saves a dragged order: all groups, or the chats of one group. Shown right away, undone if the server refuses. */
+export async function saveSidebarOrder(change: { groups: string[] } | { cwd: string; chats: string[] }) {
+  const prev = state.sidebarOrder;
+  const next = 'groups' in change ? { ...prev, groups: change.groups } : { ...prev, chats: { ...prev.chats, [change.cwd]: change.chats } };
+  set({ sidebarOrder: next });
+  try {
+    await api.post('/api/sidebar-order', change);
+  } catch (err) {
+    // Unless something newer has arrived meanwhile.
+    if (state.sidebarOrder === next) set({ sidebarOrder: prev });
+    toast((err as Error).message, 'error');
+  }
+}
+
+let started = false;
+export function startGlobalFeed() {
+  if (started) return;
+  started = true;
+  socket.onStatus((connected) => {
+    set({ connected });
+    if (connected) void loadSessions().catch(() => {});
+    // pushes missed while offline: a run may have happened
+    if (connected && state.schedules) void loadSchedules().catch(() => {});
+  });
+  socket.on((msg) => {
+    switch (msg.type) {
+      case 'hello':
+        set({ activity: msg.activity, rateLimits: msg.rateLimits ?? state.rateLimits, system: msg.system ?? state.system });
+        checkBuild(msg.build);
+        break;
+      case 'build':
+        checkBuild(msg.build);
+        break;
+      case 'project_names':
+        set({ projectNames: msg.names || {} });
+        break;
+      case 'sidebar_order':
+        if (msg.order) set({ sidebarOrder: msg.order });
+        break;
+      case 'terminals':
+        set({ terminals: msg.terminals || [] });
+        break;
+      case 'schedules':
+        set({ schedules: msg.tasks || [] });
+        break;
+      case 'access':
+        set({ access: msg.toggles || [] });
+        break;
+      case 'activity':
+        set({ activity: msg.activity });
+        break;
+      case 'rate_limit':
+        if ((msg.engine ?? 'claude') === 'codex') patchCodex({ limits: msg.limits ?? null });
+        else if (msg.rateLimits) set({ rateLimits: msg.rateLimits });
+        break;
+      case 'codex':
+        // `pending` снимаем: сервер теперь знает, вошли ли
+        patchCodex({ loggedIn: Boolean(msg.loggedIn), models: msg.models || [], limits: msg.limits ?? null, pending: undefined });
+        break;
+      case 'system':
+        if (msg.system) set({ system: msg.system });
+        break;
+      case 'sessions': {
+        const sessions = new Map(state.sessions);
+        for (const s of msg.upserts as SessionItem[]) sessions.set(s.id, s);
+        for (const id of msg.removed as string[]) sessions.delete(id);
+        set({ sessions });
+        break;
+      }
+    }
+  });
+  socket.start();
+}

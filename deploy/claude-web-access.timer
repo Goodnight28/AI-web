@@ -1,0 +1,10 @@
+[Unit]
+Description=Claude Web: check site and Tailscale access every minute and at boot
+
+[Timer]
+OnBootSec=10s
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

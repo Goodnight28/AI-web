@@ -1,0 +1,270 @@
+import { memo, useState } from 'react';
+import { api } from '../lib/api';
+import { lineDiff } from '../lib/diff';
+import { openFile } from '../lib/files';
+import { highlight, renderMarkdown, handleMarkdownClick } from '../lib/markdown';
+import type { ClientBlock, ToolResult } from '../lib/types';
+import { IconBot, IconCheck, IconChevron, IconEdit, IconFile, IconGlobe, IconList, IconSearch, IconTerminal, IconTool, IconAlert } from './icons';
+
+const str = (v: unknown) => (typeof v === 'string' ? v : v === undefined || v === null ? '' : JSON.stringify(v));
+
+function firstLine(s: string, max = 140) {
+  const l = s.split('\n')[0];
+  return l.length > max ? l.slice(0, max) + '…' : l;
+}
+
+export function relPath(p: string, cwd?: string | null) {
+  if (cwd && p.startsWith(cwd + '/')) return p.slice(cwd.length + 1);
+  return p;
+}
+
+function langFromPath(p: string) {
+  const ext = p.split('.').pop()?.toLowerCase() || '';
+  return ext;
+}
+
+export function toolSummary(name: string, input: any, cwd?: string | null): { icon: React.ReactNode; label: string; detail: string } {
+  const i = input || {};
+  switch (name) {
+    case 'Bash':
+      return { icon: <IconTerminal size={14} />, label: 'Bash', detail: firstLine(str(i.command)) };
+    case 'Read':
+      return { icon: <IconFile size={14} />, label: 'Read', detail: relPath(str(i.file_path), cwd) + (i.offset ? ` :${i.offset}` : '') };
+    case 'Write':
+      return { icon: <IconFile size={14} />, label: 'Write', detail: relPath(str(i.file_path), cwd) };
+    case 'Edit':
+    case 'MultiEdit':
+      return { icon: <IconEdit size={14} />, label: name, detail: relPath(str(i.file_path), cwd) };
+    case 'NotebookEdit':
+      return { icon: <IconEdit size={14} />, label: name, detail: relPath(str(i.notebook_path), cwd) };
+    case 'Grep':
+      return { icon: <IconSearch size={14} />, label: 'Grep', detail: `${str(i.pattern)}${i.path ? '  in ' + relPath(str(i.path), cwd) : ''}` };
+    case 'Glob':
+      return { icon: <IconSearch size={14} />, label: 'Glob', detail: str(i.pattern) };
+    case 'WebFetch':
+      return { icon: <IconGlobe size={14} />, label: 'WebFetch', detail: str(i.url) };
+    case 'WebSearch':
+      return { icon: <IconGlobe size={14} />, label: 'WebSearch', detail: str(i.query) };
+    case 'Task':
+    case 'Agent':
+      return { icon: <IconBot size={14} />, label: i.subagent_type ? `Агент · ${i.subagent_type}` : 'Агент', detail: str(i.description) };
+    case 'TodoWrite':
+      return { icon: <IconList size={14} />, label: 'Задачи', detail: `${(i.todos || []).filter((t: any) => t.status === 'completed').length}/${(i.todos || []).length}` };
+    case 'TaskCreate':
+    case 'TaskUpdate':
+      return { icon: <IconList size={14} />, label: name, detail: str(i.subject || i.description || i.taskId) };
+    case 'Skill':
+      return { icon: <IconTool size={14} />, label: 'Skill', detail: str(i.skill || i.name) };
+    case 'AskUserQuestion':
+      return { icon: <IconTool size={14} />, label: 'Вопрос', detail: (i.questions || []).map((q: any) => q.question).join(' · ') };
+    case 'ExitPlanMode':
+      return { icon: <IconList size={14} />, label: 'План', detail: '' };
+    default: {
+      if (name.startsWith('mcp__')) {
+        const [, server, tool] = name.split('__');
+        return { icon: <IconTool size={14} />, label: `${server} · ${tool}`, detail: firstLine(Object.values(i).filter((v) => typeof v === 'string').join(' ') as string) };
+      }
+      const firstStr = Object.values(i).find((v) => typeof v === 'string') as string | undefined;
+      return { icon: <IconTool size={14} />, label: name, detail: firstLine(firstStr || '') };
+    }
+  }
+}
+
+export function Diff({ oldText, newText }: { oldText: string; newText: string }) {
+  const lines = lineDiff(oldText, newText);
+  return (
+    <pre className="diff">
+      {lines.map((l, k) => (
+        <div key={k} className={l.t === '+' ? 'add' : l.t === '-' ? 'del' : ''}>
+          <span className="diff-sign">{l.t}</span>
+          {l.s || ' '}
+        </div>
+      ))}
+    </pre>
+  );
+}
+
+function Code({ text, lang }: { text: string; lang?: string }) {
+  return (
+    <pre className="tool-pre">
+      <code className="hljs" dangerouslySetInnerHTML={{ __html: highlight(text, lang) }} />
+    </pre>
+  );
+}
+
+function Todos({ todos }: { todos: any[] }) {
+  return (
+    <ul className="todos">
+      {todos.map((t, k) => (
+        <li key={k} className={`todo ${t.status}`}>
+          <span className="todo-box">{t.status === 'completed' ? <IconCheck size={11} /> : t.status === 'in_progress' ? '•' : ''}</span>
+          <span>{t.status === 'in_progress' ? t.activeForm || t.content : t.content}</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** The file a tool touched, with a way to open it whole in the file manager. */
+function FileLink({ path, cwd, line, find, note }: { path: string; cwd?: string | null; line?: number; find?: string; note?: string }) {
+  return (
+    <div className="tool-file">
+      <IconFile size={13} />
+      <span className="tool-file-path ellipsis">{relPath(path, cwd)}{note}</span>
+      {path.startsWith('/') && (
+        <button className="link-btn" onClick={() => openFile(path, { line, find: find || undefined })}>
+          Открыть файл →
+        </button>
+      )}
+    </div>
+  );
+}
+
+function InputDetails({ name, input, cwd }: { name: string; input: any; cwd?: string | null }) {
+  const i = input || {};
+  switch (name) {
+    case 'Bash':
+      return (
+        <>
+          {i.description && <div className="tool-desc">{i.description}</div>}
+          <Code text={str(i.command)} lang="bash" />
+        </>
+      );
+    case 'Edit':
+      return (
+        <>
+          <FileLink path={str(i.file_path)} cwd={cwd} find={str(i.new_string)} />
+          <Diff oldText={str(i.old_string)} newText={str(i.new_string)} />
+        </>
+      );
+    case 'MultiEdit':
+      return (
+        <>
+          <FileLink path={str(i.file_path)} cwd={cwd} find={str(i.edits?.[0]?.new_string)} />
+          {(i.edits || []).map((e: any, k: number) => (
+            <Diff key={k} oldText={str(e.old_string)} newText={str(e.new_string)} />
+          ))}
+        </>
+      );
+    case 'Write':
+      return (
+        <>
+          <FileLink path={str(i.file_path)} cwd={cwd} />
+          <Code text={str(i.content)} lang={langFromPath(str(i.file_path))} />
+        </>
+      );
+    case 'NotebookEdit':
+      return (
+        <>
+          <FileLink path={str(i.notebook_path)} cwd={cwd} />
+          <Code text={JSON.stringify(input, null, 2)} lang="json" />
+        </>
+      );
+    case 'TodoWrite':
+      return <Todos todos={i.todos || []} />;
+    case 'ExitPlanMode':
+      return <div className="md plan" onClick={handleMarkdownClick} dangerouslySetInnerHTML={{ __html: renderMarkdown(str(i.plan)) }} />;
+    case 'Task':
+    case 'Agent':
+      return <div className="tool-desc pre-wrap">{str(i.prompt)}</div>;
+    case 'Read':
+      return (
+        <FileLink
+          path={str(i.file_path)}
+          cwd={cwd}
+          line={Number(i.offset) || undefined}
+          note={i.offset ? ` · строки ${i.offset}–${Number(i.offset) + Number(i.limit || 0)}` : ''}
+        />
+      );
+    default:
+      return <Code text={JSON.stringify(input, null, 2)} lang="json" />;
+  }
+}
+
+function ResultView({ result, sessionId, toolUseId, name, apiBase }: { result: ToolResult; sessionId: string; toolUseId: string; name: string; apiBase?: string }) {
+  const [full, setFull] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+  const text = full ?? result.text;
+  if (!text && !result.images) return <div className="tool-result-empty">(пусто)</div>;
+  async function loadFull() {
+    setLoading(true);
+    try {
+      const r = await api.get<ToolResult>(`${apiBase || `/api/sessions/${sessionId}`}/tool-result/${encodeURIComponent(toolUseId)}`);
+      setFull(r.text);
+    } finally {
+      setLoading(false);
+    }
+  }
+  const isMd = name === 'Task' || name === 'Agent' || name === 'WebFetch';
+  return (
+    <div className={`tool-result${result.isError ? ' error' : ''}`}>
+      {isMd && !result.isError ? (
+        <div className="md" onClick={handleMarkdownClick} dangerouslySetInnerHTML={{ __html: renderMarkdown(text) }} />
+      ) : (
+        <pre className="tool-pre result">{text}</pre>
+      )}
+      {result.images > 0 && <div className="tool-desc">+ изображений: {result.images}</div>}
+      {result.truncated && full === null && (
+        <button className="link-btn" onClick={loadFull} disabled={loading}>
+          {loading ? 'Загружаю…' : `Показать полностью (${result.length.toLocaleString('ru-RU')} символов)`}
+        </button>
+      )}
+    </div>
+  );
+}
+
+export const ToolCard = memo(function ToolCard({
+  block,
+  result,
+  sessionId,
+  itemUuid,
+  cwd,
+  running,
+  apiBase,
+}: {
+  block: ClientBlock;
+  result?: ToolResult;
+  sessionId: string;
+  itemUuid: string;
+  cwd?: string | null;
+  running: boolean;
+  apiBase?: string;
+}) {
+  const name = block.name || 'tool';
+  const [open, setOpen] = useState(false);
+  const [fullInput, setFullInput] = useState<any>(null);
+  const input = fullInput ?? block.input;
+  const { icon, label, detail } = toolSummary(name, input, cwd);
+  const pending = !result && running;
+  const isTodo = name === 'TodoWrite';
+
+  async function loadFullInput() {
+    const item = await api.get<any>(`${apiBase || `/api/sessions/${sessionId}`}/entry/${encodeURIComponent(itemUuid)}`);
+    const b = item.blocks?.find((x: ClientBlock) => x.id === block.id);
+    if (b) setFullInput(b.input);
+  }
+
+  return (
+    <div className={`tool${result?.isError ? ' tool-error' : ''}${open ? ' open' : ''}`}>
+      <button className="tool-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+        <IconChevron size={12} className="chev" />
+        <span className="tool-icon">{icon}</span>
+        <span className="tool-name">{label}</span>
+        <span className="tool-detail ellipsis">{detail}</span>
+        <span className="tool-status">
+          {pending ? <span className="spinner" /> : result?.isError ? <IconAlert size={13} /> : result ? <IconCheck size={13} /> : null}
+        </span>
+      </button>
+      {isTodo && !open && <Todos todos={input?.todos || []} />}
+      {open && (
+        <div className="tool-body">
+          <InputDetails name={name} input={input} cwd={cwd} />
+          {block.truncated && !fullInput && (
+            <button className="link-btn" onClick={loadFullInput}>Входные данные обрезаны — показать полностью</button>
+          )}
+          {result && <ResultView result={result} sessionId={sessionId} toolUseId={block.id!} name={name} apiBase={apiBase} />}
+        </div>
+      )}
+    </div>
+  );
+});
