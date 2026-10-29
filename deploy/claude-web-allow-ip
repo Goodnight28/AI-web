@@ -1,0 +1,74 @@
+#!/usr/bin/env bash
+# Manage the Claude Web IP allowlist (firewall + Caddy + app read the same file; sites switched on
+# with claude-web-access follow it too).
+#   claude-web-allow-ip list
+#   claude-web-allow-ip add 1.2.3.4        (CIDR allowed: 1.2.3.0/24)
+#   claude-web-allow-ip remove 1.2.3.4
+#   claude-web-allow-ip render              (regenerate Caddy snippet only)
+set -euo pipefail
+LIST=/etc/claude-web/allowed-ips
+SNIPPET=/etc/claude-web/caddy-allow.conf
+
+ips() { grep -vE '^\s*(#|$)' "$LIST" 2>/dev/null | awk '{print $1}'; }
+
+render() {
+  local all
+  all="$(ips | tr '\n' ' ')"
+  if [[ -z "${all// }" ]]; then
+    # Nobody allowed: match every request.
+    echo '@denied path *' > "$SNIPPET"
+  else
+    echo "@denied not remote_ip ${all}" > "$SNIPPET"
+  fi
+  chmod 644 "$SNIPPET"
+}
+
+reload() {
+  render
+  if systemctl is-active --quiet caddy; then systemctl reload caddy; fi
+}
+
+need_root() { [[ $EUID -eq 0 ]] || { echo "Нужен sudo" >&2; exit 1; }; }
+
+# Same canonical form ufw uses (host bits zeroed, /32 and /128 dropped).
+canon() {
+  python3 -c '
+import ipaddress, sys
+n = ipaddress.ip_network(sys.argv[1], strict=False)
+print(n.network_address if n.prefixlen == n.max_prefixlen else n)' "$1" 2>/dev/null
+}
+
+case "${1:-list}" in
+  list)
+    ips
+    ;;
+  add)
+    need_root
+    ip="$(canon "${2:?укажите IP}")" || { echo "Неверный IP: $2" >&2; exit 1; }
+    ips | grep -qxF "$ip" || echo "$ip" >> "$LIST"
+    ufw allow from "$ip" to any port 443 proto tcp comment 'claude-web' >/dev/null
+    reload
+    [[ ! -x /usr/local/sbin/claude-web-access ]] || /usr/local/sbin/claude-web-access sync
+    echo "✔ Добавлен $ip"
+    ;;
+  remove)
+    need_root
+    ip="$(canon "${2:?укажите IP}")" || ip="$2"
+    tmp="$(mktemp)"
+    grep -vxF "$ip" "$LIST" > "$tmp" || true
+    install -m 644 "$tmp" "$LIST"
+    rm -f "$tmp"
+    ufw delete allow from "$ip" to any port 443 proto tcp >/dev/null 2>&1 || true
+    reload
+    [[ ! -x /usr/local/sbin/claude-web-access ]] || /usr/local/sbin/claude-web-access sync
+    echo "✔ Удалён $ip"
+    ;;
+  render)
+    need_root
+    render
+    ;;
+  *)
+    sed -n '2,8p' "$0"
+    exit 1
+    ;;
+esac

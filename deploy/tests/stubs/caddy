@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Fake caddy for tests: `validate` exits with the code in $T/caddy.validate (default 0).
+echo "caddy $*" >> "$T/calls.log"
+[[ $1 == validate ]] && exit "$(cat "$T/caddy.validate" 2>/dev/null || echo 0)"
+exit 0

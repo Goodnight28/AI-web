@@ -1,0 +1,148 @@
+import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { api, setUnauthorizedHandler } from './lib/api';
+import { loadBootstrap, loadSessions, startGlobalFeed, useStore } from './lib/store';
+import { navigate, onSamePage, useRoute } from './lib/router';
+import { dismissToast, useToasts } from './lib/toast';
+import { IconAlert, IconCheck, IconInfo } from './components/icons';
+import { socket } from './lib/ws';
+import { Login } from './components/Login';
+import { Sidebar } from './components/Sidebar';
+import { ChatView } from './components/ChatView';
+import { NewChat } from './components/NewChat';
+import { UsagePage } from './components/UsagePage';
+import { SystemPage } from './components/SystemPage';
+import { SettingsPage } from './components/SettingsPage';
+import { ScheduleForm, SchedulesPage } from './components/SchedulesPage';
+
+// xterm.js and CodeMirror are big; load them only when needed. A failed chunk means a redeploy.
+const TerminalView = lazy(() =>
+  import('./components/TerminalView').catch((err) => {
+    location.reload();
+    throw err;
+  }),
+);
+const FilesView = lazy(() =>
+  import('./components/FilesView').catch((err) => {
+    location.reload();
+    throw err;
+  }),
+);
+
+type AuthState = 'checking' | 'out' | 'in';
+
+function Toasts() {
+  const toasts = useToasts();
+  return (
+    <div className="toasts" aria-live="polite">
+      {toasts.map((t) => (
+        <div key={t.id} className={`toast ${t.kind}${t.leaving ? ' leaving' : ''}`} role={t.kind === 'error' ? 'alert' : 'status'} onClick={() => dismissToast(t.id)}>
+          <span className="toast-icon">{t.kind === 'ok' ? <IconCheck size={13} strokeWidth={2.4} /> : t.kind === 'error' ? <IconAlert size={13} strokeWidth={2.2} /> : <IconInfo size={13} strokeWidth={2.2} />}</span>
+          <span className="toast-text">{t.text}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function UpdateBanner() {
+  const available = useStore((s) => s.updateAvailable);
+  if (!available) return null;
+  return (
+    <div className="update-banner" role="status">
+      <span>Вышла новая версия интерфейса</span>
+      <button className="btn btn-primary btn-small" onClick={() => location.reload()}>Обновить</button>
+    </div>
+  );
+}
+
+export function App() {
+  const [auth, setAuth] = useState<AuthState>('checking');
+  const [notConfigured, setNotConfigured] = useState(false);
+  const [drawer, setDrawer] = useState(false);
+  const route = useRoute();
+
+  const enter = useCallback(async () => {
+    setAuth('in');
+    startGlobalFeed();
+    await Promise.all([loadSessions(), loadBootstrap()]).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      socket.stop();
+      setAuth('out');
+    });
+    api
+      .get<{ authenticated: boolean; configured: boolean }>('/api/auth/status')
+      .then((s) => {
+        setNotConfigured(!s.configured);
+        if (s.authenticated) void enter();
+        else setAuth('out');
+      })
+      .catch(() => setAuth('out'));
+  }, [enter]);
+
+  useEffect(() => setDrawer(false), [route]);
+  useEffect(() => onSamePage(() => setDrawer(false)), []);
+
+  if (auth === 'checking') return <div className="boot"><span className="spinner" /></div>;
+  if (auth === 'out') return <Login onLogin={() => void enter()} notConfigured={notConfigured} />;
+
+  const openMenu = () => setDrawer(true);
+  let main: React.ReactNode;
+  switch (route.name) {
+    case 'session':
+      main = <ChatView key={route.id} id={route.id} onMenu={openMenu} />;
+      break;
+    case 'terminal':
+      main = (
+        <Suspense fallback={<div className="boot"><span className="spinner" /></div>}>
+          <TerminalView key={route.id} id={route.id} onMenu={openMenu} />
+        </Suspense>
+      );
+      break;
+    case 'files':
+      main = (
+        <Suspense fallback={<div className="boot"><span className="spinner" /></div>}>
+          <FilesView path={route.path} line={route.line} onMenu={openMenu} />
+        </Suspense>
+      );
+      break;
+    case 'schedules':
+      main = <SchedulesPage onMenu={openMenu} />;
+      break;
+    case 'schedule':
+      main = <ScheduleForm key={route.id || 'new'} id={route.id} onMenu={openMenu} />;
+      break;
+    case 'usage':
+      main = <UsagePage key={route.engine} engine={route.engine} onMenu={openMenu} />;
+      break;
+    case 'system':
+      main = <SystemPage onMenu={openMenu} />;
+      break;
+    case 'settings':
+      main = (
+        <SettingsPage
+          onMenu={openMenu}
+          onLogout={() => {
+            socket.stop();
+            setAuth('out');
+            navigate('/', true);
+          }}
+        />
+      );
+      break;
+    default:
+      main = <NewChat key="new" onMenu={openMenu} />;
+  }
+
+  return (
+    <div className={`shell${drawer ? ' drawer-open' : ''}`}>
+      <Sidebar onClose={() => setDrawer(false)} />
+      <div className="scrim" onClick={() => setDrawer(false)} />
+      <main className="main">{main}</main>
+      <Toasts />
+      <UpdateBanner />
+    </div>
+  );
+}

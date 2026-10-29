@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Fake sshd for tests: `sshd -T` reports the port from $T/sshd.port (default 22); fails if $T/sshd.missing exists.
+[[ -e "$T/sshd.missing" ]] && exit 1
+[[ $1 == -T ]] && echo "port $(cat "$T/sshd.port" 2>/dev/null || echo 22)"

@@ -1,0 +1,1800 @@
+import { randomUUID } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
+import fastifyStatic from '@fastify/static';
+import fastifyWebsocket from '@fastify/websocket';
+import fastifyCompress from '@fastify/compress';
+import { renameSession } from '@anthropic-ai/claude-agent-sdk';
+import type { IPty } from '@lydell/node-pty';
+import type { WebSocket } from 'ws';
+import { LoginBrowser } from './login-browser.ts';
+import { createBrowserRuntime, browserAvailability, LOGIN_BROWSER_DIR } from './login-browser-runtime.ts';
+import { ClaudeLogin, codexLoginAdapter } from './login-providers.ts';
+import { registerLoginBrowserRoutes } from './login-browser-routes.ts';
+import { AuthService, COOKIE_NAME } from './auth.ts';
+import { CODEX_MODES, ChatError, CodexHistories, adoptHistory, codexModels, codexRunnerFactory, codexThreadCwd, openCodexChat, parseCodexSettings, prepareCodex, resolveEngine as resolveEngineOf, updateCodexSettings, withinMs } from './codex/chats.ts';
+import { CodexRunner, skillCommands } from './codex/runner.ts';
+import { ArchiveCleanup } from './codex/archive-cleanup.ts';
+import { CAPACITY_CONTINUE, savedCapacityTurnId } from './codex/capacity.ts';
+import { CodexCatalog } from './codex/catalog.ts';
+import { CodexHost } from './codex/host.ts';
+import { codexConfigArgs, codexThreadConfig, projectSkillRoot, syncCodexEnv } from './codex/env-sync.ts';
+import { CodexAccount } from './codex/account.ts';
+import { CodexTitles } from './codex/titles.ts';
+import { buildListItems, diffItems, engineFor, type ListItem } from './sessionlist.ts';
+import type { Engine } from './engine.ts';
+import type { AppServer } from './codex/appserver.ts';
+import { ChatBot, type SendResult } from './chatbot.ts';
+import { CLAUDE_DIR, CLAUDE_JSON, CODEX_HOME_DIR, CONTROL_SOCKET, WEB_DIST, cachedFile, ensureDirs, loadConfig, type Config } from './config.ts';
+import { RunnerManager, probe, probeUsage, type PermissionDecision } from './runner.ts';
+import { state, type EffortLevel, type PermissionMode, type ScheduledTask, type SessionSettings, type SidebarOrder } from './state.ts';
+import { Telegram, escapeHtml } from './telegram.ts';
+import { TERMINAL_ID_RE, TerminalManager } from './terminals.ts';
+import { IndexCache, SessionCatalog, LIMITS, liveProcesses, type HistoryIndex } from './transcripts.ts';
+import { claudeDefaults, rateLimits, recordPlanUsage, recordRateLimitStatus } from './usage.ts';
+import { registerUsageRoutes } from './usage-routes.ts';
+import { disks, historySince, onSample, saveHistory, systemNow, topProcesses } from './system.ts';
+import { registerFileRoutes } from './files.ts';
+import { listAccess, registerAccessRoutes, type AccessToggle } from './access.ts';
+import { Scheduler, registerScheduleRoutes, validZone } from './schedules.ts';
+import type { CodexLimits, CodexModelInfo } from './codex/account.ts';
+import { registerCodexContextRoutes } from './codex/context.ts';
+import { GoalError, parseGoalUpdate, registerGoalRoutes } from './codex/goals.ts';
+import type { ThreadGoal } from './codex/gen/v2/ThreadGoal.ts';
+import { registerSubagentRoutes } from './subagents.ts';
+import { ClaudeSubagents } from './claude-subagents.ts';
+import { CodexSubagents } from './codex/subagents.ts';
+import { CodexSubagentRollouts } from './codex/subagent-rollouts.ts';
+import { registerVoiceRoutes, transcriber } from './voice.ts';
+import { registerVisualizationRoutes, visualizationConfig } from './visualization.ts';
+
+ensureDirs();
+let config: Config = loadConfig();
+const getConfig = () => config;
+setInterval(() => (config = loadConfig()), 10_000).unref();
+
+const telegram = new Telegram(getConfig, (a) => auth.telegramAction(a));
+const auth = new AuthService(getConfig, telegram);
+const catalog = new SessionCatalog();
+// Владелец процесса app-server: запускается лениво (вход, чат Codex), пока CLI не установлен — не трогается.
+// Окружение Codex-чата берётся из Claude (см. codex/env-sync.ts). Инструкции и скиллы синхронизируются при каждом
+// запуске app-server и при открытии чата. Серверы MCP (глобальные и проекта) идут через `config` треда, а не через `-c`:
+// секреты не попадают в аргументы процесса, правки `~/.claude.json` видны со следующего чата без перезапуска. В `-c`
+// только имя файла проектных инструкций (читается при запуске процесса).
+const syncCodexEnvSafe = () => {
+  try {
+    syncCodexEnv({ claudeDir: CLAUDE_DIR, claudeJson: CLAUDE_JSON, codexHome: CODEX_HOME_DIR, includeMcp: false });
+  } catch (e) {
+    console.error('[codex] окружение из Claude:', e instanceof Error ? e.message : e);
+  }
+};
+const codexHost: CodexHost = new CodexHost({
+  getConfig,
+  codexHome: CODEX_HOME_DIR,
+  extraArgs: () => {
+    syncCodexEnvSafe();
+    return codexConfigArgs();
+  },
+  projectEnv: async (cwd) => {
+    syncCodexEnvSafe();
+    let effective: { config: Record<string, unknown> } | undefined;
+    try { effective = await codexHost.server()?.request<{ config: Record<string, unknown> }>('config/read', { cwd, includeLayers: false }, 5000); }
+    catch {
+      console.error('[codex] настройки для общего окружения не прочитаны: память и замена скиллов отложены');
+      return { config: codexThreadConfig({ claudeJson: CLAUDE_JSON, cwd }), skillRoot: projectSkillRoot(cwd) };
+    }
+    return { config: visualizationConfig(codexThreadConfig({ claudeJson: CLAUDE_JSON, claudeDir: CLAUDE_DIR, codexHome: CODEX_HOME_DIR, cwd, baseConfig: effective?.config })), skillRoot: projectSkillRoot(cwd) };
+  },
+});
+const codexRollouts = new CodexSubagentRollouts(CODEX_HOME_DIR);
+const codexCatalog = new CodexCatalog(() => codexHost.server(), undefined, undefined, codexRollouts);
+const codexAccount = new CodexAccount(() => codexHost.server(), () => codexHost.installed());
+const codexTitles = new CodexTitles(() => codexHost.server(), codexCatalog, () => codexAccount.models());
+// Что из уведомлений app-server дописывается в историю Codex-чата
+const CODEX_HISTORY_EVENTS = new Set(['item/started', 'item/completed', 'turn/completed']);
+codexHost.onRestart((srv) => {
+  codexCatalog.sync();
+  codexAccount.sync();
+  codexTitles.sync();
+  // подписка живёт, пока жив этот процесс
+  srv.onNotification((method, p) => {
+    if (!CODEX_HISTORY_EVENTS.has(method) || typeof p?.threadId !== 'string' || engineOf(p.threadId) !== 'codex') return;
+    void codexNotify(p.threadId, { method, params: p }).catch((err) => console.error('[codex] история чата:', err));
+  });
+});
+const indexes = new IndexCache();
+const terminals = new TerminalManager();
+const chatbot = new ChatBot({
+  getConfig,
+  auth,
+  alert: (html, buttons) => void telegram.notify(html, buttons),
+  runners: () => runners,
+  chat: (id) => engineOf(id) === 'codex' ? codexCatalog.get(id) : catalog.get(id),
+  folders: recentFolders,
+  send: sendFromBot,
+  create: createFromBot,
+  codexConfigured: () => codexHost.installed(),
+  rename: renameChat,
+  webUrl: (id) => (config.publicOrigins[0] ? `${config.publicOrigins[0]}/s/${id}` : undefined),
+});
+
+const EFFORTS: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const MODES: PermissionMode[] = ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'auto', 'dontAsk'];
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+// =====================================================================
+// WebSocket hub
+// =====================================================================
+
+interface Client {
+  ws: WebSocket;
+  subs: Set<string>;
+  sessionHash: string;
+}
+const clients = new Set<Client>();
+const termSockets = new Set<WebSocket>();
+
+function send(c: Client, msg: unknown) {
+  if (c.ws.readyState === 1) c.ws.send(JSON.stringify(msg));
+}
+
+function emit(sessionId: string, event: Record<string, unknown>) {
+  if (sessionId === '*') {
+    if (event.type === 'rate_limit') {
+      // An API call just happened: the plan usage moved. Refresh through a running process.
+      recordRateLimitStatus(event.info);
+      void refreshUsage(60_000, false);
+    }
+    return;
+  }
+  chatbot.onEvent(sessionId, event);
+  const msg: Record<string, unknown> = { ...event, sessionId };
+  // the turn's final text is for the Telegram bot; tabs read it from the transcript
+  delete msg.text;
+  for (const c of clients) if (c.subs.has(sessionId)) send(c, msg);
+  if (event.type === 'runner') scheduleActivity();
+  if (event.type === 'turn_end') void refreshUsage(60_000, false);
+}
+
+/** The deployed frontend build (its entry script name), so open tabs notice a redeploy. */
+const currentBuild = cachedFile<string>(path.join(WEB_DIST, 'index.html'), (t) => /src="([^"]*\/index-[^"]+\.js)"/.exec(t)?.[1] || '', '');
+
+// ---------- plan usage (5h / weekly limits) ----------
+
+let usageFetching = false;
+let lastProbeAt = 0;
+let lastSentUsage = '';
+
+function broadcastUsage() {
+  const rl = rateLimits();
+  const key = JSON.stringify(rl);
+  if (key === lastSentUsage) return;
+  lastSentUsage = key;
+  for (const c of clients) send(c, { type: 'rate_limit', rateLimits: rl });
+}
+
+/**
+ * Refetch when the data is older than `maxAgeMs`. Uses a running session process when
+ * there is one; spawning a short-lived process is reserved for the slow periodic refresh.
+ */
+async function refreshUsage(maxAgeMs: number, allowProbe: boolean) {
+  const age = Date.now() - (rateLimits()?.at || 0);
+  if (usageFetching || age < maxAgeMs) return broadcastUsage();
+  const runner = runners.all().find((r) => r.engine === 'claude' && r.state.status !== 'starting' && r.state.status !== 'closed' && r.state.status !== 'error');
+  if (!runner && (!allowProbe || Date.now() - lastProbeAt < 9 * 60_000)) return broadcastUsage();
+  usageFetching = true;
+  try {
+    if (!runner) lastProbeAt = Date.now();
+    recordPlanUsage(await (runner ? runner.planUsage() : probeUsage(config)));
+  } catch (err) {
+    console.error('plan usage refresh failed:', (err as Error).message);
+  } finally {
+    usageFetching = false;
+  }
+  broadcastUsage();
+}
+
+// While someone has the UI open: pick up copies other Claude Code processes cached, and
+// refetch every 10 minutes.
+let announcedBuild = '';
+setInterval(() => {
+  if (clients.size) void refreshUsage(10 * 60_000, true);
+  // A frontend rebuild without a server restart: tell open tabs.
+  const build = currentBuild();
+  if (announcedBuild && build !== announcedBuild) for (const c of clients) send(c, { type: 'build', build });
+  announcedBuild = build;
+}, 60_000).unref();
+
+// Host load for the sidebar meters, every sample.
+onSample((system) => {
+  for (const c of clients) send(c, { type: 'system', system });
+  // the expiry timer and manual switches change these files behind our back
+  broadcastAccess();
+});
+
+// ---------- site and Tailscale access toggles ----------
+
+let lastAccess = '';
+function broadcastAccess(toggles: AccessToggle[] = listAccess(config.access)) {
+  const key = JSON.stringify(toggles);
+  if (key === lastAccess) return;
+  lastAccess = key;
+  for (const c of clients) send(c, { type: 'access', toggles });
+}
+
+let activityTimer: NodeJS.Timeout | null = null;
+function scheduleActivity() {
+  if (activityTimer) return;
+  activityTimer = setTimeout(() => {
+    activityTimer = null;
+    const msg = { type: 'activity', activity: activity() };
+    for (const c of clients) send(c, msg);
+  }, 150);
+}
+
+const runners = new RunnerManager(getConfig, emit, scheduleActivity, { codex: codexRunnerFactory(codexHost, codexAccount) });
+const archiveCleanup = new ArchiveCleanup({
+  archived: (id) => Boolean(state.data.archived[id]),
+  runner: (id) => runners.get(id),
+  isCodex: (id) => engineOf(id) === 'codex',
+  server: () => codexHost.server(),
+});
+let archiveSweepRunning = false;
+async function sweepArchivedCodex() {
+  const server = codexHost.server();
+  if (!server || archiveSweepRunning) return;
+  archiveSweepRunning = true;
+  try {
+    let cursor: string | null = null;
+    do {
+      const page: { data: string[]; nextCursor: string | null } = await server.request('thread/loaded/list', { cursor, limit: 100 }, 10000);
+      for (const id of page.data) {
+        if (!state.data.archived[id]) continue;
+        try { await archiveCleanup.clean(id); }
+        catch (err) { console.error('[codex] не удалось выгрузить архивный чат:', (err as Error).message); }
+      }
+      cursor = page.nextCursor;
+    } while (cursor && codexHost.server() === server);
+  } catch (err) {
+    console.error('[codex] не удалось проверить архивные чаты:', (err as Error).message);
+  } finally { archiveSweepRunning = false; }
+}
+setInterval(() => void sweepArchivedCodex(), 30_000).unref();
+const codexHistories = new CodexHistories(
+  () => codexHost.server(),
+  (id) => feeds.has(id) || Boolean(runners.get(id)),
+  undefined,
+  {
+    claim: (id, item) => {
+      const r = runners.get(id);
+      if (r instanceof CodexRunner) r.claimUser(item);
+    },
+    uuidOf: (id, itemId) => {
+      const r = runners.get(id);
+      return r instanceof CodexRunner ? r.userUuidOf(itemId) : undefined;
+    },
+  },
+);
+
+function activity() {
+  const out: Record<string, { status: string; pending: number }> = {};
+  for (const r of runners.all()) out[r.sessionId] = { status: r.state.status, pending: r.state.pending.length };
+  return out;
+}
+
+// =====================================================================
+// Live transcript feeds: tail the JSONL of every session someone watches
+// =====================================================================
+
+interface Feed {
+  sessionId: string;
+  clients: Set<Client>;
+  file?: string;
+  idx?: HistoryIndex;
+  watcher?: fs.FSWatcher;
+  timer: NodeJS.Timeout;
+  running: boolean;
+  dirty: boolean;
+  closed: boolean;
+  debounce?: NodeJS.Timeout;
+  /** clients that subscribed before the transcript file existed */
+  waiting: Set<Client>;
+  /**
+   * What this feed has already broadcast. Kept separately from the index because
+   * HTTP reads also call idx.update() and would otherwise "consume" new entries.
+   */
+  sentTotal: number;
+  sentEpoch: number;
+  sentResults: number;
+}
+const feeds = new Map<string, Feed>();
+
+function feedSend(feed: Feed, msg: Record<string, unknown>) {
+  const out = { ...msg, sessionId: feed.sessionId };
+  for (const c of feed.clients) send(c, out);
+}
+
+function markSent(feed: Feed, idx: HistoryIndex) {
+  feed.sentTotal = idx.total;
+  feed.sentEpoch = idx.epoch;
+  feed.sentResults = idx.resultCount;
+}
+
+async function feedCheck(feed: Feed) {
+  if (feed.running) {
+    feed.dirty = true;
+    return;
+  }
+  feed.running = true;
+  try {
+    do {
+      feed.dirty = false;
+      if (feed.closed) return;
+      if (engineOf(feed.sessionId) === 'codex') {
+        // История Codex-чата не лежит в файле: обновления приходят через codexNotify, файла и fs.watch нет.
+        const idx = codexHistoryFor(feed.sessionId) ?? (await codexEnsureHistory(feed.sessionId));
+        if (feed.closed || !idx) return;
+        const r = await adoptHistory(feed, idx, {
+          markSent,
+          broadcast: feedSend,
+          sendTo: send,
+        });
+        if (r === 'closed') return;
+        if (r === 'adopted') continue;
+      }
+      if (!feed.idx) {
+        const file = await catalog.locate(feed.sessionId);
+        if (!file || feed.closed) return;
+        const idx = await indexes.acquire(file);
+        if (feed.closed) {
+          indexes.release(file);
+          return;
+        }
+        feed.file = file;
+        feed.idx = idx;
+        try {
+          feed.watcher = fs.watch(file, () => {
+            clearTimeout(feed.debounce);
+            feed.debounce = setTimeout(() => void feedCheck(feed), 30);
+          });
+        } catch {
+          /* polling fallback still runs */
+        }
+        markSent(feed, idx);
+        for (const c of feed.waiting) send(c, { type: 'reset', sessionId: feed.sessionId, epoch: idx.epoch });
+        feed.waiting.clear();
+        continue;
+      }
+      const idx = feed.idx;
+      await idx.update();
+      if (feed.closed) return;
+      if (idx.epoch !== feed.sentEpoch) {
+        markSent(feed, idx);
+        feedSend(feed, { type: 'reset', epoch: idx.epoch });
+        continue;
+      }
+      if (idx.total > feed.sentTotal) {
+        const w = await idx.itemsFrom(feed.sentTotal);
+        if (w.epoch === feed.sentEpoch && w.items.length) {
+          feed.sentTotal = w.start + w.items.length;
+          feedSend(feed, { type: 'items', ...w });
+        }
+      }
+      if (idx.resultCount > feed.sentResults) {
+        const ids = idx.resultIdsFrom(feed.sentResults);
+        feed.sentResults += ids.length;
+        feedSend(feed, { type: 'tool_results', results: await idx.readToolResults(ids) });
+      }
+    } while (feed.dirty);
+  } catch (err) {
+    console.error('feed check failed', feed.sessionId, err);
+  } finally {
+    feed.running = false;
+  }
+}
+
+async function subscribe(c: Client, sessionId: string, total: number, epoch: number) {
+  c.subs.add(sessionId);
+  let feed = feeds.get(sessionId);
+  if (!feed) {
+    const f: Feed = {
+      sessionId,
+      clients: new Set(),
+      timer: undefined as unknown as NodeJS.Timeout,
+      running: false,
+      dirty: false,
+      closed: false,
+      waiting: new Set(),
+      sentTotal: 0,
+      sentEpoch: 0,
+      sentResults: 0,
+    };
+    f.timer = setInterval(() => void feedCheck(f), 1500);
+    feeds.set(sessionId, f);
+    feed = f;
+  }
+  feed.clients.add(c);
+  const runner = runners.get(sessionId);
+  send(c, { type: 'runner', sessionId, state: runner ? runner.snapshot() : null });
+  await feedCheck(feed);
+  const idx = feed.idx;
+  if (!idx) {
+    feed.waiting.add(c);
+    return;
+  }
+  if (idx.epoch !== epoch) send(c, { type: 'reset', sessionId, epoch: idx.epoch });
+  else if (idx.total > total) send(c, { type: 'items', sessionId, ...(await idx.itemsFrom(total)) });
+}
+
+function unsubscribe(c: Client, sessionId: string) {
+  c.subs.delete(sessionId);
+  const feed = feeds.get(sessionId);
+  if (!feed) return;
+  feed.clients.delete(c);
+  feed.waiting.delete(c);
+  if (!feed.clients.size) {
+    feed.closed = true;
+    clearInterval(feed.timer);
+    clearTimeout(feed.debounce);
+    feed.watcher?.close();
+    if (feed.file && feed.idx) indexes.release(feed.file);
+    feeds.delete(sessionId);
+  }
+}
+
+// =====================================================================
+// Session list with archive/live/running flags, pushed as diffs
+// =====================================================================
+
+function listItems(): ListItem[] {
+  const live = liveProcesses();
+  return buildListItems(catalog.list(), codexCatalog.list(), state.data.archived, (id) => {
+    const p = live.get(id);
+    return p && !runners.get(id) ? { pid: p.pid, entrypoint: p.entrypoint } : null;
+  });
+}
+
+// Зависший Codex не должен задерживать список Claude: ждём его недолго, дальше отдаём прежний список
+const CODEX_WAIT_MS = 1500;
+// Чат Codex после перезапуска сервера: полный `thread/list` бывает медленным, ждём дольше
+const CODEX_RESOLVE_MS = 5000;
+const refreshCatalogs = () => Promise.all([catalog.refresh(), codexCatalog.refreshWithin(CODEX_WAIT_MS)]);
+
+let lastSent = new Map<string, string>();
+async function pushSessionDiffs() {
+  if (!clients.size) return;
+  await refreshCatalogs();
+  const { next, upserts, removed } = diffItems(lastSent, listItems());
+  lastSent = next;
+  if (upserts.length || removed.length) {
+    for (const c of clients) send(c, { type: 'sessions', upserts, removed });
+  }
+}
+setInterval(() => void pushSessionDiffs(), 3000).unref();
+
+// ---------- terminals: the list changes from the browser, SSH or a shell exiting ----------
+
+let lastTerminals = '';
+let terminalsBusy = false;
+let terminalsDirty = false;
+async function pushTerminals() {
+  if (!clients.size) return;
+  if (terminalsBusy) {
+    terminalsDirty = true;
+    return;
+  }
+  terminalsBusy = true;
+  try {
+    do {
+      terminalsDirty = false;
+      const list = await terminals.list();
+      const json = JSON.stringify(list);
+      if (json === lastTerminals) continue;
+      lastTerminals = json;
+      for (const c of clients) send(c, { type: 'terminals', terminals: list });
+    } while (terminalsDirty);
+  } finally {
+    terminalsBusy = false;
+  }
+}
+setInterval(() => void pushTerminals(), 3000).unref();
+
+// =====================================================================
+// Model / command lists (from a short-lived probe, cached)
+// =====================================================================
+
+let modelsCache: { at: number; models: any[] } | null = null;
+
+/** Haiku 5.5 is missing from the CLI's list while the `haiku` alias still points at 4.5, so it is added by its full id. */
+const HAIKU_5_5 = {
+  value: 'claude-haiku-5-5',
+  resolvedModel: 'claude-haiku-5-5',
+  displayName: 'Haiku 5.5',
+  description: 'Haiku 5.5 · Fastest for quick answers',
+  supportsEffort: true,
+  supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
+  supportsAdaptiveThinking: true,
+  supportsAutoMode: true,
+  supportsThinkingOff: false,
+};
+const withHaiku55 = (models: any[]) => (models.some((m) => m.resolvedModel === HAIKU_5_5.value || m.value === HAIKU_5_5.value) ? models : [...models, HAIKU_5_5]);
+const commandsCache = new Map<string, { at: number; commands: any[] }>();
+
+/** Навыки Codex: через раннер в этой папке, иначе напрямую через app-server (запускается при необходимости). */
+async function getCodexCommands(cwd: string) {
+  const runner = runners.all().find((r) => r.engine === 'codex' && r.cwd === cwd && r.state.status !== 'starting');
+  if (runner) return runner.supportedCommands();
+  if (!codexHost.installed()) return [];
+  try {
+    const server = await codexHost.ensure();
+    return await skillCommands(server, cwd, await codexHost.threadEnv(cwd));
+  } catch {
+    return [];
+  }
+}
+
+async function getCommands(cwd: string) {
+  const runner = runners.all().find((r) => r.engine === 'claude' && r.cwd === cwd && r.state.status !== 'starting');
+  if (runner) {
+    try {
+      const commands = await runner.supportedCommands();
+      commandsCache.set(cwd, { at: Date.now(), commands });
+      return commands;
+    } catch {
+      /* fall through to probe */
+    }
+  }
+  const hit = commandsCache.get(cwd);
+  if (hit && Date.now() - hit.at < 10 * 60_000) return hit.commands;
+  const { commands, models } = await probe(config, cwd);
+  commandsCache.set(cwd, { at: Date.now(), commands });
+  if (models.length) modelsCache = { at: Date.now(), models: withHaiku55(models) };
+  return commands;
+}
+
+/** Any live session process can list models; a probe is the fallback. An empty list is never cached. */
+async function getModels() {
+  if (modelsCache && Date.now() - modelsCache.at < 30 * 60_000) return modelsCache.models;
+  let models: any[] = [];
+  for (const r of runners.all()) {
+    if (r.engine !== 'claude' || r.state.status === 'starting' || r.state.status === 'closed' || r.state.status === 'error') continue;
+    models = await r.supportedModels().catch(() => []);
+    if (models.length) break;
+  }
+  if (!models.length) {
+    const p = await probe(config, os.homedir());
+    commandsCache.set(os.homedir(), { at: Date.now(), commands: p.commands });
+    models = p.models;
+  }
+  if (!models.length) return models;
+  modelsCache = { at: Date.now(), models: withHaiku55(models) };
+  return modelsCache.models;
+}
+
+// =====================================================================
+// HTTP server
+// =====================================================================
+
+const app = Fastify({
+  trustProxy: '127.0.0.1',
+  bodyLimit: 30 * 1024 * 1024,
+  logger: { level: 'warn' },
+});
+
+function allowedOrigins(): Set<string> {
+  const port = config.port;
+  return new Set([...config.publicOrigins, `http://127.0.0.1:${port}`, `http://localhost:${port}`]);
+}
+
+function parseCookies(header: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const part of (header || '').split(';')) {
+    const i = part.indexOf('=');
+    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+  }
+  return out;
+}
+
+function fail(reply: FastifyReply, status: number, error: string) {
+  return reply.code(status).send({ error });
+}
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    webSession?: { hash: string; id: string };
+  }
+}
+
+// Deny by default: decide on the *matched route pattern*, never on the raw URL —
+// the router decodes %-escapes, so "/%61pi/sessions" matches "/api/sessions".
+// `undefined` = no route matched (404 / SPA fallback), which serves no data.
+const PUBLIC_ROUTES = new Set<string | undefined>([undefined, '/', '/*', '/api/auth/login', '/api/auth/status']);
+
+app.addHook('onRequest', async (req, reply) => {
+  // 1. IP allowlist (the firewall and Caddy check it too).
+  if (!auth.ipPermitted(req.ip)) {
+    reply.code(403).header('connection', 'close').send('Forbidden');
+    return reply;
+  }
+  // 2. Host header — blocks DNS rebinding.
+  const origins = allowedOrigins();
+  const hostOk = [...origins].some((o) => new URL(o).host === req.headers.host);
+  if (!hostOk) {
+    reply.code(421).send('Misdirected request');
+    return reply;
+  }
+  // 3. CSRF: every mutating request needs same-origin + a custom header.
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    const origin = req.headers.origin;
+    if ((origin && !origins.has(origin)) || req.headers['x-cw'] !== '1') {
+      reply.code(403).send({ error: 'CSRF check failed' });
+      return reply;
+    }
+  }
+  // 4. Session for everything that isn't explicitly public.
+  if (PUBLIC_ROUTES.has(req.routeOptions.url)) return;
+  const token = parseCookies(req.headers.cookie)[COOKIE_NAME];
+  const s = auth.validate(token, req.ip, String(req.headers['user-agent'] || ''));
+  if (!s) {
+    reply.code(401).send({ error: 'unauthorized' });
+    return reply;
+  }
+  req.webSession = { hash: s.hash, id: s.id };
+});
+
+app.addHook('onSend', async (req, reply, payload) => {
+  // a route may set a stricter one (served user files)
+  if (!reply.hasHeader('content-security-policy')) {
+    reply.header(
+      'content-security-policy',
+      "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; " +
+        "connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+    );
+  }
+  reply.header('x-content-type-options', 'nosniff');
+  if (!reply.hasHeader('x-frame-options')) reply.header('x-frame-options', 'DENY');
+  reply.header('referrer-policy', 'no-referrer');
+  reply.header('permissions-policy', 'camera=(), microphone=(self), geolocation=(), payment=()');
+  reply.header('cross-origin-opener-policy', 'same-origin');
+  reply.header('cross-origin-resource-policy', 'same-origin');
+  if (req.routeOptions.url?.startsWith('/api/') && !reply.hasHeader('cache-control')) reply.header('cache-control', 'no-store');
+  return payload;
+});
+
+await app.register(fastifyCompress, { threshold: 2048 });
+await app.register(fastifyWebsocket, { options: { maxPayload: 1024 * 1024 } });
+
+// ---------- auth ----------
+
+app.get('/api/auth/status', async (req) => {
+  const token = parseCookies(req.headers.cookie)[COOKIE_NAME];
+  const s = auth.validate(token, req.ip, String(req.headers['user-agent'] || ''));
+  return { configured: auth.configured, authenticated: Boolean(s), locked: Boolean(auth.getLock()) };
+});
+
+app.post('/api/auth/login', async (req, reply) => {
+  const b = (req.body || {}) as Record<string, unknown>;
+  const str = (v: unknown) => (typeof v === 'string' ? v.slice(0, 500) : '');
+  const res = await auth.login(req.ip, String(req.headers['user-agent'] || ''), str(b.username), str(b.password), str(b.code));
+  if (!res.ok) {
+    if (res.retryAfterSec) reply.header('retry-after', String(res.retryAfterSec));
+    return fail(reply, res.status, res.error);
+  }
+  reply.header(
+    'set-cookie',
+    `${COOKIE_NAME}=${res.token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${res.maxAgeSec}`,
+  );
+  return { ok: true };
+});
+
+app.post('/api/auth/logout', async (req, reply) => {
+  auth.logout(req.webSession!.hash);
+  reply.header('set-cookie', `${COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`);
+  return { ok: true };
+});
+
+app.get('/api/auth/sessions', async (req) => ({ sessions: auth.list(req.webSession!.hash), telegram: telegram.enabled }));
+
+app.post('/api/auth/revoke', async (req, reply) => {
+  const b = (req.body || {}) as { id?: string; all?: boolean };
+  if (b.all) {
+    auth.revokeAll();
+    for (const c of clients) c.ws.close(4001, 'revoked');
+    for (const ws of termSockets) ws.close(4001, 'revoked');
+    reply.header('set-cookie', `${COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`);
+  } else if (typeof b.id === 'string') {
+    auth.revoke(b.id);
+  }
+  return { ok: true };
+});
+
+// ---------- bootstrap / meta ----------
+
+function projectSuggestions(): string[] {
+  const set = new Set<string>();
+  for (const s of catalog.list()) if (s.cwd) set.add(s.cwd);
+  for (const root of config.projectRoots) {
+    try {
+      for (const d of fs.readdirSync(root, { withFileTypes: true })) {
+        if (!d.isDirectory() || d.name.startsWith('.')) continue;
+        const p = path.join(root, d.name);
+        set.add(p);
+        try {
+          for (const d2 of fs.readdirSync(p, { withFileTypes: true })) {
+            if (d2.isDirectory() && !d2.name.startsWith('.')) set.add(path.join(p, d2.name));
+          }
+        } catch {
+          /* unreadable */
+        }
+      }
+    } catch {
+      /* missing root */
+    }
+  }
+  set.add(os.homedir());
+  return [...set].filter((p) => fs.existsSync(p)).sort();
+}
+
+app.get('/api/bootstrap', async (req) => {
+  await catalog.ready;
+  const tz = (req.query as Record<string, string>).tz;
+  if (validZone(tz) && tz !== state.data.browserZone) {
+    state.data.browserZone = tz;
+    state.save();
+  }
+  const models = await getModels().catch((err) => {
+    console.error('model probe failed', err);
+    return [];
+  });
+  return {
+    home: os.homedir(),
+    defaults: claudeDefaults(),
+    lastUsed: { ...state.data.defaults, engine: state.data.defaults.engine ?? 'claude' },
+    codexLastUsed: state.data.codexDefaults,
+    models,
+    efforts: EFFORTS,
+    modes: MODES,
+    projects: projectSuggestions(),
+    rateLimits: rateLimits(),
+    activity: activity(),
+    telegram: telegram.enabled,
+    projectNames: state.data.projectNames,
+    limits: LIMITS,
+    serverTime: Date.now(),
+    access: listAccess(config.access),
+    voice: transcriber.available(),
+    codex: await codexBootstrap(),
+  };
+});
+
+/** Codex для экрана: без CLI — `configured: false`; без входа лимиты и модели пустые. Ошибки Codex bootstrap не роняют. */
+async function codexBootstrap() {
+  const configured = codexHost.installed();
+  const out = { configured, loggedIn: false, pending: undefined as true | undefined, limits: null as CodexLimits | null, models: [] as CodexModelInfo[], modes: CODEX_MODES };
+  if (!configured) return out;
+  // зависший app-server не должен держать весь bootstrap: ждём недолго, остальное дочитается в фоне (придёт `codex` по ws)
+  const o = await codexAccount.overview(() => codexHost.ensure());
+  if (o.loggedIn === null) out.pending = true;
+  return { ...out, loggedIn: o.loggedIn === true, limits: o.limits, models: o.models };
+}
+
+// Prior process is gone (systemd KillMode=control-group); discard crash leftovers.
+fs.rmSync(path.join(LOGIN_BROWSER_DIR, 'sessions'), { recursive: true, force: true });
+const claudeLogin = new ClaudeLogin(() => config.claudePath);
+const loginBrowser = new LoginBrowser({
+  createRuntime: (size) => createBrowserRuntime(size),
+  providers: {
+    claude: claudeLogin,
+    codex: codexLoginAdapter(async () => { await codexHost.ensure(); codexAccount.sync(); return codexAccount; }),
+  },
+});
+registerLoginBrowserRoutes(app, {
+  manager: loginBrowser,
+  claude: claudeLogin,
+  available: () => browserAvailability(),
+  owner: (req) => req.webSession!.hash,
+  origins: allowedOrigins,
+  isAlive: (owner) => auth.isAlive(owner),
+});
+
+// Вход в Codex по подписке. Код и ссылка уходят только в ответе на авторизованный запрос и нигде не хранятся.
+registerCodexContextRoutes(app, () => codexHost.ensure());
+registerSubagentRoutes(app, {
+  engineOf,
+  claude: new ClaudeSubagents((id) => catalog.locate(id), (id) => runners.get(id)?.state.subagents),
+  codex: new CodexSubagents(() => codexHost.ensure(), codexRollouts),
+});
+
+async function codexReady(reply: FastifyReply): Promise<boolean> {
+  try {
+    await codexHost.ensure();
+    codexAccount.sync();
+    return true;
+  } catch (err) {
+    fail(reply, 503, (err as Error).message);
+    return false;
+  }
+}
+
+// Зависший app-server не должен держать запрос минуту: через 5 с — 504
+app.get('/api/codex/account', async (_req, reply) => {
+  const status = async () => {
+    if (codexHost.installed()) {
+      try {
+        await codexHost.ensure();
+      } catch (err) {
+        throw new ChatError(503, (err as Error).message);
+      }
+      codexAccount.sync();
+    }
+    return codexAccount.status();
+  };
+  try {
+    return await withinMs(status(), 5000, 'Codex не отвечает');
+  } catch (err) {
+    return fail(reply, err instanceof ChatError ? err.status : 500, (err as Error).message);
+  }
+});
+
+app.post('/api/codex/login', async (_req, reply) => {
+  if (!(await codexReady(reply))) return;
+  try {
+    return await codexAccount.startLogin();
+  } catch (err) {
+    return fail(reply, 502, (err as Error).message);
+  }
+});
+
+app.post('/api/codex/login/cancel', async (req, reply) => {
+  const loginId = (req.body as any)?.loginId;
+  if (typeof loginId !== 'string' || !loginId) return fail(reply, 400, 'loginId обязателен');
+  if (!(await codexReady(reply))) return;
+  try {
+    await codexAccount.cancelLogin(loginId);
+    return { ok: true };
+  } catch (err) {
+    return fail(reply, 502, (err as Error).message);
+  }
+});
+
+app.post('/api/codex/logout', async (_req, reply) => {
+  if (!(await codexReady(reply))) return;
+  try {
+    await codexAccount.logout();
+    return { ok: true };
+  } catch (err) {
+    return fail(reply, 502, (err as Error).message);
+  }
+});
+
+codexAccount.onEvent((e) => {
+  if (e.kind === 'limits') for (const c of clients) send(c, { type: 'rate_limit', engine: 'codex', limits: e.limits });
+  // фоновое дочитывание после таймаута bootstrap (обработка в вебе — задача 11)
+  if (e.kind === 'codex') for (const c of clients) send(c, { type: 'codex', loggedIn: e.loggedIn, models: e.models, limits: e.limits });
+});
+
+app.get('/api/commands', async (req, reply) => {
+  let cwd = String((req.query as any).cwd || os.homedir());
+  try {
+    fs.accessSync(cwd, fs.constants.R_OK | fs.constants.X_OK);
+  } catch {
+    cwd = os.homedir();
+  }
+  try {
+    return { commands: (req.query as any).engine === 'codex' ? await getCodexCommands(cwd) : await getCommands(cwd) };
+  } catch (err) {
+    return fail(reply, 500, (err as Error).message);
+  }
+});
+
+registerUsageRoutes(app, { catalog, codexCatalog, codexHost, codexAccount });
+
+app.get('/api/system', async (req) => {
+  const since = Number((req.query as Record<string, string>).since) || 0;
+  const pids = new Map<number, string>();
+  for (const p of liveProcesses().values()) pids.set(p.pid, p.sessionId);
+  const processes = await topProcesses(pids);
+  const chats: Record<string, string> = {};
+  for (const p of processes) if (p.session) chats[p.session] = catalog.get(p.session)?.title || p.session;
+  return {
+    now: systemNow(),
+    history: historySince(since),
+    disks: disks(),
+    hostname: os.hostname(),
+    uptime: os.uptime(),
+    processes,
+    chats,
+  };
+});
+
+// ---------- sessions ----------
+
+app.get('/api/sessions', async () => {
+  await catalog.ready;
+  await refreshCatalogs();
+  // The order comes with the list: shown without it, the list would jump once it arrives, and a reconnect refreshes both.
+  return { sessions: listItems(), activity: activity(), sidebarOrder: sidebarOrder() };
+});
+
+function sessionId(req: FastifyRequest, reply: FastifyReply): string | null {
+  const id = (req.params as any).id;
+  if (typeof id !== 'string' || !UUID_RE.test(id)) {
+    fail(reply, 400, 'bad session id');
+    return null;
+  }
+  return id;
+}
+
+function engineOf(id: string): Engine {
+  return engineFor(state.data.engines, id, codexCatalog.has(id));
+}
+
+function codexHistoryFor(id: string): HistoryIndex | null {
+  return codexHistories.forId(id);
+}
+
+// app-server не поднимается сам: после перезапуска сервера он стартует при первом обращении к чату Codex.
+// Неудачу не повторяем чаще раза в 10 с (таймер ленты опрашивает раз в 1,5 с).
+let codexEnsureBlockedUntil = 0;
+async function codexEnsureHistory(id: string): Promise<HistoryIndex | null> {
+  if (!codexHost.installed() || Date.now() < codexEnsureBlockedUntil) return null;
+  try {
+    await codexHost.ensure();
+  } catch {
+    codexEnsureBlockedUntil = Date.now() + 10_000;
+    return null;
+  }
+  return codexHistoryFor(id);
+}
+
+/** Уведомление app-server по Codex-чату (`item/started|completed`, `turn/completed`): дописать в историю и разослать подписчикам. */
+async function codexNotify(id: string, n: { method: string; params?: any }) {
+  await codexHistories.notify(id, n, async (id) => {
+    const feed = feeds.get(id);
+    if (feed) await feedCheck(feed);
+  });
+}
+
+async function sessionIndex(id: string): Promise<HistoryIndex | null> {
+  if (engineOf(id) === 'codex') {
+    const idx = codexHistoryFor(id) ?? (await codexEnsureHistory(id));
+    if (idx) await idx.update();
+    return idx;
+  }
+  const file = await catalog.locate(id);
+  return file ? indexes.get(file) : null;
+}
+
+app.get('/api/sessions/:id', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  await refreshCatalogs();
+  const s = listItems().find((x) => x.id === id) || null;
+  const runner = runners.get(id);
+  if (!s && !runner) return fail(reply, 404, 'not found');
+  return { session: s, runner: runner ? runner.snapshot() : null, settings: state.data.sessionSettings[id] || {} };
+});
+
+app.get('/api/sessions/:id/messages', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  const idx = await sessionIndex(id);
+  if (!idx) return { total: 0, epoch: 0, start: 0, items: [], toolResults: {}, missing: true };
+  const q = req.query as Record<string, string>;
+  const num = (v: string | undefined) => (v === undefined || v === '' ? undefined : Number(v));
+  return idx.window({ tail: num(q.tail), before: num(q.before), after: num(q.after), limit: num(q.limit) });
+});
+
+app.get('/api/sessions/:id/tool-result/:toolUseId', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  const idx = await sessionIndex(id);
+  const toolUseId = String((req.params as any).toolUseId);
+  const r = idx ? (await idx.readToolResults([toolUseId], LIMITS.fullResult))[toolUseId] : null;
+  return r || fail(reply, 404, 'not found');
+});
+
+app.get('/api/sessions/:id/entry/:uuid', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  const idx = await sessionIndex(id);
+  const item = idx ? await idx.fullEntry(String((req.params as any).uuid)) : null;
+  return item || fail(reply, 404, 'not found');
+});
+
+app.get('/api/sessions/:id/image/:uuid/:block', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  const idx = await sessionIndex(id);
+  const p = req.params as any;
+  const img = idx ? await idx.image(String(p.uuid), Number(p.block)) : null;
+  if (!img) return fail(reply, 404, 'not found');
+  reply.header('content-type', img.mediaType).header('cache-control', 'private, max-age=86400');
+  return reply.send(img.data);
+});
+
+// ---------- driving Claude ----------
+
+interface ImageIn {
+  mediaType: string;
+  data: string;
+}
+
+function buildContent(text: unknown, images: unknown): string | any[] | null {
+  const t = typeof text === 'string' ? text : '';
+  const imgs = Array.isArray(images) ? (images as ImageIn[]).slice(0, 8) : [];
+  const blocks: any[] = [];
+  for (const img of imgs) {
+    if (!/^image\/(png|jpeg|gif|webp)$/.test(img?.mediaType) || typeof img.data !== 'string') continue;
+    if (img.data.length > 7_000_000) continue; // ~5 MB decoded
+    blocks.push({ type: 'image', source: { type: 'base64', media_type: img.mediaType, data: img.data } });
+  }
+  if (!blocks.length) return t.trim() ? t : null;
+  if (t.trim()) blocks.push({ type: 'text', text: t });
+  return blocks;
+}
+
+function cleanSettings(b: any): SessionSettings {
+  const out: SessionSettings = {};
+  if (typeof b?.model === 'string' && /^[\w.\-[\]]{1,80}$/.test(b.model)) out.model = b.model;
+  if (EFFORTS.includes(b?.effort)) out.effort = b.effort;
+  if (MODES.includes(b?.permissionMode)) out.permissionMode = b.permissionMode;
+  if (typeof b?.fast === 'boolean') out.fast = b.fast;
+  return out;
+}
+
+/** Что нужно маршрутам, чтобы создать или продолжить Codex-чат. */
+const codexDeps = { host: codexHost, account: codexAccount, catalog: codexCatalog, state, runners };
+
+const sendError = (reply: FastifyReply, err: unknown) => fail(reply, err instanceof ChatError || err instanceof GoalError ? err.status : 409, (err as Error).message);
+
+const resolveEngine = (id: string) =>
+  resolveEngineOf(
+    {
+      engineOf,
+      claudeHas: (x) => Boolean(catalog.get(x)),
+      refreshClaude: () => catalog.refresh(),
+      codexInstalled: () => codexHost.installed(),
+      ensureCodex: () => codexHost.ensure(),
+      refreshCodex: () => codexCatalog.refreshWithin(CODEX_RESOLVE_MS),
+    },
+    id,
+  );
+
+/** A GET reads the saved goal without resuming the thread; mutations need a hosted runner. */
+async function goalThread(id: string) {
+  if ((await resolveEngine(id)) !== 'codex') throw new GoalError(400, 'Цели доступны только в Codex');
+  const server = await codexHost.ensure();
+  const cwd = runners.get(id)?.cwd || codexCatalog.get(id)?.cwd || await codexThreadCwd(server, id);
+  if (!cwd) throw new GoalError(404, 'Чат не найден');
+  return { server, cwd };
+}
+
+async function goalRunner(id: string): Promise<CodexRunner> {
+  const { cwd } = await goalThread(id);
+  let r = runners.get(id);
+  if (!r) {
+    const settings = state.data.sessionSettings[id] || {};
+    if (settings.fast) await codexModels(codexDeps);
+    if (!runners.hasRoom()) throw new GoalError(409, runners.fullMessage());
+    r = runners.start({ engine: 'codex', sessionId: id, cwd, resume: id, settings });
+  }
+  if (!(r instanceof CodexRunner)) throw new GoalError(400, 'Цели доступны только в Codex');
+  return r;
+}
+
+registerGoalRoutes(app, {
+  read: async (id) => {
+    const { server } = await goalThread(id);
+    const r = runners.get(id);
+    if (r instanceof CodexRunner) return r.getGoal();
+    return (await server.request<{ goal: ThreadGoal | null }>('thread/goal/get', { threadId: id })).goal;
+  },
+  update: async (id, patch) => (await goalRunner(id)).setGoal(patch),
+  clear: async (id) => (await goalRunner(id)).clearGoal(),
+});
+
+app.post('/api/sessions', async (req, reply) => {
+  const b = (req.body || {}) as any;
+  const cwd = typeof b.cwd === 'string' ? path.resolve(b.cwd) : '';
+  if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return fail(reply, 400, 'Папка не существует');
+  const content = buildContent(b.text, b.images);
+  if (!content) return fail(reply, 400, 'Пустое сообщение');
+  const engine: Engine = b.engine === 'claude' || b.engine === 'codex' ? b.engine : (state.data.defaults.engine ?? 'claude');
+  const uuid = typeof b.uuid === 'string' && UUID_RE.test(b.uuid) ? b.uuid : undefined;
+  if (engine === 'codex') {
+    try {
+      // зависший app-server не держит создание чата дольше 10 с
+      const models = await withinMs(prepareCodex(codexDeps), 10_000, 'Codex временно недоступен');
+      const settings = parseCodexSettings(b, models);
+      const goal = b.goal === undefined ? undefined : parseGoalUpdate(b.goal);
+      if (goal && !goal.objective) return fail(reply, 400, 'Введите цель');
+      const id = await openCodexChat(codexDeps, { cwd, settings, content, uuid, goal });
+      // модель и усилие Codex не кладём в общие «последние»: они не подходят Claude
+      state.data.defaults = { ...state.data.defaults, cwd, engine };
+      state.save();
+      return { id };
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  }
+  const settings = cleanSettings(b);
+  const id = randomUUID();
+  state.data.sessionSettings[id] = settings;
+  state.data.defaults = { ...state.data.defaults, ...settings, cwd, engine };
+  state.save();
+  try {
+    const runner = runners.start({ sessionId: id, cwd, settings });
+    runner.send(content, uuid);
+  } catch (err) {
+    return fail(reply, 409, (err as Error).message);
+  }
+  return { id };
+});
+
+app.post('/api/sessions/:id/send', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  await archiveCleanup.wait(id).catch(() => {});
+  archiveCleanup.forget(id);
+  const b = (req.body || {}) as any;
+  const capacityRetry = b.capacityRetry === true;
+  if (capacityRetry && (typeof b.turnId !== 'string' || !b.turnId || b.turnId.length > 256)) return fail(reply, 400, 'Не указан прерванный ход');
+  if (capacityRetry && (b.fork || b.queue)) return fail(reply, 400, 'Продолжение выполняется в текущем чате');
+  const content = capacityRetry ? CAPACITY_CONTINUE : buildContent(b.text, b.images);
+  if (!content) return fail(reply, 400, 'Пустое сообщение');
+  const uuid = typeof b.uuid === 'string' && UUID_RE.test(b.uuid) ? b.uuid : undefined;
+  let runner = runners.get(id);
+  if (capacityRetry && (runner?.engine ?? await resolveEngine(id)) !== 'codex') return fail(reply, 400, 'Продолжение доступно только в Codex');
+  // A process we start now has nothing to wait for.
+  const queue = b.queue === true && Boolean(runner);
+  if (typeof content === 'string' && content.trim() === '/compact' && !queue && (runner?.busy || runner?.state.compacting)) return fail(reply, 409, 'Дождитесь завершения ответа');
+  try {
+    let savedTurnId: string | undefined;
+    if (capacityRetry && !runner?.state.lastResult) {
+      savedTurnId = await savedCapacityTurnId(await codexHost.ensure(), id);
+      if (savedTurnId !== b.turnId) return fail(reply, 409, 'Этот ход уже завершён или продолжен');
+    }
+    if (!runner && (await resolveEngine(id)) === 'codex') {
+      const settings = state.data.sessionSettings[id] || {};
+      // после падения app-server каталог пуст, пока он не поднялся: поднимаем и перечитываем
+      let server: AppServer;
+      try {
+        server = await codexHost.ensure();
+      } catch {
+        return fail(reply, 409, 'Не удалось запустить Codex');
+      }
+      // каталог мог ещё не дочитать полный `thread/list`: существование и папку тогда спрашиваем у самого треда
+      const cwd = codexCatalog.get(id)?.cwd ?? (await codexThreadCwd(server, id));
+      if (!cwd) return fail(reply, 404, 'Сессия не найдена');
+      const s = { cwd };
+      if (settings.fast) await codexModels(codexDeps); // быстрый режим без списка моделей не знает своего уровня
+      if (b.fork) {
+        const newId = await openCodexChat(codexDeps, { cwd: s.cwd, settings, content, uuid, fromId: id });
+        return { id: newId, forked: true };
+      }
+      await archiveCleanup.wait(id).catch(() => {});
+      archiveCleanup.forget(id);
+      runner = runners.get(id) ?? runners.start({ engine: 'codex', sessionId: id, cwd: s.cwd, resume: id, settings });
+    } else if (!runner) {
+      await catalog.refresh();
+      const s = catalog.get(id);
+      if (!s?.cwd) return fail(reply, 404, 'Сессия не найдена');
+      const live = liveProcesses().get(id);
+      const settings = state.data.sessionSettings[id] || {};
+      if (live || b.fork) {
+        if (!b.fork) return fail(reply, 409, 'live');
+        const newId = randomUUID();
+        state.data.sessionSettings[newId] = { ...settings };
+        state.save();
+        const forked = runners.start({ sessionId: newId, cwd: s.cwd, resume: id, fork: true, settings });
+        forked.send(content, uuid);
+        return { id: newId, forked: true };
+      }
+      runner = runners.start({ sessionId: id, cwd: s.cwd, resume: id, settings });
+    }
+    if (capacityRetry) {
+      if (!(runner instanceof CodexRunner) || !runner.continueAfterCapacity(b.turnId, savedTurnId)) return fail(reply, 409, 'Этот ход уже завершён или продолжен');
+    } else if (queue) runner.enqueue(content, uuid);
+    else runner.send(content, uuid);
+  } catch (err) {
+    return sendError(reply, err);
+  }
+  return { id };
+});
+
+// Messages waiting for the turn to end: send one right away, or drop it.
+app.post('/api/sessions/:id/queue/:uuid/:action', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  const { uuid, action } = req.params as any;
+  if (!UUID_RE.test(uuid) || (action !== 'now' && action !== 'cancel')) return fail(reply, 400, 'bad request');
+  const runner = runners.get(id);
+  const done = action === 'now' ? runner?.sendQueued(uuid) : runner?.cancelQueued(uuid);
+  if (!done) return fail(reply, 404, 'Сообщения уже нет в очереди');
+  return { ok: true };
+});
+
+app.post('/api/sessions/:id/interrupt', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  await runners.get(id)?.interrupt();
+  return { ok: true };
+});
+
+app.post('/api/sessions/:id/settings', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  if (engineOf(id) === 'codex') {
+    try {
+      return { settings: await updateCodexSettings(codexDeps, id, req.body) };
+    } catch (err) {
+      return fail(reply, err instanceof ChatError ? err.status : 500, (err as Error).message);
+    }
+  }
+  const next = cleanSettings(req.body);
+  state.data.sessionSettings[id] = { ...state.data.sessionSettings[id], ...next };
+  state.data.defaults = { ...state.data.defaults, ...next };
+  state.save();
+  const runner = runners.get(id);
+  try {
+    if (runner) {
+      if (next.model) await runner.setModel(next.model);
+      if (next.effort) await runner.setEffort(next.effort);
+      if (next.permissionMode) await runner.setPermissionMode(next.permissionMode);
+      if (next.fast !== undefined) await runner.setFast(next.fast);
+    }
+  } catch (err) {
+    return fail(reply, 500, (err as Error).message);
+  }
+  return { settings: state.data.sessionSettings[id] };
+});
+
+app.post('/api/sessions/:id/permission', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  const b = (req.body || {}) as any;
+  const runner = runners.get(id);
+  if (!runner || typeof b.requestId !== 'string') return fail(reply, 404, 'Запрос не найден');
+  const d: PermissionDecision = {
+    decision: ['allow', 'allow_always', 'deny'].includes(b.decision) ? b.decision : 'deny',
+    message: typeof b.message === 'string' ? b.message.slice(0, 5000) : undefined,
+    answers:
+      b.answers && typeof b.answers === 'object'
+        ? Object.fromEntries(Object.entries(b.answers).map(([k, v]) => [String(k), String(v).slice(0, 5000)]))
+        : undefined,
+    nextMode: MODES.includes(b.nextMode) ? b.nextMode : undefined,
+  };
+  const ok = await runner.respond(b.requestId, d);
+  return ok ? { ok } : fail(reply, 404, 'Запрос уже обработан');
+});
+
+app.post('/api/sessions/:id/archive', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  const archived = Boolean((req.body as any)?.archived);
+  if (archived) state.data.archived[id] = Date.now();
+  else delete state.data.archived[id];
+  if (!archived) {
+    await archiveCleanup.wait(id).catch(() => {});
+    archiveCleanup.forget(id);
+  }
+  state.save();
+  void pushSessionDiffs();
+  if (archived) chatbot.onArchive(id);
+  if (archived) void sweepArchivedCodex();
+  return { archived };
+});
+
+app.post('/api/sessions/:id/rename', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  const title = String((req.body as any)?.title || '').trim().slice(0, 200);
+  if (!title) return fail(reply, 400, 'Пустое название');
+  try {
+    await renameChat(id, title);
+  } catch (err) {
+    return fail(reply, 500, (err as Error).message);
+  }
+  return { ok: true };
+});
+
+async function renameChat(id: string, title: string) {
+  if (engineOf(id) === 'codex') await codexCatalog.rename(id, title);
+  else {
+    const s = catalog.get(id);
+    await renameSession(id, title, s?.cwd ? { dir: s.cwd } : undefined);
+  }
+  void pushSessionDiffs();
+  chatbot.onRename(id, title);
+}
+
+// ---------- Telegram chat bot: writing into a topic, starting a chat from a new topic ----------
+
+async function sendFromBot(id: string, text: string, images: ImageIn[]): Promise<SendResult> {
+  const content = buildContent(text, images);
+  if (!content) return 'ok';
+  let runner = runners.get(id);
+  if (!runner && (await resolveEngine(id)) === 'codex') {
+    await withinMs(prepareCodex(codexDeps), 10_000, 'Codex временно недоступен');
+    const server = codexHost.server()!;
+    const cwd = codexCatalog.get(id)?.cwd ?? (await codexThreadCwd(server, id));
+    if (!cwd) return 'missing';
+    runner = runners.start({ engine: 'codex', sessionId: id, cwd, resume: id, settings: state.data.sessionSettings[id] || {} });
+  } else if (!runner) {
+    await catalog.refresh();
+    const s = catalog.get(id);
+    if (!s?.cwd) return 'missing';
+    if (liveProcesses().get(id)) return 'live';
+    runner = runners.start({ sessionId: id, cwd: s.cwd, resume: id, settings: state.data.sessionSettings[id] || {} });
+  }
+  runner.send(content);
+  return 'ok';
+}
+
+async function createFromBot(cwd: string, text: string, images: ImageIn[], engine: Engine = 'claude'): Promise<string> {
+  const content = buildContent(text, images);
+  if (!content) throw new Error('Пустое сообщение');
+  if (engine === 'codex') {
+    const models = await withinMs(prepareCodex(codexDeps), 10_000, 'Codex временно недоступен');
+    // Общие последние настройки содержат модель Claude: Codex начинает со своих настроек по умолчанию.
+    const permissionMode = state.data.defaults.permissionMode;
+    const settings = parseCodexSettings({ permissionMode: CODEX_MODES.includes(permissionMode!) ? permissionMode : 'default' }, models);
+    return openCodexChat(codexDeps, { cwd, settings, content });
+  }
+  const { cwd: _lastCwd, engine: _lastEngine, ...settings } = state.data.defaults;
+  const id = randomUUID();
+  state.data.sessionSettings[id] = settings;
+  state.save();
+  runners.start({ sessionId: id, cwd, settings }).send(content);
+  return id;
+}
+
+/** Folders by their latest-created chat, newest first, with the custom group names from the sidebar. */
+function recentFolders(): { cwd: string; label: string }[] {
+  const home = os.homedir();
+  const seen = new Set<string>();
+  const out: { cwd: string; label: string }[] = [];
+  for (const s of [...catalog.list(), ...codexCatalog.list()].sort((a, b) => b.createdAt - a.createdAt)) {
+    if (!s.cwd || seen.has(s.cwd) || !fs.existsSync(s.cwd)) continue;
+    seen.add(s.cwd);
+    out.push({ cwd: s.cwd, label: state.data.projectNames[s.cwd] || s.cwd.replace(home, '~') });
+  }
+  if (!seen.has(home)) out.push({ cwd: home, label: '~' });
+  return out;
+}
+
+app.post('/api/projects/name', async (req, reply) => {
+  const b = (req.body || {}) as any;
+  const cwd = typeof b.cwd === 'string' ? b.cwd : '';
+  if (!cwd || cwd.length > 1000) return fail(reply, 400, 'Нет папки');
+  const name = String(b.name ?? '').trim().slice(0, 80);
+  if (name) state.data.projectNames[cwd] = name;
+  else delete state.data.projectNames[cwd];
+  state.save();
+  for (const c of clients) send(c, { type: 'project_names', names: state.data.projectNames });
+  return { ok: true };
+});
+
+/** The user's sidebar order. Until they first move something, groups go by their latest-created chat. */
+function sidebarOrder(): SidebarOrder {
+  if (!state.data.sidebarOrder) {
+    const newest = new Map<string, number>();
+    for (const s of catalog.list()) newest.set(s.cwd || '', Math.max(newest.get(s.cwd || '') || 0, s.createdAt));
+    state.data.sidebarOrder = { groups: [...newest.entries()].sort((a, b) => b[1] - a[1]).map(([cwd]) => cwd), chats: {} };
+    state.save();
+  }
+  return state.data.sidebarOrder;
+}
+
+const keyList = (v: unknown, max: number): string[] | null =>
+  Array.isArray(v) && v.length <= 10_000 && v.every((k) => typeof k === 'string' && k.length <= max) ? [...new Set(v as string[])] : null;
+
+/** Saves a dragged group order (`groups`), or the chat order of one group (`cwd` + `chats`). */
+app.post('/api/sidebar-order', async (req, reply) => {
+  await catalog.ready;
+  const b = (req.body || {}) as any;
+  const order = sidebarOrder();
+  if (b.groups !== undefined) {
+    const groups = keyList(b.groups, 4096);
+    if (!groups) return fail(reply, 400, 'Неверный порядок групп');
+    order.groups = groups;
+  } else {
+    const cwd = typeof b.cwd === 'string' && b.cwd.length <= 4096 ? b.cwd : null;
+    const chats = keyList(b.chats, 100);
+    if (cwd === null || !chats) return fail(reply, 400, 'Неверный порядок чатов');
+    if (chats.length) order.chats[cwd] = chats;
+    else delete order.chats[cwd];
+  }
+  state.save();
+  for (const c of clients) send(c, { type: 'sidebar_order', order });
+  return { ok: true };
+});
+
+// ---------- folder picker (new chat) ----------
+
+const MAX_DIRS = 2000;
+
+function absPath(v: unknown): string | null {
+  return typeof v === 'string' && path.isAbsolute(v) && v.length < 4096 && !v.includes('\0') ? path.resolve(v) : null;
+}
+
+function fsError(reply: FastifyReply, err: unknown) {
+  const code = (err as NodeJS.ErrnoException).code;
+  if (code === 'ENOENT') return fail(reply, 404, 'Папка не существует');
+  if (code === 'ENOTDIR') return fail(reply, 400, 'Это не папка');
+  if (code === 'EEXIST') return fail(reply, 409, 'Такая папка уже есть');
+  if (code === 'EACCES' || code === 'EPERM') return fail(reply, 403, 'Нет доступа');
+  return fail(reply, 500, (err as Error).message);
+}
+
+/** Subfolders of a folder. Dot-folders are only counted unless asked for. */
+app.get('/api/dirs', async (req, reply) => {
+  const q = req.query as any;
+  const dir = q.path ? absPath(q.path) : os.homedir();
+  if (!dir) return fail(reply, 400, 'Нужен абсолютный путь');
+  let entries: fs.Dirent[];
+  try {
+    entries = await fs.promises.readdir(dir, { withFileTypes: true });
+  } catch (err) {
+    return fsError(reply, err);
+  }
+  const dirs: string[] = [];
+  let hidden = 0;
+  for (const d of entries) {
+    const isDir = d.isDirectory() || (d.isSymbolicLink() && (await fs.promises.stat(path.join(dir, d.name)).then((s) => s.isDirectory(), () => false)));
+    if (!isDir) continue;
+    if (d.name.startsWith('.') && q.hidden !== '1') hidden++;
+    else dirs.push(d.name);
+  }
+  dirs.sort((a, b) => a.localeCompare(b, 'en', { numeric: true, sensitivity: 'base' }));
+  return { path: dir, parent: dir === '/' ? null : path.dirname(dir), dirs: dirs.slice(0, MAX_DIRS), truncated: dirs.length > MAX_DIRS, hidden };
+});
+
+app.post('/api/dirs', async (req, reply) => {
+  const b = (req.body || {}) as any;
+  const parent = absPath(b.parent);
+  const name = typeof b.name === 'string' ? b.name.trim() : '';
+  if (!parent) return fail(reply, 400, 'Нужен абсолютный путь');
+  if (!name || name === '.' || name === '..' || /[/\0]/.test(name) || Buffer.byteLength(name) > 255) return fail(reply, 400, 'Недопустимое имя папки');
+  const dir = path.join(parent, name);
+  try {
+    await fs.promises.mkdir(dir);
+  } catch (err) {
+    return fsError(reply, err);
+  }
+  return { path: dir };
+});
+
+// ---------- file manager ----------
+
+registerFileRoutes(app);
+registerVoiceRoutes(app);
+registerVisualizationRoutes(app);
+registerAccessRoutes(app, () => config.access, broadcastAccess);
+
+// ---------- scheduled tasks: each run is a new chat in the task's folder ----------
+
+async function launchScheduled(t: ScheduledTask, title: string): Promise<string> {
+  if (t.settings.engine === 'codex') {
+    const models = await withinMs(prepareCodex(codexDeps), 10_000, 'Codex временно недоступен');
+    const settings = parseCodexSettings(t.settings, models);
+    const id = await openCodexChat(codexDeps, { cwd: t.cwd, settings, content: t.prompt });
+    await codexCatalog.rename(id, title).catch((err) => console.error('scheduled chat title failed', err));
+    return id;
+  }
+  const id = randomUUID();
+  const settings = { ...t.settings };
+  runners.start({ sessionId: id, cwd: t.cwd, settings }).send(t.prompt);
+  state.data.sessionSettings[id] = settings;
+  state.save();
+  void titleWhenWritten(id, title);
+  return id;
+}
+
+/** The title goes into the transcript, which appears once the CLI has written the first message. */
+async function titleWhenWritten(id: string, title: string) {
+  for (let i = 0; i < 120; i++) {
+    await new Promise((r) => setTimeout(r, 1000));
+    await catalog.refresh();
+    if (!catalog.get(id)) continue;
+    try {
+      await renameChat(id, title);
+    } catch (err) {
+      console.error('scheduled chat title failed', err);
+    }
+    return;
+  }
+}
+
+const scheduler = new Scheduler({
+  launch: launchScheduled,
+  hasRoom: () => runners.hasRoom(),
+  paused: () => restartRequested,
+  cleanSettings,
+  changed: (tasks) => {
+    for (const c of clients) send(c, { type: 'schedules', tasks });
+  },
+  alert: (t, error) => void telegram.notify(`⏰ Задача «${escapeHtml(t.name)}» не запустилась: ${escapeHtml(error)}`),
+});
+registerScheduleRoutes(app, scheduler);
+
+// `claude-web schedule`: the same routes on a unix socket in the data dir. Only this user can reach it
+// (the dir is 0700), and never through Caddy, so it needs no login.
+const control = Fastify({ bodyLimit: 1024 * 1024 });
+registerScheduleRoutes(control, scheduler);
+
+// ---------- terminals ----------
+
+const termSize = (v: unknown, fallback: number, max: number) => Math.min(Math.max(Math.floor(Number(v)) || fallback, 2), max);
+
+function terminalId(req: FastifyRequest, reply: FastifyReply): string | null {
+  const id = (req.params as any).id;
+  if (typeof id !== 'string' || !TERMINAL_ID_RE.test(id)) {
+    fail(reply, 400, 'bad terminal id');
+    return null;
+  }
+  return id;
+}
+
+app.get('/api/terminals', async () => ({ terminals: await terminals.list() }));
+
+app.post('/api/terminals', async (req, reply) => {
+  const b = (req.body || {}) as any;
+  const cwd = typeof b.cwd === 'string' && b.cwd ? path.resolve(b.cwd) : os.homedir();
+  if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return fail(reply, 400, 'Папка не существует');
+  try {
+    const id = await terminals.create(cwd, termSize(b.cols, 120, 1000), termSize(b.rows, 32, 500));
+    void pushTerminals();
+    return { id };
+  } catch (err) {
+    return fail(reply, 500, (err as Error).message);
+  }
+});
+
+app.post('/api/terminals/:id/rename', async (req, reply) => {
+  const id = terminalId(req, reply);
+  if (!id) return;
+  try {
+    await terminals.rename(id, String((req.body as any)?.title ?? ''));
+  } catch (err) {
+    return fail(reply, 404, (err as Error).message);
+  }
+  void pushTerminals();
+  return { ok: true };
+});
+
+app.get('/api/terminals/:id/text', async (req, reply) => {
+  const id = terminalId(req, reply);
+  if (!id) return;
+  try {
+    return { text: await terminals.capture(id, termSize((req.query as any).lines, 5000, 50_000)) };
+  } catch (err) {
+    return fail(reply, 404, (err as Error).message);
+  }
+});
+
+app.post('/api/terminals/:id/close', async (req, reply) => {
+  const id = terminalId(req, reply);
+  if (!id) return;
+  try {
+    await terminals.close(id);
+  } catch {
+    /* already gone */
+  }
+  void pushTerminals();
+  return { ok: true };
+});
+
+// ---------- websocket ----------
+
+app.register(async (f) => {
+  f.get('/api/ws', { websocket: true }, (socket, req) => {
+    const origin = req.headers.origin;
+    if (!origin || !allowedOrigins().has(origin)) {
+      socket.close(4003, 'bad origin');
+      return;
+    }
+    const client: Client = { ws: socket, subs: new Set(), sessionHash: req.webSession!.hash };
+    clients.add(client);
+    send(client, { type: 'hello', activity: activity(), rateLimits: rateLimits(), system: systemNow(), build: currentBuild() });
+    void terminals.list().then((list) => send(client, { type: 'terminals', terminals: list }));
+    void refreshUsage(5 * 60_000, true);
+    const ping = setInterval(() => {
+      if (!auth.isAlive(client.sessionHash)) socket.close(4001, 'session ended');
+      else socket.ping();
+    }, 15_000);
+    socket.on('message', (raw) => {
+      let m: any;
+      try {
+        m = JSON.parse(String(raw));
+      } catch {
+        return;
+      }
+      if (!auth.isAlive(client.sessionHash)) {
+        socket.close(4001, 'session ended');
+        return;
+      }
+      if (m.type === 'subscribe' && UUID_RE.test(m.sessionId)) {
+        void subscribe(client, m.sessionId, Number(m.total) || 0, Number(m.epoch) || 0).catch((err) =>
+          console.error('subscribe failed', err),
+        );
+      } else if (m.type === 'unsubscribe' && typeof m.sessionId === 'string') {
+        unsubscribe(client, m.sessionId);
+      }
+    });
+    socket.on('close', () => {
+      clearInterval(ping);
+      for (const id of [...client.subs]) unsubscribe(client, id);
+      clients.delete(client);
+    });
+  });
+
+  // One socket per open terminal view. Binary frames carry terminal bytes both ways,
+  // text frames carry JSON control messages. Close codes: 4000 shell exited, 4004 no such terminal.
+  f.get('/api/terminals/:id/ws', { websocket: true }, (socket, req) => {
+    const origin = req.headers.origin;
+    if (!origin || !allowedOrigins().has(origin)) {
+      socket.close(4003, 'bad origin');
+      return;
+    }
+    const id = String((req.params as any).id);
+    if (!TERMINAL_ID_RE.test(id)) {
+      socket.close(4004, 'not found');
+      return;
+    }
+    const q = req.query as Record<string, string>;
+    const sessionHash = req.webSession!.hash;
+    termSockets.add(socket);
+    let cols = termSize(q.cols, 80, 1000);
+    let rows = termSize(q.rows, 24, 500);
+    /** input that arrives before the pty is up */
+    const early: Buffer[] = [];
+    let pty: IPty | null = null;
+    let closed = false;
+    let drain: NodeJS.Timeout | undefined;
+
+    void terminals.exists(id).then((ok) => {
+      if (closed) return;
+      if (!ok) {
+        socket.close(4004, 'not found');
+        return;
+      }
+      const p = terminals.attach(id, cols, rows);
+      pty = p;
+      for (const b of early.splice(0)) p.write(b);
+      p.onData((data) => {
+        if (socket.readyState !== 1) return;
+        socket.send(Buffer.from(data, 'utf8'));
+        // Slow connection: stop reading so tmux skips frames instead of us queueing them.
+        if (socket.bufferedAmount > 1 << 20 && !drain) {
+          p.pause();
+          drain = setInterval(() => {
+            if (socket.bufferedAmount > 1 << 18) return;
+            clearInterval(drain);
+            drain = undefined;
+            p.resume();
+          }, 50);
+        }
+      });
+      p.onExit(() => {
+        pty = null;
+        if (closed) return;
+        // The client also exits when detached from elsewhere; only a gone session means the shell ended.
+        void terminals.exists(id).then((alive) => {
+          socket.close(alive ? 4002 : 4000, alive ? 'detached' : 'exited');
+          void pushTerminals();
+        });
+      });
+    });
+
+    const ping = setInterval(() => {
+      if (!auth.isAlive(sessionHash)) socket.close(4001, 'session ended');
+      else socket.ping();
+    }, 15_000);
+    socket.on('message', (raw, isBinary) => {
+      if (!auth.isAlive(sessionHash)) {
+        socket.close(4001, 'session ended');
+        return;
+      }
+      if (isBinary) {
+        // raw bytes: mouse reports may not be valid UTF-8
+        if (pty) pty.write(raw as Buffer);
+        else if (early.length < 256) early.push(raw as Buffer);
+        return;
+      }
+      let m: any;
+      try {
+        m = JSON.parse(String(raw));
+      } catch {
+        return;
+      }
+      if (m.type === 'resize') {
+        cols = termSize(m.cols, 80, 1000);
+        rows = termSize(m.rows, 24, 500);
+        pty?.resize(cols, rows);
+      }
+    });
+    socket.on('close', () => {
+      closed = true;
+      clearInterval(ping);
+      clearInterval(drain);
+      termSockets.delete(socket);
+      pty?.kill(); // detaches; the tmux session keeps running
+    });
+  });
+});
+
+// ---------- static web app ----------
+
+if (fs.existsSync(WEB_DIST)) {
+  await app.register(fastifyStatic, {
+    root: WEB_DIST,
+    index: false,
+    setHeaders(reply, filePath) {
+      reply.header('cache-control', filePath.includes(`${path.sep}assets${path.sep}`) ? 'public, max-age=31536000, immutable' : 'no-cache');
+    },
+  });
+  app.get('/', (req, reply) => reply.header('cache-control', 'no-cache').sendFile('index.html'));
+}
+
+app.setNotFoundHandler((req, reply) => {
+  if (req.url.startsWith('/api/') || req.method !== 'GET' || !fs.existsSync(WEB_DIST)) {
+    return reply.code(404).send({ error: 'not found' });
+  }
+  reply.header('cache-control', 'no-cache');
+  return reply.sendFile('index.html');
+});
+
+// =====================================================================
+
+if (!auth.configured) console.warn('⚠ auth is not configured — run `claude-web setup`');
+if (!config.publicOrigins.length) console.warn('⚠ publicOrigins is empty — only http://127.0.0.1 will work');
+
+telegram.start();
+// картинки из сообщений Codex, оставшиеся после падения сервера посреди хода
+fs.rmSync(path.join(CODEX_HOME_DIR, 'tmp'), { recursive: true, force: true });
+codexCatalog.start();
+chatbot.start();
+scheduler.start();
+fs.rmSync(CONTROL_SOCKET, { force: true }); // left by the previous run
+await control.listen({ path: CONTROL_SOCKET });
+fs.chmodSync(CONTROL_SOCKET, 0o600);
+await app.listen({ host: config.host, port: config.port });
+console.log(`claude-web listening on http://${config.host}:${config.port}`);
+
+function shutdown() {
+  const browserClosed = loginBrowser.stop();
+  codexTitles.stop();
+  runners.closeAll();
+  codexCatalog.stop();
+  codexAccount.stop();
+  codexHost.stop();
+  transcriber.stop();
+  state.saveNow();
+  saveHistory();
+  void control.close();
+  void Promise.allSettled([browserClosed, app.close()]).then(() => process.exit(0));
+  setTimeout(() => process.exit(0), 3000).unref();
+}
+
+for (const sig of ['SIGINT', 'SIGTERM'] as const) process.on(sig, shutdown);
+
+// `claude-web restart`: exit (systemd starts us again) only once no session is mid-answer.
+// Killing a turn leaves the user's message unanswered, and Claude Code later fills the gap
+// with a synthetic "No response requested." reply.
+let restartRequested = false;
+process.on('SIGUSR2', () => {
+  if (restartRequested) return;
+  restartRequested = true;
+  console.log('restart requested: waiting for running sessions to finish');
+  let idleFor = 0;
+  setInterval(() => {
+    const busy = scheduler.hasPendingLaunch || runners.all().some((r) => r.busy || r.state.pending.length > 0);
+    // A few quiet seconds in a row: a queued message starts its turn right after the last one ends.
+    idleFor = busy ? 0 : idleFor + 1;
+    if (idleFor >= 3) shutdown();
+  }, 1000);
+});

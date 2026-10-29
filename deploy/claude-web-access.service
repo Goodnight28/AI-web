@@ -1,0 +1,7 @@
+[Unit]
+Description=Claude Web: switch off expired site and Tailscale access
+After=ufw.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/claude-web-access expire

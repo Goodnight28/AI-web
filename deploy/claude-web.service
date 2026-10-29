@@ -1,0 +1,22 @@
+[Unit]
+Description=Claude Web (web UI for Claude Code)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/My/claude-web/server
+ExecStart=%h/.local/bin/node src/index.ts
+Environment=NODE_ENV=production
+Environment=LANG=C.UTF-8
+Environment=SHELL=/bin/bash
+Environment=PATH=%h/.local/bin:%h/.dotnet/tools:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# `claude-web restart` exits cleanly once no answer is in progress; start again after that too.
+Restart=always
+RestartSec=3
+# Claude processes started from the web live in this unit's cgroup and stop with it.
+KillMode=control-group
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

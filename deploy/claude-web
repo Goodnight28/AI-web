@@ -1,0 +1,3 @@
+#!/bin/sh
+# Admin CLI for Claude Web: setup, passwd, totp, telegram, unlock, revoke-all, status
+exec "$HOME/.local/bin/node" "$HOME/Projects/My/claude-web/server/src/cli.ts" "$@"

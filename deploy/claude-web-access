@@ -1,0 +1,352 @@
+#!/usr/bin/env bash
+# Switch access to registered sites on this host (and Tailscale) on and off. Runs as root;
+# Claude Web calls `on` / `off` through a sudoers rule, a systemd timer runs `expire`.
+#   claude-web-access on <id> | off <id>   (id: a site from /etc/claude-web/sites, or "tailscale")
+#   claude-web-access expire               switch off what has expired or lost its flag
+#   claude-web-access sync                 re-apply ufw rules of enabled sites after an allowlist change
+#   claude-web-access render [--no-reload] write Caddy site files for the registered sites
+#   claude-web-access status
+#
+# A site is "on" when its ufw rules exist and /run/claude-web/access/<id>.on is present: Caddy
+# checks that flag on every request, so toggling never reloads Caddy (a reload would drop
+# Claude Web's websockets). /run is tmpfs, so after a reboot everything is off.
+set -euo pipefail
+
+SITE_TTL=10800      # 3 h
+TS_TTL=36000        # 10 h
+ID_RE='^[a-z0-9][a-z0-9-]{0,31}$'
+
+# Tests run unprivileged against a fake root and a fake clock; root never honours these.
+if [[ $EUID -eq 0 ]]; then
+  R=""
+  NOW="$(date +%s)"
+else
+  R="${CW_ACCESS_TEST_ROOT:?нужен root}"
+  NOW="${CW_ACCESS_NOW:-$(date +%s)}"
+fi
+SITES_DIR="$R/etc/claude-web/sites"
+HOSTS_FILE="$R/etc/claude-web/hosts"
+ALLOWLIST="$R/etc/claude-web/allowed-ips"
+ALLOW_SNIPPET="$R/etc/claude-web/caddy-allow.conf"
+STATE_DIR="$R/run/claude-web/access"
+CADDY_SITES="$R/etc/caddy/sites.d"
+CADDYFILE="$R/etc/caddy/Caddyfile"
+
+die() { echo "$*" >&2; exit 1; }
+
+# With pipefail, a reader that stops early (grep -q, head, awk exit) makes the writer die of
+# SIGPIPE and the whole pipeline "fail". The readers below consume all input for that reason.
+
+# A root-owned file nobody else can write; only checked for real (root) runs.
+trusted() {
+  [[ -z $R ]] || return 0
+  [[ "$(stat -c '%u' "$1")" == 0 ]] && ! [[ "$(stat -c '%A' "$1")" =~ ^.....w|^........w ]]
+}
+
+# Value of KEY in a KEY=value file (no sourcing: these files feed a root process).
+kv() { [[ -r $1 ]] || return 0; awk -v k="$2=" 'index($0, k) == 1 { v = substr($0, length(k) + 1) } END { printf "%s", v }' "$1"; }
+
+host_value() {
+  [[ -f $HOSTS_FILE ]] || return 0
+  trusted "$HOSTS_FILE" || die "$HOSTS_FILE должен принадлежать root и быть закрыт на запись для остальных"
+  kv "$HOSTS_FILE" "$1"
+}
+
+public_ip() {
+  local ip; ip="$(host_value PUBLIC_IP)"
+  [[ $ip =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || die "В $HOSTS_FILE нет корректного PUBLIC_IP"
+  echo "$ip"
+}
+
+tailscale_host() {
+  local h; h="$(host_value TAILSCALE_HOST)"
+  [[ -z $h ]] && return 0
+  [[ $h =~ ^[a-z0-9-]+(\.[a-z0-9-]+)*\.ts\.net$ ]] || die "Некорректный TAILSCALE_HOST в $HOSTS_FILE: $h"
+  echo "$h"
+}
+
+ssh_port() { { sshd -T 2> /dev/null || true; } | awk '$1 == "port" && !p { p = $2 } END { if (p) print p }'; }
+
+registered() { local f; for f in "$SITES_DIR"/*.conf; do [[ -e $f ]] && basename "$f" .conf; done; return 0; }
+
+# Loads PORT and UPSTREAM of a registered site, refusing anything unexpected.
+load_site() {
+  local id=$1 f="$SITES_DIR/$1.conf" ssh
+  [[ $id =~ $ID_RE && $id != tailscale ]] || die "Неверный id сайта: $id"
+  [[ -f $f ]] || die "Сайт $id не подключён"
+  trusted "$f" || die "$f должен принадлежать root и быть закрыт на запись для остальных"
+  PORT="$(kv "$f" PORT)"
+  UPSTREAM="$(kv "$f" UPSTREAM)"
+  [[ -n "$(kv "$f" NAME)" ]] || die "У сайта $id нет NAME"
+  [[ $PORT =~ ^[0-9]{4,5}$ ]] && (( PORT >= 1024 && PORT <= 65535 && PORT != 8787 )) \
+    || die "Недопустимый порт сайта $id: $PORT"
+  ssh="$(ssh_port)"
+  [[ $PORT != "${ssh:-22}" ]] || die "Порт сайта $id совпадает с портом SSH"
+  [[ $UPSTREAM =~ ^127\.0\.0\.1:[0-9]{2,5}$ ]] || die "Недопустимый upstream сайта $id: $UPSTREAM"
+}
+
+allowlist() { [[ -r $ALLOWLIST ]] || return 0; awk '$1 !~ /^#/ && NF { print $1 }' "$ALLOWLIST"; }
+
+has_rules() { ufw status | awk -v c="cw-access:$1" '$NF == c { f = 1 } END { exit !f }'; }
+
+delete_rules() {
+  local id=$1 n i
+  for i in $(seq 1 200); do
+    n="$(ufw status numbered | awk -v c="cw-access:$id" \
+      '!n && $NF == c && match($0, /^\[ *[0-9]+\]/) { n = substr($0, RSTART + 1, RLENGTH - 2) + 0 } END { if (n) print n }')"
+    [[ -z $n ]] && return 0
+    ufw --force delete "$n" > /dev/null || return 1
+  done
+  return 1
+}
+
+add_rules() {
+  local id=$1 ip ts
+  ts="$(tailscale_host)"
+  for ip in $(allowlist); do
+    ufw allow from "$ip" to any port "$PORT" proto tcp comment "cw-access:$id" > /dev/null
+  done
+  [[ -z $ts ]] || ufw allow in on tailscale0 to any port "$PORT" proto tcp comment "cw-access:$id" > /dev/null
+}
+
+write_flag() {
+  install -d -m 755 "$STATE_DIR"
+  printf 'since=%s\nuntil=%s\n' "$NOW" "$(( NOW + $2 ))" > "$STATE_DIR/.$1.tmp"
+  chmod 644 "$STATE_DIR/.$1.tmp"
+  mv -f "$STATE_DIR/.$1.tmp" "$STATE_DIR/$1.on"
+}
+
+# A failed "off" leaves <id>.err so every reader (UI, status) sees the dirty state until a later
+# successful switch or the expiry timer clears it.
+mark_error() {
+  install -d -m 755 "$STATE_DIR"
+  printf '%s\n' "$2" > "$STATE_DIR/.$1.err.tmp"
+  chmod 644 "$STATE_DIR/.$1.err.tmp"
+  mv -f "$STATE_DIR/.$1.err.tmp" "$STATE_DIR/$1.err"
+}
+clear_error() { rm -f "$STATE_DIR/$1.err"; }
+fail_off() { mark_error "$1" "$2"; die "$2"; }
+
+# Seconds left on a flag; empty when there is no flag, 0 when it is unreadable or expired.
+remaining() {
+  local f="$STATE_DIR/$1.on" until
+  [[ -e $f ]] || return 0
+  until="$(kv "$f" until)"
+  [[ $until =~ ^[0-9]+$ ]] && (( until > NOW )) && echo $(( until - NOW )) || echo 0
+}
+
+site_on() {
+  load_site "$1"
+  delete_rules "$1" || die "Не удалось обновить правила ufw для $1"
+  if ! add_rules "$1"; then
+    delete_rules "$1" || true
+    die "Не удалось открыть порт $PORT в ufw"
+  fi
+  write_flag "$1" "$SITE_TTL"
+  clear_error "$1"
+}
+
+# Works for sites that are no longer registered too, so stale state can always be cleared.
+site_off() {
+  rm -f "$STATE_DIR/$1.on"
+  delete_rules "$1" || true
+  ! has_rules "$1" || fail_off "$1" "Не удалось удалить правила ufw для $1: сайт закрыт в Caddy, но правила остались"
+  clear_error "$1"
+}
+
+# Tailscale is switched by starting and stopping tailscaled: its ExecStopPost (`tailscaled --cleanup`)
+# removes tailscale0 and the netfilter rules, and the node's prefs are never touched.
+ts_installed() { systemctl cat tailscaled > /dev/null 2>&1; }
+
+ts_on() {
+  ts_installed || die "Tailscale не установлен"
+  systemctl start tailscaled || die "Не удалось запустить Tailscale"
+  write_flag tailscale "$TS_TTL"
+  clear_error tailscale
+}
+
+ts_off() {
+  rm -f "$STATE_DIR/tailscale.on"
+  if ! ts_installed; then clear_error tailscale; return 0; fi
+  systemctl stop tailscaled || true
+  ! systemctl is-active --quiet tailscaled || fail_off tailscale "Не удалось остановить Tailscale"
+  clear_error tailscale
+}
+
+expire_tailscale() {
+  local left
+  if ! ts_installed; then rm -f "$STATE_DIR/tailscale.on"; clear_error tailscale; return 0; fi
+  left="$(remaining tailscale)"
+  if [[ $left == 0 ]] || { [[ -z $left ]] && systemctl is-active --quiet tailscaled; }; then
+    ts_off
+  elif [[ -z $left ]]; then
+    clear_error tailscale
+  fi
+}
+
+expire() {
+  local id f left status=0
+  for f in "$STATE_DIR"/*.on; do
+    [[ -e $f ]] || continue
+    id="$(basename "$f" .on)"
+    [[ $id == tailscale ]] && continue
+    left="$(remaining "$id")"
+    if [[ ! -f "$SITES_DIR/$id.conf" || $left == 0 ]]; then site_off "$id" || status=1; fi
+  done
+  for id in $(registered); do
+    [[ -e "$STATE_DIR/$id.on" ]] && continue
+    if has_rules "$id"; then site_off "$id" || status=1; else clear_error "$id"; fi
+  done
+  # markers of sites that are gone from the registry
+  for f in "$STATE_DIR"/*.err; do
+    [[ -e $f ]] || continue
+    id="$(basename "$f" .err)"
+    [[ $id == tailscale || -f "$SITES_DIR/$id.conf" ]] && continue
+    if has_rules "$id"; then site_off "$id" || status=1; else clear_error "$id"; fi
+  done
+  expire_tailscale || status=1
+  return $status
+}
+
+sync_rules() {
+  local id left
+  for id in $(registered); do
+    left="$(remaining "$id")"
+    [[ -n $left && $left != 0 ]] || continue
+    load_site "$id"
+    delete_rules "$id" || die "Не удалось обновить правила ufw для $id"
+    add_rules "$id"
+  done
+}
+
+site_file() {
+  local id=$1 ip=$2 ts=$3
+  cat <<EOF
+# Managed by claude-web-access from /etc/claude-web/sites/$id.conf; regenerated by \`claude-web-access render\`.
+https://$ip:$PORT {
+	import server_tls
+
+	@closed not file {
+		root $STATE_DIR
+		try_files $id.on
+	}
+	abort @closed
+
+	import $ALLOW_SNIPPET
+	abort @denied
+
+	header -Server
+	reverse_proxy $UPSTREAM
+	log {
+		output file /var/log/caddy/site-$id.log {
+			roll_size 20MiB
+			roll_keep 5
+		}
+	}
+}
+EOF
+  [[ -z $ts ]] && return 0
+  cat <<EOF
+
+https://$ts:$PORT {
+	@closed not file {
+		root $STATE_DIR
+		try_files $id.on
+	}
+	abort @closed
+
+	@denied not remote_ip 100.64.0.0/10 fd7a:115c:a1e0::/48
+	abort @denied
+
+	header -Server
+	reverse_proxy $UPSTREAM
+	log {
+		output file /var/log/caddy/site-$id-tailscale.log {
+			roll_size 20MiB
+			roll_keep 5
+		}
+	}
+}
+EOF
+}
+
+render() {
+  local reload=1 backup id ip ts f
+  [[ ${1:-} == --no-reload ]] && reload=0
+  ip="$(public_ip)"
+  ts="$(tailscale_host)"
+  install -d -m 755 "$CADDY_SITES"
+  backup="$(mktemp -d)"
+  for f in "$CADDY_SITES"/site-*.caddy; do [[ -e $f ]] && mv "$f" "$backup/"; done
+  for id in $(registered); do
+    if ( load_site "$id" ) 2> "$backup/.err"; then
+      load_site "$id"
+      site_file "$id" "$ip" "$ts" > "$CADDY_SITES/site-$id.caddy"
+      chmod 644 "$CADDY_SITES/site-$id.caddy"
+    else
+      echo "Пропускаю $id: $(cat "$backup/.err")" >&2
+    fi
+  done
+  if [[ $reload == 1 ]]; then
+    if ! runuser -u caddy -- env HOME=/var/lib/caddy caddy validate --config "$CADDYFILE" --adapter caddyfile > /dev/null; then
+      rm -f "$CADDY_SITES"/site-*.caddy
+      for f in "$backup"/site-*.caddy; do [[ -e $f ]] && mv "$f" "$CADDY_SITES/"; done
+      rm -rf "$backup"
+      die "Новая конфигурация Caddy не прошла проверку, прежние файлы сайтов восстановлены"
+    fi
+    systemctl reload caddy
+  fi
+  rm -rf "$backup"
+}
+
+status() {
+  local id left line
+  for id in $(registered); do
+    left="$(remaining "$id")"
+    line="$id  $(kv "$SITES_DIR/$id.conf" NAME)  :$(kv "$SITES_DIR/$id.conf" PORT)"
+    if [[ -e "$STATE_DIR/$id.err" ]]; then
+      echo "$line  ошибка: $(head -n 1 "$STATE_DIR/$id.err")"
+    elif [[ -n $left && $left != 0 ]]; then
+      echo "$line  включён до $(date -d "@$(( NOW + left ))" +%H:%M)"
+    elif [[ -n $left ]]; then
+      echo "$line  выключается (ждёт таймер)"
+    else
+      echo "$line  выключен"
+    fi
+  done
+  ts_installed || return 0
+  left="$(remaining tailscale)"
+  if [[ -e "$STATE_DIR/tailscale.err" ]]; then
+    echo "tailscale  Tailscale  ошибка: $(head -n 1 "$STATE_DIR/tailscale.err")"
+  elif ! systemctl is-active --quiet tailscaled; then
+    echo "tailscale  Tailscale  выключен"
+  elif [[ -n $left && $left != 0 ]]; then
+    echo "tailscale  Tailscale  включён до $(date -d "@$(( NOW + left ))" +%H:%M)"
+  else
+    echo "tailscale  Tailscale  включён (без таймера — выключится при следующей проверке)"
+  fi
+}
+
+lock() {
+  install -d -m 755 "$STATE_DIR"
+  exec 9> "$STATE_DIR/.lock"
+  flock 9
+}
+
+cmd="${1:-}"
+case "$cmd" in
+  on|off)
+    [[ $# -eq 2 ]] || die "Использование: claude-web-access $cmd <id>"
+    id="$2"
+    [[ $id =~ $ID_RE ]] || die "Неверный id: $id"
+    lock
+    if [[ $id == tailscale ]]; then
+      if [[ $cmd == on ]]; then ts_on; else ts_off; fi
+    elif [[ $cmd == on ]]; then site_on "$id"; else site_off "$id"; fi
+    ;;
+  expire) lock; expire ;;
+  sync) lock; sync_rules ;;
+  render) lock; render "${2:-}" ;;
+  status) status ;;
+  *) sed -n '2,8p' "$0" >&2; exit 1 ;;
+esac
