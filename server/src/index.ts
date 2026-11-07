@@ -13,6 +13,8 @@ import { LoginBrowser } from './login-browser.ts';
 import { createBrowserRuntime, browserAvailability, LOGIN_BROWSER_DIR } from './login-browser-runtime.ts';
 import { ClaudeLogin, codexLoginAdapter } from './login-providers.ts';
 import { registerLoginBrowserRoutes } from './login-browser-routes.ts';
+import { WorkBrowser, registerWorkBrowserRoutes } from './work-browser.ts';
+import { GitChangesError, gitChanges, gitFileDiff } from './git-changes.ts';
 import { AuthService, COOKIE_NAME } from './auth.ts';
 import { CODEX_MODES, ChatError, CodexHistories, adoptHistory, codexModels, codexRunnerFactory, codexThreadCwd, openCodexChat, parseCodexSettings, prepareCodex, resolveEngine as resolveEngineOf, updateCodexSettings, withinMs } from './codex/chats.ts';
 import { CodexRunner, skillCommands } from './codex/runner.ts';
@@ -790,14 +792,19 @@ const loginBrowser = new LoginBrowser({
     codex: codexLoginAdapter(async () => { await codexHost.ensure(); codexAccount.sync(); return codexAccount; }),
   },
 });
+const browserAccess = {
+  available: () => browserAvailability(),
+  owner: (req: FastifyRequest) => req.webSession!.hash,
+  origins: allowedOrigins,
+  isAlive: (owner: string) => auth.isAlive(owner),
+};
 registerLoginBrowserRoutes(app, {
+  ...browserAccess,
   manager: loginBrowser,
   claude: claudeLogin,
-  available: () => browserAvailability(),
-  owner: (req) => req.webSession!.hash,
-  origins: allowedOrigins,
-  isAlive: (owner) => auth.isAlive(owner),
 });
+const workBrowser = new WorkBrowser((size) => createBrowserRuntime(size, { workspace: true }), browserAccess.isAlive);
+registerWorkBrowserRoutes(app, { ...browserAccess, manager: workBrowser });
 
 // Вход в Codex по подписке. Код и ссылка уходят только в ответе на авторизованный запрос и нигде не хранятся.
 registerCodexContextRoutes(app, () => codexHost.ensure());
@@ -975,6 +982,24 @@ app.get('/api/sessions/:id', async (req, reply) => {
   const runner = runners.get(id);
   if (!s && !runner) return fail(reply, 404, 'not found');
   return { session: s, runner: runner ? runner.snapshot() : null, settings: state.data.sessionSettings[id] || {} };
+});
+
+app.get('/api/sessions/:id/changes', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  let cwd = runners.get(id)?.cwd || catalog.get(id)?.cwd || codexCatalog.get(id)?.cwd;
+  if (!cwd) {
+    await refreshCatalogs();
+    cwd = runners.get(id)?.cwd || catalog.get(id)?.cwd || codexCatalog.get(id)?.cwd;
+  }
+  if (!cwd) return fail(reply, 404, 'Рабочая папка чата не найдена');
+  const { file } = req.query as { file?: unknown };
+  try {
+    return file === undefined ? { repo: await gitChanges(cwd) } : { patches: await gitFileDiff(cwd, file) };
+  } catch (err) {
+    if (err instanceof GitChangesError) return fail(reply, err.status, err.message);
+    return fail(reply, 503, 'Не удалось прочитать изменения Git. Попробуйте ещё раз.');
+  }
 });
 
 app.get('/api/sessions/:id/messages', async (req, reply) => {
@@ -1766,7 +1791,7 @@ await app.listen({ host: config.host, port: config.port });
 console.log(`claude-web listening on http://${config.host}:${config.port}`);
 
 function shutdown() {
-  const browserClosed = loginBrowser.stop();
+  const browsersClosed = [loginBrowser.stop(), workBrowser.stop()];
   codexTitles.stop();
   runners.closeAll();
   codexCatalog.stop();
@@ -1776,7 +1801,7 @@ function shutdown() {
   state.saveNow();
   saveHistory();
   void control.close();
-  void Promise.allSettled([browserClosed, app.close()]).then(() => process.exit(0));
+  void Promise.allSettled([...browsersClosed, app.close()]).then(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000).unref();
 }
 

@@ -23,7 +23,7 @@ export function browserAvailability(dir = LOGIN_BROWSER_DIR): { available: boole
     if (![cfg.chrome, cfg.xvfb, cfg.x11vnc, cfg.xauth].every((p) => fs.existsSync(p))) throw new Error();
     if (fs.existsSync(path.join(dir, 'sandbox-required'))) return { available: false, reason: 'Браузер установлен. Администратору нужно разрешить его системную изоляцию.' };
     return { available: true };
-  } catch { return { available: false, reason: 'Браузер для входа пока не установлен на сервере.' }; }
+  } catch { return { available: false, reason: 'Chromium пока не установлен на сервере.' }; }
 }
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function freePort(): Promise<number> {
@@ -60,13 +60,16 @@ export function runtimeEnvironment(dir: string, display: string, libraryPath?: s
 }
 
 /** Real graphical Chromium. All logs go to /dev/null: they may contain OAuth URLs. */
-export async function createBrowserRuntime(size: BrowserSize, options: { dir?: string } = {}): Promise<BrowserRuntime> {
+export async function createBrowserRuntime(size: BrowserSize, options: { dir?: string; workspace?: boolean } = {}): Promise<BrowserRuntime> {
   const root = options.dir ?? LOGIN_BROWSER_DIR;
   const cfg: RuntimeConfig = JSON.parse(fs.readFileSync(path.join(root, 'runtime.json'), 'utf8'));
   const sessions = path.join(root, 'sessions');
   fs.mkdirSync(sessions, { recursive: true, mode: 0o700 });
+  const workspaceHome = options.workspace ? path.join(root, 'workspace') : undefined;
+  if (workspaceHome) fs.mkdirSync(workspaceHome, { recursive: true, mode: 0o700 });
   const dir = fs.mkdtempSync(path.join(sessions, 'login-'));
   fs.chmodSync(dir, 0o700);
+  const profile = path.join(workspaceHome ?? dir, 'profile');
   const authFile = path.join(dir, 'xauthority');
   const passwordFile = path.join(dir, 'vnc-password');
   const password = randomBytes(6).toString('base64'); // VNC uses eight bytes, never an account password
@@ -75,11 +78,13 @@ export async function createBrowserRuntime(size: BrowserSize, options: { dir?: s
   let display: number;
   do { display = randomInt(1000, 16000); } while (fs.existsSync(`/tmp/.X11-unix/X${display}`) || fs.existsSync(`/tmp/.X${display}-lock`));
   const env = runtimeEnvironment(dir, `:${display}`, cfg.libraryPath);
+  if (workspaceHome) env.HOME = workspaceHome;
   fs.mkdirSync(env.XDG_RUNTIME_DIR!, { mode: 0o700 });
   const children: ChildProcess[] = [];
   const exited = new Set<() => void>();
   let closing: Promise<void> | undefined;
   let opened = false;
+  let chrome: ChildProcess | undefined;
   const child = (bin: string, args: string[]) => {
     const p = spawn('/usr/bin/prlimit', ['--core=0', '--', bin, ...args], { env, stdio: 'ignore', detached: true, cwd: dir });
     // Attach immediately, including spawn failures; callers get a generic error.
@@ -91,6 +96,12 @@ export async function createBrowserRuntime(size: BrowserSize, options: { dir?: s
     if (closing) return closing;
     closing = (async () => {
       exited.clear();
+      const browser = chrome;
+      if (workspaceHome && browser?.pid && browser.exitCode === null && browser.signalCode === null) {
+        // Give Chromium a chance to save cookies and tabs before stopping its display.
+        try { process.kill(browser.pid, 'SIGTERM'); } catch {}
+        await Promise.race([new Promise<void>((r) => browser.once('exit', () => r())), pause(1200)]);
+      }
       for (const p of [...children].reverse()) if (p.pid && p.exitCode === null) { try { process.kill(-p.pid, 'SIGTERM'); } catch {} }
       // Reap processes before deleting the profile; Chromium writes files while exiting.
       await Promise.all(children.map(async (p) => {
@@ -105,7 +116,7 @@ export async function createBrowserRuntime(size: BrowserSize, options: { dir?: s
         try {
           if (path.basename(fs.readlinkSync(`/proc/${pid}/exe`)) !== 'chrome_crashpad_handler') continue;
           const args = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
-          if (!args.some((a) => a.startsWith(`--database=${dir}/`))) continue;
+          if (!args.some((a) => a.startsWith(`--database=${dir}/`) || (workspaceHome && a.startsWith(`--database=${workspaceHome}/`)))) continue;
           const n = Number(pid); helpers.push(n); process.kill(n, 'SIGTERM');
         } catch { /* process already exited */ }
       }
@@ -126,18 +137,19 @@ export async function createBrowserRuntime(size: BrowserSize, options: { dir?: s
       port, password,
       onExit(h) { exited.add(h); },
       async open(url) {
-        if (!validLoginUrl(url)) throw new Error('Недопустимая страница входа');
+        if (!workspaceHome && !validLoginUrl(url)) throw new Error('Недопустимая страница входа');
         if (opened || closing) throw new Error('Браузер уже открыт');
         opened = true;
-        const chrome = child(cfg.chrome, [
-          `--user-data-dir=${path.join(dir, 'profile')}`, `--window-size=${size.width},${size.height}`, '--window-position=0,0',
+        chrome = child(cfg.chrome, [
+          `--user-data-dir=${profile}`, `--window-size=${size.width},${size.height}`, '--window-position=0,0',
           '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-background-networking',
           '--disable-component-update', '--disable-breakpad', '--disable-crash-reporter', '--disable-extensions',
           '--disable-features=Translate,MediaRouter', '--password-store=basic', '--disable-save-password-bubble',
-          '--disable-session-crashed-bubble', '--disable-dev-shm-usage', ...(size.width < 600 ? [`--app=${url}`] : ['--new-window', url]),
+          '--disable-session-crashed-bubble', '--disable-dev-shm-usage',
+          ...(workspaceHome ? ['--restore-last-session'] : size.width < 600 ? [`--app=${url}`] : ['--new-window', url]),
         ]);
         await pause(700);
-        if (chrome.exitCode !== null || chrome.signalCode !== null) throw new Error('Не удалось запустить браузер');
+        if (children.some((p) => !p.pid || p.exitCode !== null || p.signalCode !== null)) throw new Error('Не удалось запустить браузер');
       },
       close,
     };

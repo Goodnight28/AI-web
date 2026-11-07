@@ -1286,6 +1286,54 @@ code { font-family: var(--mono); font-size: 0.92em; }
 .login-browser-code form { display: flex; gap: 8px; margin-top: 8px; }
 .login-browser-code input { flex: 1; min-width: 0; font-size: 16px; }
 .login-browser-failed { padding: 16px; text-align: center; }
+
+/* Repository changes */
+.chat-tabs { display: flex; gap: 4px; margin-top: 4px; }
+.chat-tabs button { min-height: 36px; padding: 0 12px; border-radius: 8px; color: var(--text-2); font-size: 13px; }
+.chat-tabs button:hover { background: var(--surface-2); }
+.chat-tabs button[aria-current='page'] { background: var(--surface-2); color: var(--text); font-weight: 600; }
+.git-body { display: block; }
+.git-summary { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-bottom: 16px; }
+.git-repo { display: grid; gap: 4px; min-width: 0; }
+.git-branch { color: var(--text); font: 600 15px/1.5 var(--mono); overflow-wrap: anywhere; }
+.git-root { display: flex; align-items: flex-start; gap: 4px; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.git-root svg { flex: none; }
+.git-count { color: var(--text-2); font-size: 12px; font-variant-numeric: tabular-nums; }
+.git-files { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+.git-files li + li { border-top: 1px solid var(--border); }
+.git-file { display: flex; width: 100%; min-height: 48px; align-items: center; gap: 8px; padding: 8px 12px; text-align: left; border-radius: 8px; }
+.git-file:hover, .git-file[aria-expanded='true'] { background: var(--surface-2); }
+.git-file > svg { flex: none; color: var(--muted); }
+.git-file[aria-expanded='true'] > svg { transform: rotate(90deg); }
+.git-file-path { flex: 1; min-width: 0; display: grid; gap: 2px; color: var(--text); font: 13px/1.45 var(--mono); overflow-wrap: anywhere; white-space: pre-wrap; }
+.git-file-path small { color: var(--muted); font: 11px/1.4 var(--mono); }
+.git-status { flex: none; color: var(--text-2); font-size: 11px; }
+.git-status.added { color: var(--ok); }
+.git-status.removed { color: var(--danger); }
+.git-file-diff { display: grid; gap: 12px; padding: 8px 12px 12px; }
+.git-patch { min-width: 0; }
+.git-patch h3 { margin: 0 0 4px; color: var(--text-2); font-size: 12px; font-weight: 600; }
+.git-diff { max-height: none; overflow: visible; }
+.git-diff > span { display: block; padding: 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.git-diff-meta { color: var(--text-2); }
+.git-note { display: flex; align-items: center; gap: 8px; margin: 8px 0; color: var(--text-2); font-size: 13px; }
+
+/* Remote workspace */
+.work-browser-start { display: grid; justify-items: start; gap: 12px; }
+.work-browser-start > svg { color: var(--accent); }
+.work-browser-start h3, .work-browser-start p { margin: 0; }
+.work-browser-start p { color: var(--text-2); }
+.work-browser-viewport { min-height: 0; overflow: hidden; }
+.work-browser-tools { position: relative; padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+.work-browser-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+.work-browser-input.shown { position: static; flex: 1 1 220px; width: auto; height: auto; opacity: 1; pointer-events: auto; }
+.work-browser-input input { width: 100%; min-height: 40px; font-size: 16px; }
+@media (max-width: 720px) {
+  .chat-tabs button { min-height: 40px; }
+  .git-body { padding: 16px 12px max(24px, env(safe-area-inset-bottom)); }
+  .git-file { padding-inline: 8px; }
+  .git-file-diff { padding-inline: 8px; }
+}
 @media (max-width: 720px) {
   .settings-page { gap: 25px; padding: 24px 16px 32px; }
   .settings-section > h3 { font-size: 16px; }

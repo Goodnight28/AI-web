@@ -29,6 +29,7 @@ interface Session {
   owner: string;
   runtime?: BrowserRuntime;
   attempt?: LoginAttempt;
+  authorizationUrl?: string;
   timer: NodeJS.Timeout;
   closing?: Promise<void>;
 }
@@ -65,7 +66,10 @@ export class LoginBrowser {
       s.runtime = await this.options.createRuntime({ width: view.width, height: view.height });
       if (!active(s)) { await s.runtime.close(); return { ...view }; }
       s.runtime.onExit?.(() => { void this.finish(s, 'failed', 'Браузер закрылся. Попробуйте войти ещё раз.'); });
-      s.attempt = await this.options.providers[provider].begin((url) => s.runtime!.open(url));
+      s.attempt = await this.options.providers[provider].begin(async (url) => {
+        await s.runtime!.open(url);
+        if (provider === 'claude' && active(s)) s.authorizationUrl = url;
+      });
       // Attach rejection handler before any cancellation can settle the attempt.
       void s.attempt.done.then(() => this.finish(s, 'success'), () => this.finish(s, 'failed', 'Не удалось завершить вход. Попробуйте ещё раз.'));
       if (!active(s)) { await s.attempt.cancel().catch(() => {}); await s.runtime.close(); return { ...view }; }
@@ -87,6 +91,11 @@ export class LoginBrowser {
     return s;
   }
   status(id: string, owner: string): BrowserLoginStatus { return { ...this.require(id, owner).view }; }
+  authorizationUrl(id: string, owner: string): string {
+    const s = this.require(id, owner);
+    if (s.view.state !== 'pending' || !s.authorizationUrl) throw new LoginBrowserError(409, 'Ссылка для входа недоступна. Начните вход заново.');
+    return s.authorizationUrl;
+  }
   connection(id: string, owner: string): { port: number; password: string } {
     const s = this.require(id, owner);
     if (s.view.state !== 'pending' || !s.runtime) throw new LoginBrowserError(409, 'Вход уже завершён');
@@ -102,6 +111,7 @@ export class LoginBrowser {
   private async finish(s: Session, state: 'success' | 'failed' | 'canceled', error?: string): Promise<void> {
     if (!active(s)) { await s.closing; return; }
     s.view.state = state;
+    s.authorizationUrl = undefined;
     if (error) s.view.error = error;
     clearTimeout(s.timer);
     s.closing = (async () => {

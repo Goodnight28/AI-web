@@ -10,6 +10,15 @@ import { ScrollingTitle } from './ScrollingTitle';
 import type { RunnerState, SessionItem } from '../lib/types';
 import { IconArchive, IconClaude, IconCopy, IconEdit, IconFolder, IconMenu, IconMore, IconOpenAI, IconTerminal, IconUnarchive } from './icons';
 
+export function ChatTabs({ id, changes = false }: { id: string; changes?: boolean }) {
+  return (
+    <nav className="chat-tabs" aria-label="Разделы чата">
+      <button type="button" aria-current={!changes ? 'page' : undefined} onClick={() => navigate(`/s/${id}`)}>Чат</button>
+      <button type="button" aria-current={changes ? 'page' : undefined} onClick={() => navigate(`/s/${id}/changes`)}>Изменения</button>
+    </nav>
+  );
+}
+
 interface Props {
   id: string;
   onMenu: () => void;
@@ -168,6 +177,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
           )}
         </div>
       </div>
+      <ChatTabs id={id} />
     </header>
   );
 }

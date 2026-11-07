@@ -1,0 +1,42 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { gitChanges, gitFileDiff } from './git-changes.ts';
+
+test('changes use the repository of a nested chat folder and keep staged and unstaged patches separate', async (t) => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'cw-git-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' });
+  assert.equal(await gitChanges(dir), null);
+  git('init', '-b', 'test-branch');
+  const chat = path.join(dir, 'src');
+  await fs.mkdir(chat);
+  await fs.writeFile(path.join(chat, 'tracked.txt'), 'base\n');
+  await fs.writeFile(path.join(chat, 'old name.txt'), 'rename me\n');
+  git('add', '.');
+  assert.equal((await gitChanges(chat))?.commit, null);
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.test', '-c', 'commit.gpgsign=false', 'commit', '-m', 'base');
+  await fs.writeFile(path.join(chat, 'tracked.txt'), 'staged\n');
+  git('add', 'src/tracked.txt');
+  await fs.writeFile(path.join(chat, 'tracked.txt'), 'worktree\n');
+  git('mv', 'src/old name.txt', 'src/new name.txt');
+  await fs.writeFile(path.join(dir, 'literal[1]*.txt'), 'untracked\n');
+
+  const repo = await gitChanges(chat);
+  assert.equal(repo?.branch, 'test-branch');
+  assert.equal(repo.total, 3);
+  assert.ok(repo.files.some((f) => f.path === 'src/new name.txt' && f.original === 'src/old name.txt'));
+  const patches = await gitFileDiff(chat, 'src/tracked.txt');
+  assert.deepEqual(patches.map((p) => p.label), ['В индексе', 'В рабочей папке']);
+  assert.match(patches[0].text, /-base\n\+staged/);
+  assert.match(patches[1].text, /-staged\n\+worktree/);
+  assert.match((await gitFileDiff(chat, 'src/new name.txt'))[0].text, /rename from src\/old name\.txt/);
+  assert.match((await gitFileDiff(chat, 'literal[1]*.txt'))[0].text, /\+untracked/);
+  await assert.rejects(gitFileDiff(chat, '../not-a-repo-file'), { status: 400 });
+  await assert.rejects(gitFileDiff(chat, ':(glob)*.txt'), { status: 404 });
+  git('checkout', '--detach', 'HEAD');
+  assert.equal((await gitChanges(chat))?.branch, null);
+});
