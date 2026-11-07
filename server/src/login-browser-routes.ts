@@ -1,21 +1,29 @@
 import net from 'node:net';
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { LoginBrowser, LoginBrowserError } from './login-browser.ts';
+import { validLoginUrl } from './login-browser-runtime.ts';
 import type { ProviderAccount } from './login-providers.ts';
 
-interface Options {
-  manager: LoginBrowser;
-  claude: { status(): Promise<ProviderAccount>; logout(): Promise<void> };
-  available(): { available: boolean; reason?: string };
+export interface BrowserAccess {
   owner(req: FastifyRequest): string;
   origins(): Set<string>;
   isAlive(owner: string): boolean;
   sessionCheckMs?: number;
 }
+interface Options extends BrowserAccess {
+  manager: LoginBrowser;
+  claude: { status(): Promise<ProviderAccount>; logout(): Promise<void> };
+  available(): { available: boolean; reason?: string };
+}
+export function browserRouteError(reply: FastifyReply, e: unknown) {
+  return reply.code(e instanceof LoginBrowserError ? e.status : 502).send({
+    error: e instanceof LoginBrowserError ? e.message : 'Не удалось выполнить действие. Попробуйте ещё раз.',
+  });
+}
 export function registerLoginBrowserRoutes(app: FastifyInstance, options: Options) {
   const { manager } = options;
   const idOf = (req: FastifyRequest) => String((req.params as Record<string, unknown>).id);
-  const error = (reply: FastifyReply, e: unknown) => reply.code(e instanceof LoginBrowserError ? e.status : 502).send({ error: e instanceof LoginBrowserError ? e.message : 'Не удалось выполнить действие. Попробуйте ещё раз.' });
+  const error = browserRouteError;
   app.get('/api/login-browser', async (req) => ({ ...options.available(), session: manager.current(options.owner(req)) }));
   app.get('/api/claude/account', async (_req, reply) => {
     try { return await options.claude.status(); } catch (e) { return error(reply, e); }
@@ -35,6 +43,13 @@ export function registerLoginBrowserRoutes(app: FastifyInstance, options: Option
   app.get('/api/login-browser/:id', async (req, reply) => {
     try { return manager.status(idOf(req), options.owner(req)); } catch (e) { return error(reply, e); }
   });
+  app.get('/api/login-browser/:id/authorization-url', async (req, reply) => {
+    try {
+      const url = manager.authorizationUrl(idOf(req), options.owner(req));
+      if (!validLoginUrl(url)) throw new LoginBrowserError(502, 'Недопустимая ссылка для входа.');
+      return reply.header('Cache-Control', 'no-store').header('Referrer-Policy', 'no-referrer').redirect(url);
+    } catch (e) { return error(reply, e); }
+  });
   app.get('/api/login-browser/:id/connection', async (req, reply) => {
     try { return { password: manager.connection(idOf(req), options.owner(req)).password }; } catch (e) { return error(reply, e); }
   });
@@ -47,25 +62,42 @@ export function registerLoginBrowserRoutes(app: FastifyInstance, options: Option
       return { ok: true };
     } catch (e) { return error(reply, e); }
   });
+  registerBrowserSocket(app, '/api/login-browser/:id/ws', {
+    ...options,
+    connection: (id, owner) => manager.connection(id, owner),
+    onRevoked: (id, owner) => manager.cancel(id, owner),
+  });
+}
+
+export function registerBrowserSocket(app: FastifyInstance, route: string, options: BrowserAccess & {
+  connection(id: string, owner: string): { port: number };
+  onRevoked(id: string, owner: string): Promise<void>;
+  onPong?(id: string, owner: string): void;
+}) {
+  const idOf = (req: FastifyRequest) => (req.params as { id: string }).id;
   app.register(async (f) => {
-    f.get('/api/login-browser/:id/ws', {
+    f.get(route, {
       websocket: true,
       preValidation: async (req, reply) => {
         if (!req.headers.origin || !options.origins().has(req.headers.origin)) return reply.code(403).send({ error: 'bad origin' });
-        try { manager.connection(idOf(req), options.owner(req)); } catch (e) { return error(reply, e); }
+        try { options.connection(idOf(req), options.owner(req)); } catch (e) { return browserRouteError(reply, e); }
       },
     }, (socket, req) => {
       const id = idOf(req); const owner = options.owner(req);
       let endpoint: { port: number };
-      try { endpoint = manager.connection(id, owner); } catch { socket.close(4004, 'not found'); return; }
+      try { endpoint = options.connection(id, owner); } catch { socket.close(4004, 'not found'); return; }
       const peer = net.connect(endpoint.port, '127.0.0.1');
       let drain: NodeJS.Timeout | undefined;
       const ping = setInterval(() => {
         if (!options.isAlive(owner)) {
           socket.close(4001, 'session ended');
-          void manager.cancel(id, owner).catch(() => {});
+          void options.onRevoked(id, owner).catch(() => {});
         } else socket.ping();
       }, options.sessionCheckMs ?? 15_000);
+      socket.on('pong', () => {
+        if (!options.isAlive(owner)) return;
+        try { options.onPong?.(id, owner); } catch { /* browser already closed */ }
+      });
       socket.on('message', (raw) => {
         if (!options.isAlive(owner)) { socket.close(4001, 'session ended'); return; }
         if (peer.writableLength > 256 * 1024) { socket.close(4008, 'too much input'); return; }
