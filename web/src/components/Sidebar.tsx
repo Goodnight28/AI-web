@@ -743,6 +743,15 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
             <IconReset size={15} />
           </button>
           <AccessMenu />
+          <button
+            className="icon-btn"
+            onClick={() => navigate('/browser')}
+            aria-current={route.name === 'browser' ? 'page' : undefined}
+            aria-label="Браузер"
+            title="Браузер"
+          >
+            <IconGlobe size={15} />
+          </button>
           <button className="icon-btn only-mobile" onClick={onClose} aria-label="Закрыть меню">
             <IconX />
           </button>
@@ -842,9 +851,6 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
         <div className="foot-links">
           <button className={`foot-link${route.name === 'files' ? ' on' : ''}`} onClick={() => navigate('/files')}>
             <IconFolder size={15} /> Файлы
-          </button>
-          <button className={`foot-link${route.name === 'browser' ? ' on' : ''}`} onClick={() => navigate('/browser')}>
-            <IconGlobe size={15} /> Браузер
           </button>
           <button className={`foot-link${route.name === 'settings' ? ' on' : ''}`} onClick={() => navigate('/settings')}>
             <IconSettings size={15} /> Настройки
