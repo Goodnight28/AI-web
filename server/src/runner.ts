@@ -16,6 +16,7 @@ import type { ChatRunner, Engine, RunnerFactory, UserContent } from './engine.ts
 import type { EffortLevel, PermissionMode, SessionSettings } from './state.ts';
 import { claudeAgentEvent, type SubagentInfo } from './subagent-state.ts';
 import { VISUALIZATION_INSTRUCTIONS } from './visualization.ts';
+import { AGENT_BROWSER_INSTRUCTIONS } from './agent-browser.ts';
 
 export type RunnerStatus = 'starting' | 'idle' | 'running' | 'requires_action' | 'closed' | 'error';
 
@@ -228,7 +229,10 @@ export class Runner implements ChatRunner {
         settings: s.fast ? { fastMode: true } : undefined,
         allowDangerouslySkipPermissions: true,
         includePartialMessages: true,
-        systemPrompt: { type: 'preset', preset: 'claude_code', append: VISUALIZATION_INSTRUCTIONS },
+        systemPrompt: {
+          type: 'preset', preset: 'claude_code',
+          append: `${VISUALIZATION_INSTRUCTIONS}\n\n${AGENT_BROWSER_INSTRUCTIONS} This chat's ID is ${this.sessionId}.`,
+        },
         tools: { type: 'preset', preset: 'claude_code' },
         pathToClaudeCodeExecutable: fs.existsSync(opts.config.claudePath) ? opts.config.claudePath : undefined,
         canUseTool: (name, input, o) => this.canUseTool(name, input, o),

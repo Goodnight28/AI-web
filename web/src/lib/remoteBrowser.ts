@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import type RFB from '@novnc/novnc';
 import { api } from './api';
 
-export function useRemoteBrowser(endpoint?: string) {
+export function useRemoteBrowser(endpoint?: string, viewOnly = false) {
   const screen = useRef<HTMLDivElement>(null);
   const rfb = useRef<RFB | null>(null);
   const [connected, setConnected] = useState(false);
@@ -28,6 +28,7 @@ export function useRemoteBrowser(endpoint?: string) {
         client = new Remote(host, `${proto}//${location.host}${endpoint}/ws`, { credentials });
         rfb.current = client;
         client.scaleViewport = true;
+        client.viewOnly = viewOnly;
         client.resizeSession = false;
         client.clipViewport = false;
         client.background = '#f7f6f3';
@@ -50,7 +51,7 @@ export function useRemoteBrowser(endpoint?: string) {
       client?.disconnect();
       if (rfb.current === client) rfb.current = null;
     };
-  }, [endpoint, attempt]);
+  }, [endpoint, attempt, viewOnly]);
 
   return { screen, rfb, connected, error, retry: () => setAttempt((a) => a + 1) };
 }

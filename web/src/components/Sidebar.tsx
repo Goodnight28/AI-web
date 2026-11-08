@@ -8,7 +8,7 @@ import { closeTerminal, openTerminal, renameTerminal, terminalTitle } from '../l
 import { navigate, useRoute } from '../lib/router';
 import { handoff, toast } from '../lib/toast';
 import { baseName, money, relTime, shortPath } from '../lib/format';
-import type { Activity, SessionItem, TerminalItem } from '../lib/types';
+import type { Activity, Engine, SessionItem, TerminalItem } from '../lib/types';
 import {
   IconArchive,
   IconChevron,
@@ -42,6 +42,30 @@ type ListRow =
   | { type: 'group'; cwd: string; name: string; count: number; collapsed: boolean; custom: boolean; index: number }
   | { type: 'more'; cwd: string; expanded: boolean }
   | { type: 'session'; s: SessionItem; index: number; markArchived: boolean };
+
+interface HistoryMatch {
+  sessionId: string;
+  snippet: string;
+  messageId?: string;
+  title?: string;
+  engine?: Engine;
+}
+interface HistorySearch {
+  matches: HistoryMatch[];
+  truncated: boolean;
+  nextCursor?: string;
+}
+type SearchRow =
+  | { type: 'search-heading'; key: string; text: string }
+  | { type: 'search-note'; key: string; text: string }
+  | { type: 'search-more'; key: string; pending: boolean }
+  | { type: 'search-match'; key: string; match: HistoryMatch };
+
+function SearchSnippet({ snippet, query }: { snippet: string; query: string }) {
+  const index = snippet.toLowerCase().indexOf(query.toLowerCase());
+  if (index < 0) return <>{snippet}</>;
+  return <>{snippet.slice(0, index)}<mark>{snippet.slice(index, index + query.length)}</mark>{snippet.slice(index + query.length)}</>;
+}
 
 function readCollapsed(): Set<string> {
   try {
@@ -608,6 +632,9 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
   const route = useRoute();
   const [query, setQuery] = useState('');
   const [searching, setSearching] = useState(false);
+  const searchText = query.trim();
+  const [historySearch, setHistorySearch] = useState<{ query: string; result?: HistorySearch; error?: string; pendingMore?: boolean }>();
+  const loadingMore = useRef<AbortController | null>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const [tab, setTab] = useState<'active' | 'archive'>('active');
   const [collapsed, setCollapsed] = useState(readCollapsed);
@@ -628,6 +655,47 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
       /* storage unavailable */
     }
   }, [collapsed]);
+
+  useEffect(() => {
+    if (!searching || searchText.length < 2) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      api.get<HistorySearch>(`/api/sessions/search?${new URLSearchParams({ q: searchText })}`, controller.signal).then(
+        (result) => { if (!controller.signal.aborted) setHistorySearch({ query: searchText, result }); },
+        (error) => { if (!controller.signal.aborted) setHistorySearch({ query: searchText, error: (error as Error).message }); },
+      );
+    }, 300);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+      loadingMore.current?.abort();
+      loadingMore.current = null;
+    };
+  }, [searching, searchText]);
+
+  function searchMore() {
+    const cursor = historySearch?.result?.nextCursor;
+    if (loadingMore.current || !cursor || historySearch.query !== searchText) return;
+    const controller = new AbortController();
+    loadingMore.current = controller;
+    setHistorySearch({ ...historySearch, pendingMore: true, error: undefined });
+    const params = new URLSearchParams({ q: searchText, cursor });
+    api.get<HistorySearch>(`/api/sessions/search?${params}`, controller.signal).then(
+      (page) => {
+        if (controller.signal.aborted) return;
+        setHistorySearch((old) => {
+          if (old?.query !== searchText || !old.result) return old;
+          const seen = new Set(old.result.matches.map((match) => match.sessionId));
+          const matches = old.result.matches.concat(page.matches.filter((match) => !seen.has(match.sessionId)));
+          return { query: searchText, result: { ...page, matches } };
+        });
+      },
+      (e) => {
+        if (controller.signal.aborted) return;
+        setHistorySearch((old) => old?.query === searchText ? { ...old, pendingMore: false, error: (e as Error).message } : old);
+      },
+    ).finally(() => { if (loadingMore.current === controller) loadingMore.current = null; });
+  }
 
   const toggle = useCallback((cwd: string) => {
     setCollapsed((prev) => {
@@ -726,10 +794,26 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
   const closeSearch = () => {
     setQuery('');
     setSearching(false);
+    setHistorySearch(undefined);
   };
 
   const activeId = route.name === 'session' ? route.id : null;
-  const empty = !rows.some((r) => r.type === 'session') && !rows.some((r) => r.type === 'group');
+  const listRows = useMemo(() => {
+    if (searchText.length < 2) return rows;
+    const searchRows: SearchRow[] = [];
+    const current = historySearch?.query === searchText ? historySearch : undefined;
+    searchRows.push({ type: 'search-heading', key: 'messages', text: 'Сообщения' });
+    if (!current) searchRows.push({ type: 'search-note', key: 'pending', text: 'Ищем в истории…' });
+    else if (current.error) searchRows.push({ type: 'search-note', key: 'error', text: current.error });
+    if (current?.result) {
+      searchRows.push(...current.result.matches.map((match): SearchRow => ({ type: 'search-match', key: match.sessionId, match })));
+      if (!current.result.matches.length) searchRows.push({ type: 'search-note', key: 'empty', text: current.result.nextCursor ? 'В просмотренных сообщениях совпадений нет' : 'Совпадений в сообщениях нет' });
+      if (current.result.nextCursor) searchRows.push({ type: 'search-more', key: 'more', pending: Boolean(current.pendingMore) });
+      else if (current.result.truncated) searchRows.push({ type: 'search-note', key: 'truncated', text: 'Часть истории сейчас недоступна для поиска.' });
+    }
+    if (rows.length) searchRows.push({ type: 'search-heading', key: 'chats', text: 'Чаты' });
+    return [...searchRows, ...rows];
+  }, [historySearch, rows, searchText]);
 
   return (
     <aside className="sidebar">
@@ -776,7 +860,9 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
             <IconSearch size={14} />
             <input
               ref={searchInput}
-              placeholder="Поиск по чатам"
+              placeholder="Поиск по чатам и сообщениям"
+              aria-label="Поиск по чатам и сообщениям"
+              maxLength={256}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               onKeyDown={(e) => e.key === 'Escape' && closeSearch()}
@@ -794,7 +880,7 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
                 Архив
               </button>
             </div>
-            <button className="search-btn" onClick={openSearch} title="Поиск по чатам" aria-label="Поиск по чатам">
+            <button className="search-btn" onClick={openSearch} title="Поиск по чатам и сообщениям" aria-label="Поиск по чатам и сообщениям">
               <IconSearch size={15} />
             </button>
           </>
@@ -803,7 +889,7 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
       <div className="session-list" ref={listEl}>
         {!loaded ? (
           <div className="empty-note">Загрузка…</div>
-        ) : empty ? (
+        ) : !listRows.length ? (
           <div className="empty-note">{query ? 'Ничего не найдено' : tab === 'archive' ? 'Архив пуст' : 'Чатов пока нет'}</div>
         ) : (
           <Virtuoso
@@ -811,10 +897,27 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
             scrollerRef={(el) => {
               scroller.current = el instanceof HTMLElement ? el : null;
             }}
-            data={rows}
-            computeItemKey={(_, r) => (r.type === 'session' ? r.s.id : `${r.type}:${r.cwd}`)}
-            itemContent={(_, r) =>
-              r.type === 'group' ? (
+            data={listRows}
+            computeItemKey={(_, r) => ('key' in r ? `${r.type}:${r.key}` : r.type === 'session' ? r.s.id : `${r.type}:${r.cwd}`)}
+            itemContent={(_, r) => {
+              if (r.type === 'search-heading') return <div className="search-section-title">{r.text}</div>;
+              if (r.type === 'search-note') return <div className="search-note" role="status">{r.text}</div>;
+              if (r.type === 'search-more') return <div className="search-note"><button className="btn btn-small" disabled={r.pending} onClick={searchMore}>{r.pending ? 'Ищем…' : 'Искать дальше'}</button></div>;
+              if (r.type === 'search-match') {
+                const match = r.match;
+                const chat = sessions.get(match.sessionId);
+                return (
+                  <button type="button" className="search-message" onClick={() => {
+                    searchInput.current?.blur();
+                    const params = match.messageId ? `?${new URLSearchParams({ message: match.messageId, ...(match.engine ? { engine: match.engine } : {}) })}` : '';
+                    navigate(`/s/${match.sessionId}${params}`);
+                  }}>
+                    <span className="search-message-title ellipsis">{chat?.title || match.title || (match.engine === 'codex' ? 'Чат Codex' : 'Чат Claude')}</span>
+                    <span className="search-message-snippet"><SearchSnippet snippet={match.snippet} query={searchText} /></span>
+                  </button>
+                );
+              }
+              return r.type === 'group' ? (
                 <GroupRow row={r} home={home} held={held?.moving === true && held.item.kind === 'group' && held.item.key === r.cwd} onToggle={toggle} />
               ) : r.type === 'more' ? (
                 <button
@@ -838,8 +941,8 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
                   held={held?.moving === true && held.item.key === r.s.id}
                   markArchived={r.markArchived}
                 />
-              )
-            }
+              );
+            }}
             increaseViewportBy={400}
           />
         )}

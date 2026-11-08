@@ -3,7 +3,7 @@ import { useSyncExternalStore } from 'react';
 export type Route =
   | { name: 'home' }
   | { name: 'new' }
-  | { name: 'session'; id: string; tab?: 'changes' }
+  | { name: 'session'; id: string; tab?: 'changes' | 'browser'; message?: string; engine?: 'claude' | 'codex' }
   | { name: 'terminal'; id: string }
   | { name: 'files'; path: string | null; line?: number }
   | { name: 'schedules' }
@@ -15,9 +15,18 @@ export type Route =
 
 function parse(path: string, search = ''): Route {
   const m = /^\/s\/([0-9a-f-]{36})\/?$/.exec(path);
-  if (m) return { name: 'session', id: m[1] };
-  const changes = /^\/s\/([0-9a-f-]{36})\/changes\/?$/.exec(path);
-  if (changes) return { name: 'session', id: changes[1], tab: 'changes' };
+  if (m) {
+    const params = new URLSearchParams(search);
+    const message = params.get('message');
+    const engine = params.get('engine');
+    return {
+      name: 'session', id: m[1],
+      ...(message && message.length <= 512 ? { message } : {}),
+      ...(engine === 'claude' || engine === 'codex' ? { engine } : {}),
+    };
+  }
+  const chatTab = /^\/s\/([0-9a-f-]{36})\/(changes|browser)\/?$/.exec(path);
+  if (chatTab) return { name: 'session', id: chatTab[1], tab: chatTab[2] === 'browser' ? 'browser' : 'changes' };
   const t = /^\/t\/([A-Za-z0-9_-]{1,64})\/?$/.exec(path);
   if (t) return { name: 'terminal', id: t[1] };
   if (path === '/files' || path.startsWith('/files/')) {

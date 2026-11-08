@@ -40,8 +40,8 @@ function Collapsible({ title, children, defaultOpen = false }: { title: React.Re
   );
 }
 
-function LongText({ text }: { text: string }) {
-  const [open, setOpen] = useState(false);
+function LongText({ text, initiallyOpen }: { text: string; initiallyOpen?: boolean }) {
+  const [open, setOpen] = useState(Boolean(initiallyOpen));
   const long = text.length > 3000 || text.split('\n').length > 40;
   if (!long || open) {
     return (
@@ -69,12 +69,13 @@ export interface RowProps {
   running: boolean;
   apiBase?: string;
   capacityAction?: { retryAt?: number };
+  expandText?: boolean;
 }
 
 /** Claude Code's confirmation of /model: the picker under the input already shows the model. */
 const MODEL_SWITCH_NOTE = /^\s*Set model to /;
 
-export const MessageRow = memo(function MessageRow({ item, prevKind, sessionId, cwd, results, running, apiBase, capacityAction }: RowProps) {
+export const MessageRow = memo(function MessageRow({ item, prevKind, sessionId, cwd, results, running, apiBase, capacityAction, expandText }: RowProps) {
   const engine = useContext(EngineContext);
   const base = apiBase || `/api/sessions/${sessionId}`;
   switch (item.kind) {
@@ -123,7 +124,7 @@ export const MessageRow = memo(function MessageRow({ item, prevKind, sessionId, 
                   })}
                 </div>
               ) : null}
-              {item.text ? <LongText text={item.text} /> : null}
+              {item.text ? <LongText text={item.text} initiallyOpen={expandText} /> : null}
               {item.ts && <div className="row-time">{fmtTime(Date.parse(item.ts))}</div>}
             </div>
             {item.text ? (

@@ -14,8 +14,11 @@ import { createBrowserRuntime, browserAvailability, LOGIN_BROWSER_DIR } from './
 import { ClaudeLogin, codexLoginAdapter } from './login-providers.ts';
 import { registerLoginBrowserRoutes } from './login-browser-routes.ts';
 import { WorkBrowser, registerWorkBrowserRoutes } from './work-browser.ts';
-import { GitChangesError, gitChanges, gitFileDiff } from './git-changes.ts';
+import { AgentBrowser, agentBrowserConfig, registerAgentBrowserControl, registerAgentBrowserRoutes } from './agent-browser.ts';
+import { GitChangesError, gitWorkspaceChanges, gitWorkspaceFileDiff } from './git-changes.ts';
+import { chatWorktreeBranch, createChatWorktree, type ChatWorktree } from './git-worktree.ts';
 import { AuthService, COOKIE_NAME } from './auth.ts';
+import { HistorySearchCursors, searchHistory, untilSearchAbort, type HistorySource } from './history-search.ts';
 import { CODEX_MODES, ChatError, CodexHistories, adoptHistory, codexModels, codexRunnerFactory, codexThreadCwd, openCodexChat, parseCodexSettings, prepareCodex, resolveEngine as resolveEngineOf, updateCodexSettings, withinMs } from './codex/chats.ts';
 import { CodexRunner, skillCommands } from './codex/runner.ts';
 import { ArchiveCleanup } from './codex/archive-cleanup.ts';
@@ -85,9 +88,10 @@ const codexHost: CodexHost = new CodexHost({
     try { effective = await codexHost.server()?.request<{ config: Record<string, unknown> }>('config/read', { cwd, includeLayers: false }, 5000); }
     catch {
       console.error('[codex] настройки для общего окружения не прочитаны: память и замена скиллов отложены');
-      return { config: codexThreadConfig({ claudeJson: CLAUDE_JSON, cwd }), skillRoot: projectSkillRoot(cwd) };
+      return { config: agentBrowserConfig(codexThreadConfig({ claudeJson: CLAUDE_JSON, cwd })), skillRoot: projectSkillRoot(cwd) };
     }
-    return { config: visualizationConfig(codexThreadConfig({ claudeJson: CLAUDE_JSON, claudeDir: CLAUDE_DIR, codexHome: CODEX_HOME_DIR, cwd, baseConfig: effective?.config })), skillRoot: projectSkillRoot(cwd) };
+    const inherited = codexThreadConfig({ claudeJson: CLAUDE_JSON, claudeDir: CLAUDE_DIR, codexHome: CODEX_HOME_DIR, cwd, baseConfig: effective?.config });
+    return { config: agentBrowserConfig(visualizationConfig(inherited)), skillRoot: projectSkillRoot(cwd) };
   },
 });
 const codexRollouts = new CodexSubagentRollouts(CODEX_HOME_DIR);
@@ -805,6 +809,8 @@ registerLoginBrowserRoutes(app, {
 });
 const workBrowser = new WorkBrowser((size) => createBrowserRuntime(size, { workspace: true }), browserAccess.isAlive);
 registerWorkBrowserRoutes(app, { ...browserAccess, manager: workBrowser });
+const agentBrowser = new AgentBrowser(() => createBrowserRuntime({ width: 1200, height: 800 }, { agent: true }));
+registerAgentBrowserRoutes(app, { ...browserAccess, manager: agentBrowser });
 
 // Вход в Codex по подписке. Код и ссылка уходят только в ответе на авторизованный запрос и нигде не хранятся.
 registerCodexContextRoutes(app, () => codexHost.ensure());
@@ -925,6 +931,64 @@ app.get('/api/sessions', async () => {
   return { sessions: listItems(), activity: activity(), sidebarOrder: sidebarOrder() };
 });
 
+const searchCursors = new HistorySearchCursors();
+
+async function historySearchSources(signal: AbortSignal) {
+  const [claudeReady, primary] = await Promise.all([
+    untilSearchAbort(catalog.ready.then(() => true), signal),
+    untilSearchAbort(codexRollouts.primary(), signal).catch(() => undefined),
+  ]);
+  const sources: Array<HistorySource & { updatedAt: number }> = [];
+  const seen = new Set<string>();
+  for (const session of catalog.list()) {
+    const file = catalog.fileFor(session.id);
+    if (!file || seen.has(session.id)) continue;
+    seen.add(session.id);
+    sources.push({ sessionId: session.id, engine: 'claude', title: session.title, file, updatedAt: session.updatedAt });
+  }
+  for (const session of codexCatalog.list()) {
+    const file = codexCatalog.fileFor(session.id);
+    if (!file || seen.has(session.id)) continue;
+    seen.add(session.id);
+    sources.push({ sessionId: session.id, engine: 'codex', title: session.title, file, updatedAt: session.updatedAt });
+  }
+  for (const rollout of primary ?? []) {
+    if (seen.has(rollout.id)) continue;
+    seen.add(rollout.id);
+    sources.push({ sessionId: rollout.id, engine: 'codex', file: rollout.path, updatedAt: rollout.createdAt });
+  }
+  return { sources: sources.sort((a, b) => b.updatedAt - a.updatedAt), incomplete: !claudeReady || !primary, position: { index: 0 } };
+}
+
+app.get('/api/sessions/search', async (req, reply) => {
+  const { q, cursor } = req.query as { q?: unknown; cursor?: unknown };
+  if (typeof q !== 'string' || q.trim().length < 2) return { matches: [], truncated: false };
+  if (q.length > 256) return fail(reply, 400, 'Запрос длиннее 256 символов');
+  const owner = req.webSession!.hash;
+  const query = q.trim();
+  const previous = typeof cursor === 'string' ? searchCursors.get(cursor, owner, query) : undefined;
+  if (cursor !== undefined && !previous) return fail(reply, 400, 'Поиск устарел. Запустите его заново');
+
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  reply.raw.once('close', cancel);
+  const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(4000)]);
+  try {
+    const page = previous?.page ?? await historySearchSources(signal);
+    if (signal.aborted && !previous?.page && page.incomplete) {
+      const nextCursor = controller.signal.aborted ? undefined : searchCursors.add(owner, query);
+      return { matches: [], truncated: true, nextCursor };
+    }
+    const result = await searchHistory(page.sources, query, signal, page.position);
+    const nextCursor = result.next && !controller.signal.aborted
+      ? searchCursors.add(owner, query, { ...page, position: result.next, incomplete: page.incomplete || result.skipped === true })
+      : undefined;
+    return { matches: result.matches, truncated: result.truncated || page.incomplete, nextCursor };
+  } finally {
+    reply.raw.removeListener('close', cancel);
+  }
+});
+
 function sessionId(req: FastifyRequest, reply: FastifyReply): string | null {
   const id = (req.params as any).id;
   if (typeof id !== 'string' || !UUID_RE.test(id)) {
@@ -993,9 +1057,9 @@ app.get('/api/sessions/:id/changes', async (req, reply) => {
     cwd = runners.get(id)?.cwd || catalog.get(id)?.cwd || codexCatalog.get(id)?.cwd;
   }
   if (!cwd) return fail(reply, 404, 'Рабочая папка чата не найдена');
-  const { file } = req.query as { file?: unknown };
+  const { file, repo } = req.query as { file?: unknown; repo?: unknown };
   try {
-    return file === undefined ? { repo: await gitChanges(cwd) } : { patches: await gitFileDiff(cwd, file) };
+    return file === undefined ? await gitWorkspaceChanges(cwd) : { patches: await gitWorkspaceFileDiff(cwd, file, repo) };
   } catch (err) {
     if (err instanceof GitChangesError) return fail(reply, err.status, err.message);
     return fail(reply, 503, 'Не удалось прочитать изменения Git. Попробуйте ещё раз.');
@@ -1005,9 +1069,23 @@ app.get('/api/sessions/:id/changes', async (req, reply) => {
 app.get('/api/sessions/:id/messages', async (req, reply) => {
   const id = sessionId(req, reply);
   if (!id) return;
-  const idx = await sessionIndex(id);
-  if (!idx) return { total: 0, epoch: 0, start: 0, items: [], toolResults: {}, missing: true };
-  const q = req.query as Record<string, string>;
+  const q = req.query as Record<string, string | undefined>;
+  const around = typeof q.around === 'string' && q.around.length <= 256 ? q.around : undefined;
+  let idx = await sessionIndex(id);
+  // A search can find a local Codex rollout before app-server has opened the catalog.
+  if (!idx && around && engineOf(id) !== 'codex' && (await codexRollouts.primary().catch(() => [])).some((r) => r.id === id)) {
+    idx = codexHistoryFor(id) ?? (await codexEnsureHistory(id));
+    await idx?.update();
+  }
+  if (!idx) return { total: 0, epoch: 0, start: 0, items: [], toolResults: {}, missing: true, ...(around ? { matchMissing: true } : {}) };
+  if (around) {
+    const match = await idx.fullEntry(around);
+    if (match && match.seq >= 0) {
+      const start = Math.max(0, match.seq - 12);
+      return idx.window({ after: start, limit: match.seq - start + 22 });
+    }
+    return { ...(await idx.window({ tail: 34 })), matchMissing: true };
+  }
   const num = (v: string | undefined) => (v === undefined || v === '' ? undefined : Number(v));
   return idx.window({ tail: num(q.tail), before: num(q.before), after: num(q.after), limit: num(q.limit) });
 });
@@ -1129,35 +1207,51 @@ app.post('/api/sessions', async (req, reply) => {
   if (!content) return fail(reply, 400, 'Пустое сообщение');
   const engine: Engine = b.engine === 'claude' || b.engine === 'codex' ? b.engine : (state.data.defaults.engine ?? 'claude');
   const uuid = typeof b.uuid === 'string' && UUID_RE.test(b.uuid) ? b.uuid : undefined;
-  if (engine === 'codex') {
-    try {
+  let worktree: ChatWorktree | undefined;
+  try {
+    const branch = b.worktree === undefined ? undefined : chatWorktreeBranch(b.worktree);
+    if (branch && !runners.hasRoom()) return fail(reply, 409, runners.fullMessage());
+    if (engine === 'codex') {
       // зависший app-server не держит создание чата дольше 10 с
       const models = await withinMs(prepareCodex(codexDeps), 10_000, 'Codex временно недоступен');
       const settings = parseCodexSettings(b, models);
       const goal = b.goal === undefined ? undefined : parseGoalUpdate(b.goal);
       if (goal && !goal.objective) return fail(reply, 400, 'Введите цель');
-      const id = await openCodexChat(codexDeps, { cwd, settings, content, uuid, goal });
+      if (branch) worktree = await createChatWorktree(cwd, branch);
+      const id = await openCodexChat(codexDeps, { cwd: worktree?.cwd ?? cwd, settings, content, uuid, goal });
       // модель и усилие Codex не кладём в общие «последние»: они не подходят Claude
       state.data.defaults = { ...state.data.defaults, cwd, engine };
       state.save();
-      return { id };
-    } catch (err) {
-      return sendError(reply, err);
+      return newChatResponse(id, worktree);
     }
-  }
-  const settings = cleanSettings(b);
-  const id = randomUUID();
-  state.data.sessionSettings[id] = settings;
-  state.data.defaults = { ...state.data.defaults, ...settings, cwd, engine };
-  state.save();
-  try {
-    const runner = runners.start({ sessionId: id, cwd, settings });
-    runner.send(content, uuid);
+    const settings = cleanSettings(b);
+    if (branch) worktree = await createChatWorktree(cwd, branch);
+    const id = randomUUID();
+    state.data.sessionSettings[id] = settings;
+    state.data.defaults = { ...state.data.defaults, ...settings, cwd, engine };
+    state.save();
+    try {
+      const runner = runners.start({ sessionId: id, cwd: worktree?.cwd ?? cwd, settings });
+      runner.send(content, uuid);
+    } catch (err) {
+      if (worktree) {
+        runners.get(id)?.close();
+        delete state.data.sessionSettings[id];
+        state.save();
+      }
+      throw err;
+    }
+    return newChatResponse(id, worktree);
   } catch (err) {
-    return fail(reply, 409, (err as Error).message);
+    if (worktree) await worktree.rollback().catch(error => console.error('[git worktree] cleanup:', error));
+    if (err instanceof GitChangesError) return reply.code(err.status).send({ error: err.message, scope: 'worktree' });
+    return sendError(reply, err);
   }
-  return { id };
 });
+
+function newChatResponse(id: string, worktree?: ChatWorktree) {
+  return worktree ? { id, worktree: { branch: worktree.branch, cwd: worktree.cwd } } : { id };
+}
 
 app.post('/api/sessions/:id/send', async (req, reply) => {
   const id = sessionId(req, reply);
@@ -1550,6 +1644,16 @@ registerScheduleRoutes(app, scheduler);
 // (the dir is 0700), and never through Caddy, so it needs no login.
 const control = Fastify({ bodyLimit: 1024 * 1024 });
 registerScheduleRoutes(control, scheduler);
+registerAgentBrowserControl(control, {
+  manager: agentBrowser,
+  available: browserAccess.available,
+  chatExists: async (id) => {
+    if (runners.get(id) || catalog.get(id) || codexCatalog.get(id)) return true;
+    await refreshCatalogs();
+    return Boolean(catalog.get(id) || codexCatalog.get(id));
+  },
+  chats: () => runners.all().map((r) => ({ id: r.sessionId, cwd: r.cwd, engine: r.engine })),
+});
 
 // ---------- terminals ----------
 
@@ -1791,7 +1895,7 @@ await app.listen({ host: config.host, port: config.port });
 console.log(`claude-web listening on http://${config.host}:${config.port}`);
 
 function shutdown() {
-  const browsersClosed = [loginBrowser.stop(), workBrowser.stop()];
+  const browsersClosed = [loginBrowser.stop(), workBrowser.stop(), agentBrowser.stop()];
   codexTitles.stop();
   runners.closeAll();
   codexCatalog.stop();
