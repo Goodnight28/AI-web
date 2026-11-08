@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { DevToolsRequest } from './browser-devtools.ts';
 
 export type LoginProvider = 'claude' | 'codex';
 export interface BrowserSize { width: number; height: number }
@@ -8,6 +9,7 @@ export interface BrowserRuntime {
   open(url: string): Promise<void>;
   close(): Promise<void>;
   onExit?(handler: () => void): void;
+  devtools?: DevToolsRequest;
 }
 export interface LoginAttempt {
   done: Promise<void>;

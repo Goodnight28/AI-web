@@ -10,6 +10,7 @@ import { Composer, type Attachment } from './Composer';
 import { FolderPicker } from './FolderPicker';
 import { ContextMeter, ModelEffortPicker, ModePicker } from './ChatControls';
 import { GoalStrip, useGoal } from './GoalControl';
+import { Switch } from './Switch';
 import type { GoalPatch } from '../lib/goal';
 import { IconFolder, IconMenu, IconSparkle } from './icons';
 
@@ -44,6 +45,8 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
   const [fast, setFast] = useState(false);
   const goal = useGoal();
   const [browse, setBrowse] = useState(false);
+  const [separateBranch, setSeparateBranch] = useState(false);
+  const [branchName, setBranchName] = useState('');
   const cwdInput = useRef<HTMLInputElement>(null);
   const codex = boot?.codex;
   const models = engineData(boot, engine).models;
@@ -145,6 +148,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
         // Codex validates fast mode against the chosen or default model.
         fast: (engine === 'codex' ? fast && supportsFast : fast) || undefined,
         engine,
+        worktree: separateBranch ? { branch: branchName.trim() || undefined } : undefined,
         goal: engine === 'codex' && newGoal ? { objective: newGoal.objective } : undefined,
         text,
         uuid: msgUuid,
@@ -157,7 +161,8 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
     } catch (err) {
       const status = err instanceof ApiError ? err.status : 0;
       // Codex 409/503: the server says what is wrong with it (not set up, not signed in, not answering).
-      toast(engine === 'codex' && (status === 409 || status === 503) ? `Codex: ${(err as Error).message}` : (err as Error).message, 'error', 6000);
+      const engineError = engine === 'codex' && err instanceof ApiError && err.data?.scope !== 'worktree' && (status === 409 || status === 503);
+      toast(engineError ? `Codex: ${(err as Error).message}` : (err as Error).message, 'error', 6000);
       return false;
     }
   }
@@ -218,6 +223,23 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
                 </button>
               ))}
             </div>
+          )}
+          {!browse && (
+            <section className="new-chat-worktree">
+              <div className="worktree-choice">
+                <span>Новый чат в отдельной ветке</span>
+                <Switch on={separateBranch} onChange={setSeparateBranch} label="Новый чат в отдельной ветке" />
+              </div>
+              {separateBranch && (
+                <div className="field">
+                  <label htmlFor="new-chat-branch">Имя ветки</label>
+                  <input id="new-chat-branch" value={branchName} onChange={(e) => setBranchName(e.target.value)}
+                    placeholder="Назначить автоматически" maxLength={240} autoCapitalize="none" autoCorrect="off" spellCheck={false}
+                    aria-describedby="new-chat-branch-hint" />
+                  <span className="field-hint" id="new-chat-branch-hint">Выберите папку нужного Git-репозитория. Копия начнётся с его текущего коммита.</span>
+                </div>
+              )}
+            </section>
           )}
         </div>
       </div>

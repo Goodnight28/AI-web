@@ -14,7 +14,7 @@ export function setUnauthorizedHandler(fn: () => void) {
   onUnauthorized = fn;
 }
 
-async function request<T>(method: string, url: string, body?: unknown, binary = false): Promise<T> {
+async function request<T>(method: string, url: string, body?: unknown, binary = false, signal?: AbortSignal): Promise<T> {
   const headers: Record<string, string> = { 'x-cw': '1' };
   let payload: BodyInit | undefined;
   if (binary) {
@@ -24,7 +24,7 @@ async function request<T>(method: string, url: string, body?: unknown, binary = 
     headers['content-type'] = 'application/json';
     payload = JSON.stringify(body);
   }
-  const res = await fetch(url, { method, credentials: 'same-origin', headers, body: payload });
+  const res = await fetch(url, { method, credentials: 'same-origin', headers, body: payload, signal });
   if (res.status === 401 && !url.startsWith('/api/auth/login')) {
     onUnauthorized();
     throw new ApiError(401, 'unauthorized');
@@ -36,7 +36,7 @@ async function request<T>(method: string, url: string, body?: unknown, binary = 
 
 export const api = {
   delete: <T>(url: string) => request<T>('DELETE', url),
-  get: <T>(url: string) => request<T>('GET', url),
+  get: <T>(url: string, signal?: AbortSignal) => request<T>('GET', url, undefined, false, signal),
   post: <T>(url: string, body: unknown = {}) => request<T>('POST', url, body),
   postBinary: <T>(url: string, body: BodyInit) => request<T>('POST', url, body, true),
 };
