@@ -329,7 +329,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   const [settings, setSettings] = useState<SessionSettings>({});
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [pending, setPending] = useState<PendingMsg[]>([]);
-  const [commands, setCommands] = useState<SlashCommand[]>([]);
+  const [commandList, setCommandList] = useState<{ key: string; commands: SlashCommand[] }>();
   const [positioned, setPositioned] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const virtuoso = useRef<VirtuosoHandle>(null);
@@ -515,7 +515,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     setSettingsLoaded(false);
     setPositioned(false);
     setLoadError(null);
-    setCommands([]);
+    setCommandList(undefined);
     stick.current = true;
     const h = handoff.pending;
     if (h && h.sessionId === id) {
@@ -793,14 +793,16 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     }
   }
 
+  const cwd = session?.cwd || runner?.cwd || null;
+  const commandKey = `${engine}:${cwd ?? ''}`;
+  const commands = commandList?.key === commandKey ? commandList.commands : undefined;
   const loadCommands = useCallback(() => {
-    if (commands.length) return;
-    const cwd = session?.cwd || runner?.cwd;
+    if (commands?.length) return;
     api
       .get<{ commands: SlashCommand[] }>(`/api/commands?engine=${engine}&cwd=${encodeURIComponent(cwd || '')}`)
-      .then((r) => setCommands(r.commands))
+      .then((r) => setCommandList({ key: commandKey, commands: r.commands }))
       .catch(() => {});
-  }, [commands.length, session?.cwd, runner?.cwd, engine]);
+  }, [commandKey, commands?.length, cwd, engine]);
 
   async function archive(archived: boolean) {
     await api.post(`/api/sessions/${id}/archive`, { archived });
@@ -917,7 +919,6 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     }
   }
 
-  const cwd = session?.cwd || runner?.cwd || null;
   const [body, setBody] = useState<HTMLDivElement | null>(null);
   useFileLinks(body, cwd);
   const lastItem = visibleItems[visibleItems.length - 1];
@@ -1054,7 +1055,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         onStop={running ? interrupt : undefined}
         running={running}
         goal={engine === 'codex' ? goal : undefined}
-        commands={commands}
+        commands={commands ?? []}
         onNeedCommands={loadCommands}
         controls={
           <>
