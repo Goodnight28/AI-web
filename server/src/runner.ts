@@ -13,6 +13,7 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import type { Config } from './config.ts';
 import type { ChatRunner, Engine, RunnerFactory, UserContent } from './engine.ts';
+import { splitChatFiles, type ChatFile } from './chat-attachments.ts';
 import type { EffortLevel, PermissionMode, SessionSettings } from './state.ts';
 import { claudeAgentEvent, type SubagentInfo } from './subagent-state.ts';
 import { VISUALIZATION_INSTRUCTIONS } from './visualization.ts';
@@ -56,6 +57,7 @@ export interface InflightMessage {
   uuid: string;
   text: string;
   images: number;
+  files?: ChatFile[];
   at: number;
 }
 
@@ -355,7 +357,7 @@ export class Runner implements ChatRunner {
     const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : (content as any[]);
     return {
       uuid,
-      text: blocks.filter((b) => b?.type === 'text').map((b) => b.text).join('\n'),
+      ...splitChatFiles(blocks.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')),
       images: blocks.filter((b) => b?.type === 'image').length,
       at,
     };
@@ -373,7 +375,7 @@ export class Runner implements ChatRunner {
       timestamp: new Date().toISOString(),
     });
     const msg = this.describe(content, uuid);
-    if (!msg.images && /^\/compact(?:\s|$)/.test(msg.text.trim())) this.compactCommands.push(uuid);
+    if (!msg.images && !msg.files && /^\/compact(?:\s|$)/.test(msg.text.trim())) this.compactCommands.push(uuid);
     this.state.inflight = [...this.state.inflight, msg];
     if (this.state.status === 'idle' || this.state.status === 'starting') this.setStatus('running');
     this.emitState();

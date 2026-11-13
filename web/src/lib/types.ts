@@ -44,6 +44,12 @@ export interface ClientBlock {
   truncated?: boolean;
 }
 
+export interface ChatFile {
+  batch: string;
+  slot: string;
+  name: string;
+}
+
 export interface ClientItem {
   seq: number;
   uuid: string;
@@ -51,6 +57,7 @@ export interface ClientItem {
   ts?: string;
   text?: string;
   images?: { ref: string; mediaType: string }[];
+  files?: ChatFile[];
   command?: { name: string; args: string };
   output?: string;
   msgId?: string;
@@ -167,6 +174,7 @@ export interface InflightMessage {
   uuid: string;
   text: string;
   images: number;
+  files?: ChatFile[];
   at: number;
 }
 
