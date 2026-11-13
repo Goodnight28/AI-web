@@ -1,9 +1,9 @@
 import fs from 'node:fs';
-import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
-import { CONTROL_SOCKET, STATE_FILE, loadConfig, readJson } from './config.ts';
+import { STATE_FILE, loadConfig, readJson } from './config.ts';
+import { controlCall as call } from './control-cli.ts';
 import type { AppState, ScheduledTask } from './state.ts';
 
 // `claude-web schedule …`: scheduled tasks from a shell, and from Claude's own chats. The running
@@ -46,43 +46,6 @@ const DAY_SHORT = ['вс', 'пн', 'вт', 'ср', 'чт', 'пт', 'сб'];
 const WEEK = [1, 2, 3, 4, 5, 6, 0];
 
 type Body = Record<string, unknown>;
-
-// ---------- the control socket ----------
-
-function call<T>(method: 'GET' | 'POST', url: string, body?: Body): Promise<T> {
-  // Fastify refuses an empty JSON body: every POST carries an object
-  const data = method === 'POST' ? JSON.stringify(body ?? {}) : undefined;
-  return new Promise((resolve, reject) => {
-    const req = http.request(
-      {
-        socketPath: CONTROL_SOCKET,
-        method,
-        path: url,
-        headers: data ? { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) } : {},
-      },
-      (res) => {
-        let text = '';
-        res.setEncoding('utf8');
-        res.on('data', (c) => (text += c));
-        res.on('end', () => {
-          let json: any = {};
-          try {
-            json = JSON.parse(text);
-          } catch {
-            /* not JSON */
-          }
-          if ((res.statusCode || 500) >= 400) reject(new Error(json.error || `HTTP ${res.statusCode}`));
-          else resolve(json as T);
-        });
-      },
-    );
-    req.on('error', (err: NodeJS.ErrnoException) => {
-      const down = err.code === 'ENOENT' || err.code === 'ECONNREFUSED';
-      reject(down ? new Error(`сервис не отвечает (${CONTROL_SOCKET}): он запущен и перезапущен после обновления?`) : err);
-    });
-    req.end(data);
-  });
-}
 
 const list = () => call<{ tasks: ScheduledTask[] }>('GET', '/api/schedules').then((r) => r.tasks);
 

@@ -108,6 +108,21 @@ function promptPreview(e: any): string | null {
   return text;
 }
 
+/** Search only human prompts and visible answer text, not tool payloads or injected context. */
+export function claudeSearchText(e: any): string {
+  if (!e || e.isSidechain) return '';
+  if (e.type === 'user') {
+    const text = promptPreview(e);
+    return text === '[изображение]' ? '' : text ?? '';
+  }
+  if (e.type === 'assistant' && !e.isMeta && e.message?.model !== '<synthetic>') return contentText(e.message?.content);
+  if (e.type === 'attachment' && e.attachment?.type === 'queued_command') {
+    const text = contentText(e.attachment.prompt);
+    return TASK_NOTIFICATION.test(text) ? '' : text;
+  }
+  return '';
+}
+
 export function oneLine(s: string, max = 200): string {
   const t = s.replace(/\s+/g, ' ').trim();
   return t.length > max ? t.slice(0, max - 1) + '…' : t;

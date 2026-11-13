@@ -17,6 +17,7 @@ import { generateTotpSecret, hashPassword, otpauthUri, totpAt, currentStep } fro
 import { tgCall } from './telegram.ts';
 import type { AuthFile } from './auth.ts';
 import { scheduleCli } from './schedule-cli.ts';
+import { browserCli } from './browser-cli.ts';
 
 // Made on the first question: `schedule` reads its prompt from stdin.
 let rlInstance: readline.Interface | null = null;
@@ -230,6 +231,9 @@ async function main() {
     case 'schedule':
       await scheduleCli(process.argv.slice(3));
       break;
+    case 'browser':
+      await browserCli(process.argv.slice(3));
+      break;
     case 'status': {
       const cfg = loadConfig();
       const a = readJson<AuthFile | null>(AUTH_FILE, null);
@@ -261,6 +265,7 @@ async function main() {
   revoke-all   завершить все веб-сессии
   restart      перезапустить сервис, когда Claude допишет ответы (--now — сразу)
   schedule     запланированные задачи: list, show, add, edit, on, off, run, rm (claude-web schedule help)
+  browser      отдельный Chromium для агента (claude-web browser help)
   status       текущее состояние`);
   }
 }

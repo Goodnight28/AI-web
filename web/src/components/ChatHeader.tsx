@@ -10,6 +10,35 @@ import { ScrollingTitle } from './ScrollingTitle';
 import type { RunnerState, SessionItem } from '../lib/types';
 import { IconArchive, IconClaude, IconCopy, IconEdit, IconFolder, IconMenu, IconMore, IconOpenAI, IconTerminal, IconUnarchive } from './icons';
 
+export function ChatTabs({ id, tab }: { id: string; tab?: 'changes' | 'browser' }) {
+  return (
+    <nav className="chat-tabs" aria-label="Разделы чата">
+      <button type="button" aria-current={!tab ? 'page' : undefined} onClick={() => navigate(`/s/${id}`)}>Чат</button>
+      <button type="button" aria-current={tab === 'changes' ? 'page' : undefined} onClick={() => navigate(`/s/${id}/changes`)}>Изменения</button>
+      <button type="button" aria-current={tab === 'browser' ? 'page' : undefined} onClick={() => navigate(`/s/${id}/browser`)}>Браузер</button>
+    </nav>
+  );
+}
+
+export function ChatPageHeader({ id, onMenu, tab, label, children }: {
+  id: string; onMenu: () => void; tab?: 'changes' | 'browser'; label: string; children?: React.ReactNode;
+}) {
+  const session = useStore((s) => s.sessions.get(id));
+  return (
+    <header className="chat-header">
+      <div className="chat-header-main">
+        <button className="icon-btn only-mobile" onClick={onMenu} aria-label="Меню"><IconMenu /></button>
+        <div className="chat-title-wrap">
+          <h2 className="chat-title ellipsis">{session?.title || label}</h2>
+          {session?.cwd && <div className="chat-sub ellipsis" title={session.cwd}>{session.cwd}</div>}
+        </div>
+        {children}
+      </div>
+      <ChatTabs id={id} tab={tab} />
+    </header>
+  );
+}
+
 interface Props {
   id: string;
   onMenu: () => void;
@@ -168,6 +197,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
           )}
         </div>
       </div>
+      <ChatTabs id={id} />
     </header>
   );
 }

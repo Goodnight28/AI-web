@@ -4,7 +4,9 @@ import net from 'node:net';
 import { randomBytes, randomInt } from 'node:crypto';
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
 import { promisify } from 'node:util';
+import type { Readable, Writable } from 'node:stream';
 import { DATA_DIR } from './config.ts';
+import { DevToolsPipe } from './browser-devtools.ts';
 import type { BrowserRuntime, BrowserSize } from './login-browser.ts';
 
 const exec = promisify(execFile);
@@ -23,7 +25,7 @@ export function browserAvailability(dir = LOGIN_BROWSER_DIR): { available: boole
     if (![cfg.chrome, cfg.xvfb, cfg.x11vnc, cfg.xauth].every((p) => fs.existsSync(p))) throw new Error();
     if (fs.existsSync(path.join(dir, 'sandbox-required'))) return { available: false, reason: 'Браузер установлен. Администратору нужно разрешить его системную изоляцию.' };
     return { available: true };
-  } catch { return { available: false, reason: 'Браузер для входа пока не установлен на сервере.' }; }
+  } catch { return { available: false, reason: 'Chromium пока не установлен на сервере.' }; }
 }
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 async function freePort(): Promise<number> {
@@ -60,13 +62,16 @@ export function runtimeEnvironment(dir: string, display: string, libraryPath?: s
 }
 
 /** Real graphical Chromium. All logs go to /dev/null: they may contain OAuth URLs. */
-export async function createBrowserRuntime(size: BrowserSize, options: { dir?: string } = {}): Promise<BrowserRuntime> {
+export async function createBrowserRuntime(size: BrowserSize, options: { dir?: string; workspace?: boolean; agent?: boolean } = {}): Promise<BrowserRuntime> {
   const root = options.dir ?? LOGIN_BROWSER_DIR;
   const cfg: RuntimeConfig = JSON.parse(fs.readFileSync(path.join(root, 'runtime.json'), 'utf8'));
   const sessions = path.join(root, 'sessions');
   fs.mkdirSync(sessions, { recursive: true, mode: 0o700 });
+  const workspaceHome = options.workspace && !options.agent ? path.join(root, 'workspace') : undefined;
+  if (workspaceHome) fs.mkdirSync(workspaceHome, { recursive: true, mode: 0o700 });
   const dir = fs.mkdtempSync(path.join(sessions, 'login-'));
   fs.chmodSync(dir, 0o700);
+  const profile = path.join(workspaceHome ?? dir, 'profile');
   const authFile = path.join(dir, 'xauthority');
   const passwordFile = path.join(dir, 'vnc-password');
   const password = randomBytes(6).toString('base64'); // VNC uses eight bytes, never an account password
@@ -75,13 +80,18 @@ export async function createBrowserRuntime(size: BrowserSize, options: { dir?: s
   let display: number;
   do { display = randomInt(1000, 16000); } while (fs.existsSync(`/tmp/.X11-unix/X${display}`) || fs.existsSync(`/tmp/.X${display}-lock`));
   const env = runtimeEnvironment(dir, `:${display}`, cfg.libraryPath);
+  if (workspaceHome || options.agent) env.HOME = workspaceHome ?? dir;
   fs.mkdirSync(env.XDG_RUNTIME_DIR!, { mode: 0o700 });
   const children: ChildProcess[] = [];
   const exited = new Set<() => void>();
   let closing: Promise<void> | undefined;
   let opened = false;
-  const child = (bin: string, args: string[]) => {
-    const p = spawn('/usr/bin/prlimit', ['--core=0', '--', bin, ...args], { env, stdio: 'ignore', detached: true, cwd: dir });
+  let chrome: ChildProcess | undefined;
+  let devtools: DevToolsPipe | undefined;
+  const child = (bin: string, args: string[], debug = false) => {
+    const p = spawn('/usr/bin/prlimit', ['--core=0', '--', bin, ...args], {
+      env, stdio: debug ? ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] : 'ignore', detached: true, cwd: dir,
+    });
     // Attach immediately, including spawn failures; callers get a generic error.
     p.on('error', () => { for (const h of exited) h(); });
     p.on('exit', () => { if (!closing) for (const h of exited) h(); });
@@ -91,6 +101,13 @@ export async function createBrowserRuntime(size: BrowserSize, options: { dir?: s
     if (closing) return closing;
     closing = (async () => {
       exited.clear();
+      devtools?.close();
+      const browser = chrome;
+      if (workspaceHome && browser?.pid && browser.exitCode === null && browser.signalCode === null) {
+        // Give Chromium a chance to save cookies and tabs before stopping its display.
+        try { process.kill(browser.pid, 'SIGTERM'); } catch {}
+        await Promise.race([new Promise<void>((r) => browser.once('exit', () => r())), pause(1200)]);
+      }
       for (const p of [...children].reverse()) if (p.pid && p.exitCode === null) { try { process.kill(-p.pid, 'SIGTERM'); } catch {} }
       // Reap processes before deleting the profile; Chromium writes files while exiting.
       await Promise.all(children.map(async (p) => {
@@ -105,7 +122,7 @@ export async function createBrowserRuntime(size: BrowserSize, options: { dir?: s
         try {
           if (path.basename(fs.readlinkSync(`/proc/${pid}/exe`)) !== 'chrome_crashpad_handler') continue;
           const args = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0');
-          if (!args.some((a) => a.startsWith(`--database=${dir}/`))) continue;
+          if (!args.some((a) => a.startsWith(`--database=${dir}/`) || (workspaceHome && a.startsWith(`--database=${workspaceHome}/`)))) continue;
           const n = Number(pid); helpers.push(n); process.kill(n, 'SIGTERM');
         } catch { /* process already exited */ }
       }
@@ -120,24 +137,37 @@ export async function createBrowserRuntime(size: BrowserSize, options: { dir?: s
     child(cfg.xvfb, [`:${display}`, '-screen', '0', `${size.width}x${size.height}x24`, '-nolisten', 'tcp', '-auth', authFile]);
     await waitUntil(() => fs.existsSync(`/tmp/.X11-unix/X${display}`), children);
     const port = await freePort();
-    child(cfg.x11vnc, ['-display', `:${display}`, '-auth', authFile, '-localhost', '-listen', '127.0.0.1', '-rfbport', String(port), '-passwdfile', passwordFile, '-forever', '-shared', '-noxdamage', '-nosel', '-noclipboard', '-quiet']);
+    child(cfg.x11vnc, [
+      '-display', `:${display}`, '-auth', authFile, '-localhost', '-listen', '127.0.0.1', '-rfbport', String(port),
+      '-passwdfile', passwordFile, '-forever', '-shared', '-noxdamage', '-nosel', '-noclipboard', '-quiet',
+      ...(options.agent ? ['-viewonly'] : []),
+    ]);
     await waitUntil(() => portReady(port), children);
     return {
       port, password,
       onExit(h) { exited.add(h); },
+      ...(options.agent ? {
+        devtools: async (method: string, params?: Record<string, unknown>, sessionId?: string) => {
+          if (!devtools) throw new Error('Chromium не запущен');
+          return devtools.request(method, params, sessionId);
+        },
+      } : {}),
       async open(url) {
-        if (!validLoginUrl(url)) throw new Error('Недопустимая страница входа');
+        if (!workspaceHome && !options.agent && !validLoginUrl(url)) throw new Error('Недопустимая страница входа');
         if (opened || closing) throw new Error('Браузер уже открыт');
         opened = true;
-        const chrome = child(cfg.chrome, [
-          `--user-data-dir=${path.join(dir, 'profile')}`, `--window-size=${size.width},${size.height}`, '--window-position=0,0',
+        chrome = child(cfg.chrome, [
+          `--user-data-dir=${profile}`, `--window-size=${size.width},${size.height}`, '--window-position=0,0',
           '--no-first-run', '--no-default-browser-check', '--disable-sync', '--disable-background-networking',
           '--disable-component-update', '--disable-breakpad', '--disable-crash-reporter', '--disable-extensions',
           '--disable-features=Translate,MediaRouter', '--password-store=basic', '--disable-save-password-bubble',
-          '--disable-session-crashed-bubble', '--disable-dev-shm-usage', ...(size.width < 600 ? [`--app=${url}`] : ['--new-window', url]),
-        ]);
+          '--disable-session-crashed-bubble', '--disable-dev-shm-usage',
+          ...(options.agent ? ['--remote-debugging-pipe', '--new-window', url]
+            : workspaceHome ? ['--restore-last-session'] : size.width < 600 ? [`--app=${url}`] : ['--new-window', url]),
+        ], options.agent);
+        if (options.agent) devtools = new DevToolsPipe(chrome.stdio[3] as Writable, chrome.stdio[4] as Readable);
         await pause(700);
-        if (chrome.exitCode !== null || chrome.signalCode !== null) throw new Error('Не удалось запустить браузер');
+        if (children.some((p) => !p.pid || p.exitCode !== null || p.signalCode !== null)) throw new Error('Не удалось запустить браузер');
       },
       close,
     };

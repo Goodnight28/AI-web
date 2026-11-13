@@ -266,6 +266,10 @@ export class CodexCatalog {
     return [...this.threads.values()].map((t) => this.summary(t));
   }
 
+  fileFor(id: string): string | undefined {
+    return this.threads.get(id)?.path ?? undefined;
+  }
+
   usageRows() {
     return [...this.threads.values()].flatMap((t) =>
       [...(this.storedUsage.get(t.id)?.buckets ?? []), ...(this.subagentUsage.get(t.id)?.buckets ?? [])].map((b) => ({

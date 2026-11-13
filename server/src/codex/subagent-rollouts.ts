@@ -3,6 +3,9 @@ import { open, readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 
 interface Child { id: string; parentId: string; path: string }
+interface Primary { id: string; path: string; createdAt: number }
+interface Rollout { id: string; path: string; parentId?: string; createdAt?: number }
+interface Rollouts { children: Child[]; primary: Primary[] }
 const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 /** Older persisted subagent sources can be omitted by thread/list. Read only their metadata headers. */
@@ -11,9 +14,9 @@ export class CodexSubagentRollouts {
   private archivedRoot: string;
   private refreshMs: number;
   private at = 0;
-  private children: Child[] = [];
-  private inflight?: Promise<Child[]>;
-  private headers = new Map<string, Child | null>();
+  private rollouts: Rollouts = { children: [], primary: [] };
+  private inflight?: Promise<Rollouts>;
+  private headers = new Map<string, Rollout | null>();
   private dirs = new Map<string, { mtime: number; entries: Dirent[] }>();
 
   constructor(home: string, refreshMs = 1500) {
@@ -21,13 +24,21 @@ export class CodexSubagentRollouts {
   }
 
   async list(): Promise<Child[]> {
-    if (Date.now() - this.at < this.refreshMs) return this.children;
+    return (await this.read()).children;
+  }
+
+  async primary(): Promise<Primary[]> {
+    return (await this.read()).primary;
+  }
+
+  private async read(): Promise<Rollouts> {
+    if (Date.now() - this.at < this.refreshMs) return this.rollouts;
     if (this.inflight) return this.inflight;
     const pending = this.scan(); this.inflight = pending;
     try { return await pending; } finally { if (this.inflight === pending) this.inflight = undefined; }
   }
 
-  private async scan(): Promise<Child[]> {
+  private async scan(): Promise<Rollouts> {
     const files: string[] = [];
     const visited = new Set<string>();
     const walk = async (dir: string, depth: number) => {
@@ -59,17 +70,29 @@ export class CodexSubagentRollouts {
       }
     }));
     // Keep traversal order: an active rollout takes precedence over a duplicate archived copy.
-    this.children = files.map((file) => this.headers.get(file)).filter((v): v is Child => v != null);
-    this.at = Date.now(); return this.children;
+    const children: Child[] = [];
+    const primary: Primary[] = [];
+    for (const file of files) {
+      const row = this.headers.get(file);
+      if (row?.parentId) children.push({ id: row.id, path: row.path, parentId: row.parentId });
+      else if (row) primary.push({ id: row.id, path: row.path, createdAt: row.createdAt ?? 0 });
+    }
+    this.rollouts = { children, primary };
+    this.at = Date.now(); return this.rollouts;
   }
 
   private async header(file: string) {
     const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW).catch(() => null);
     if (!handle) return;
     try {
-      const buffer = Buffer.alloc(1024 * 1024);
-      const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-      const end = buffer.subarray(0, bytesRead).indexOf(10);
+      let buffer = Buffer.allocUnsafe(64 * 1024);
+      let { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+      let end = buffer.subarray(0, bytesRead).indexOf(10);
+      if (end < 0 && bytesRead === buffer.length) {
+        buffer = Buffer.allocUnsafe(1024 * 1024);
+        ({ bytesRead } = await handle.read(buffer, 0, buffer.length, 0));
+        end = buffer.subarray(0, bytesRead).indexOf(10);
+      }
       if (end < 0) return; // A partially written first line must be retried.
       let row: any;
       try { row = JSON.parse(buffer.subarray(0, end).toString('utf8')); } catch { this.headers.set(file, null); return; }
@@ -77,7 +100,14 @@ export class CodexSubagentRollouts {
       const source = p?.source?.subagent ?? p?.source?.subAgent;
       const parentId = source?.thread_spawn?.parent_thread_id;
       const id = p?.id;
-      this.headers.set(file, row?.type === 'session_meta' && typeof id === 'string' && UUID.test(id) && typeof parentId === 'string' && UUID.test(parentId) && file.endsWith(`-${id}.jsonl`) ? { id, parentId, path: file } : null);
+      if (row?.type !== 'session_meta' || typeof id !== 'string' || !UUID.test(id) || !file.endsWith(`-${id}.jsonl`)) {
+        this.headers.set(file, null);
+      } else if (typeof parentId === 'string' && UUID.test(parentId)) {
+        this.headers.set(file, { id, parentId, path: file });
+      } else {
+        // Review, compaction and forked subagent rollouts do not appear as independent chats.
+        this.headers.set(file, source || p.parent_thread_id ? null : { id, path: file, createdAt: Date.parse(row.timestamp ?? p.timestamp) || 0 });
+      }
     } finally { await handle.close(); }
   }
 }
