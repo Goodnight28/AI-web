@@ -29,7 +29,7 @@ import { codexConfigArgs, codexThreadConfig, projectSkillRoot, syncCodexEnv } fr
 import { CodexAccount } from './codex/account.ts';
 import { CodexTitles } from './codex/titles.ts';
 import { buildListItems, diffItems, engineFor, type ListItem } from './sessionlist.ts';
-import type { Engine } from './engine.ts';
+import type { ChatRunner, Engine } from './engine.ts';
 import type { AppServer } from './codex/appserver.ts';
 import { ChatBot, type SendResult } from './chatbot.ts';
 import { CLAUDE_DIR, CLAUDE_JSON, CODEX_HOME_DIR, CONTROL_SOCKET, WEB_DIST, cachedFile, ensureDirs, loadConfig, type Config } from './config.ts';
@@ -117,7 +117,10 @@ const chatbot = new ChatBot({
   auth,
   alert: (html, buttons) => void telegram.notify(html, buttons),
   runners: () => runners,
-  chat: (id) => engineOf(id) === 'codex' ? codexCatalog.get(id) : catalog.get(id),
+  chat: (id) => {
+    const session = engineOf(id) === 'codex' ? codexCatalog.get(id) : catalog.get(id);
+    return session && { ...session, cwd: chatFolder(id, session.cwd) ?? null };
+  },
   folders: recentFolders,
   send: sendFromBot,
   create: createFromBot,
@@ -129,6 +132,14 @@ const chatbot = new ChatBot({
 const EFFORTS: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 const MODES: PermissionMode[] = ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'auto', 'dontAsk'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const movingChats = new Set<string>();
+const CHAT_MOVING = 'Чат переносится. Попробуйте ещё раз.';
+
+function chatFolder(id: string, original: string): string;
+function chatFolder(id: string, original: string | null | undefined): string | null | undefined;
+function chatFolder(id: string, original: string | null | undefined) {
+  return state.data.sessionFolders[id] ?? original;
+}
 
 // =====================================================================
 // WebSocket hub
@@ -459,7 +470,7 @@ function listItems(): ListItem[] {
   return buildListItems(catalog.list(), codexCatalog.list(), state.data.archived, (id) => {
     const p = live.get(id);
     return p && !runners.get(id) ? { pid: p.pid, entrypoint: p.entrypoint } : null;
-  });
+  }).map((s) => ({ ...s, cwd: chatFolder(s.id, s.cwd) ?? null }));
 }
 
 // Зависший Codex не должен задерживать список Claude: ждём его недолго, дальше отдаём прежний список
@@ -720,7 +731,10 @@ app.post('/api/auth/revoke', async (req, reply) => {
 
 function projectSuggestions(): string[] {
   const set = new Set<string>();
-  for (const s of catalog.list()) if (s.cwd) set.add(s.cwd);
+  for (const s of [...catalog.list(), ...codexCatalog.list()]) {
+    const cwd = chatFolder(s.id, s.cwd);
+    if (cwd) set.add(cwd);
+  }
   for (const root of config.projectRoots) {
     try {
       for (const d of fs.readdirSync(root, { withFileTypes: true })) {
@@ -1056,6 +1070,7 @@ app.get('/api/sessions/:id/changes', async (req, reply) => {
     await refreshCatalogs();
     cwd = runners.get(id)?.cwd || catalog.get(id)?.cwd || codexCatalog.get(id)?.cwd;
   }
+  cwd = chatFolder(id, cwd);
   if (!cwd) return fail(reply, 404, 'Рабочая папка чата не найдена');
   const { file, repo } = req.query as { file?: unknown; repo?: unknown };
   try {
@@ -1177,12 +1192,14 @@ async function goalThread(id: string) {
 
 async function goalRunner(id: string): Promise<CodexRunner> {
   const { cwd } = await goalThread(id);
+  if (movingChats.has(id)) throw new GoalError(409, CHAT_MOVING);
   let r = runners.get(id);
   if (!r) {
     const settings = state.data.sessionSettings[id] || {};
     if (settings.fast) await codexModels(codexDeps);
+    if (movingChats.has(id)) throw new GoalError(409, CHAT_MOVING);
     if (!runners.hasRoom()) throw new GoalError(409, runners.fullMessage());
-    r = runners.start({ engine: 'codex', sessionId: id, cwd, resume: id, settings });
+    r = runners.start({ engine: 'codex', sessionId: id, cwd: chatFolder(id, cwd), resume: id, settings });
   }
   if (!(r instanceof CodexRunner)) throw new GoalError(400, 'Цели доступны только в Codex');
   return r;
@@ -1258,6 +1275,7 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
   if (!id) return;
   await archiveCleanup.wait(id).catch(() => {});
   archiveCleanup.forget(id);
+  if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
   const b = (req.body || {}) as any;
   const capacityRetry = b.capacityRetry === true;
   if (capacityRetry && (typeof b.turnId !== 'string' || !b.turnId || b.turnId.length > 256)) return fail(reply, 400, 'Не указан прерванный ход');
@@ -1275,6 +1293,8 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
     if (capacityRetry && !runner?.state.lastResult) {
       savedTurnId = await savedCapacityTurnId(await codexHost.ensure(), id);
       if (savedTurnId !== b.turnId) return fail(reply, 409, 'Этот ход уже завершён или продолжен');
+      if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
+      runner = runners.get(id);
     }
     if (!runner && (await resolveEngine(id)) === 'codex') {
       const settings = state.data.sessionSettings[id] || {};
@@ -1286,33 +1306,39 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
         return fail(reply, 409, 'Не удалось запустить Codex');
       }
       // каталог мог ещё не дочитать полный `thread/list`: существование и папку тогда спрашиваем у самого треда
-      const cwd = codexCatalog.get(id)?.cwd ?? (await codexThreadCwd(server, id));
-      if (!cwd) return fail(reply, 404, 'Сессия не найдена');
-      const s = { cwd };
+      const original = codexCatalog.get(id)?.cwd ?? (await codexThreadCwd(server, id));
+      if (!original) return fail(reply, 404, 'Сессия не найдена');
       if (settings.fast) await codexModels(codexDeps); // быстрый режим без списка моделей не знает своего уровня
+      if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
       if (b.fork) {
-        const newId = await openCodexChat(codexDeps, { cwd: s.cwd, settings, content, uuid, fromId: id });
+        const cwd = chatFolder(id, original);
+        const newId = await openCodexChat(codexDeps, { cwd, settings, content, uuid, fromId: id });
         return { id: newId, forked: true };
       }
       await archiveCleanup.wait(id).catch(() => {});
       archiveCleanup.forget(id);
-      runner = runners.get(id) ?? runners.start({ engine: 'codex', sessionId: id, cwd: s.cwd, resume: id, settings });
+      if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
+      const cwd = chatFolder(id, original);
+      runner = runners.get(id) ?? runners.start({ engine: 'codex', sessionId: id, cwd, resume: id, settings });
     } else if (!runner) {
       await catalog.refresh();
-      const s = catalog.get(id);
-      if (!s?.cwd) return fail(reply, 404, 'Сессия не найдена');
-      const live = liveProcesses().get(id);
+      if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
+      const session = catalog.get(id);
+      if (!session) return fail(reply, 404, 'Сессия не найдена');
+      const cwd = chatFolder(id, session.cwd);
+      if (!cwd) return fail(reply, 404, 'Сессия не найдена');
+      const live = !runners.get(id) && liveProcesses().get(id);
       const settings = state.data.sessionSettings[id] || {};
       if (live || b.fork) {
         if (!b.fork) return fail(reply, 409, 'live');
         const newId = randomUUID();
         state.data.sessionSettings[newId] = { ...settings };
         state.save();
-        const forked = runners.start({ sessionId: newId, cwd: s.cwd, resume: id, fork: true, settings });
+        const forked = runners.start({ sessionId: newId, cwd, resume: id, fork: true, settings });
         forked.send(content, uuid);
         return { id: newId, forked: true };
       }
-      runner = runners.start({ sessionId: id, cwd: s.cwd, resume: id, settings });
+      runner = runners.start({ sessionId: id, cwd, resume: id, settings });
     }
     if (capacityRetry) {
       if (!(runner instanceof CodexRunner) || !runner.continueAfterCapacity(b.turnId, savedTurnId)) return fail(reply, 409, 'Этот ход уже завершён или продолжен');
@@ -1420,6 +1446,107 @@ app.post('/api/sessions/:id/rename', async (req, reply) => {
   return { ok: true };
 });
 
+app.post('/api/sessions/:id/move', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  const cwd = chatMoveDestination(reply, (req.body as { cwd?: unknown } | undefined)?.cwd);
+  if (!cwd) return;
+  const [result] = await moveChats([id], cwd);
+  return result.error ? fail(reply, result.status, result.error) : { cwd };
+});
+
+app.post('/api/sessions/move', async (req, reply) => {
+  const { ids, cwd: destination } = (req.body || {}) as { ids?: unknown; cwd?: unknown };
+  if (!Array.isArray(ids) || !ids.length || ids.length > 1000 || !ids.every((id) => typeof id === 'string' && UUID_RE.test(id))) {
+    return fail(reply, 400, 'Неверный список чатов');
+  }
+  const cwd = chatMoveDestination(reply, destination);
+  if (!cwd) return;
+  return { cwd, results: await moveChats([...new Set<string>(ids)], cwd) };
+});
+
+function chatMoveDestination(reply: FastifyReply, destination: unknown): string | undefined {
+  const cwd = absPath(destination);
+  if (!cwd) {
+    fail(reply, 400, 'Нужен абсолютный путь');
+    return;
+  }
+  try {
+    if (!fs.statSync(cwd).isDirectory()) {
+      fail(reply, 400, 'Это не папка');
+      return;
+    }
+    fs.accessSync(cwd, fs.constants.R_OK | fs.constants.X_OK);
+  } catch (err) {
+    fsError(reply, err);
+    return;
+  }
+  return cwd;
+}
+
+async function moveChats(ids: string[], cwd: string) {
+  if (ids.some((id) => !catalog.get(id) && !codexCatalog.get(id))) await refreshCatalogs();
+  const failures = new Map<string, { status: number; error: string }>();
+  const candidates = new Map<string, ChatRunner | undefined>();
+  const live = liveProcesses();
+  for (const id of ids) {
+    const session = catalog.get(id) ?? codexCatalog.get(id);
+    if (!session) {
+      failures.set(id, { status: 404, error: 'Чат не найден' });
+      continue;
+    }
+    if (movingChats.has(id)) {
+      failures.set(id, { status: 409, error: CHAT_MOVING });
+      continue;
+    }
+    if (cwd === chatFolder(id, session.cwd)) continue;
+
+    const runner = runners.get(id);
+    if (runner && (runner.busy || runner.hasQueue || runner.hasBackgroundWork ||
+      runner.state.compacting || runner.state.pending.length || runner.state.capacityRetry)) {
+      failures.set(id, { status: 409, error: 'Дождитесь завершения работы в чате и освободите очередь сообщений' });
+    } else if (!runner && engineOf(id) === 'claude' && live.has(id)) {
+      failures.set(id, { status: 409, error: 'Закройте чат в терминале перед переносом' });
+    } else {
+      candidates.set(id, runner);
+    }
+  }
+  // Reserve all candidates before waiting for idle Claude processes to exit.
+  for (const id of candidates.keys()) movingChats.add(id);
+  try {
+    await Promise.all([...candidates].map(async ([id, runner]) => {
+      try {
+        await runner?.close();
+      } catch (err) {
+        console.error('chat move close failed', err);
+        failures.set(id, { status: 500, error: 'Не удалось завершить процесс чата' });
+      }
+    }));
+    const previous = new Map<string, string | undefined>();
+    for (const id of candidates.keys()) {
+      if (failures.has(id)) continue;
+      previous.set(id, state.data.sessionFolders[id]);
+      state.data.sessionFolders[id] = cwd;
+    }
+    if (previous.size) {
+      try {
+        state.saveNow();
+        void pushSessionDiffs();
+      } catch (err) {
+        console.error('chat move save failed', err);
+        for (const [id, folder] of previous) {
+          if (folder === undefined) delete state.data.sessionFolders[id];
+          else state.data.sessionFolders[id] = folder;
+          failures.set(id, { status: 500, error: 'Не удалось сохранить рабочую папку чата' });
+        }
+      }
+    }
+  } finally {
+    for (const id of candidates.keys()) movingChats.delete(id);
+  }
+  return ids.map((id) => ({ id, status: 200, changed: candidates.has(id) && !failures.has(id), ...failures.get(id) }));
+}
+
 async function renameChat(id: string, title: string) {
   if (engineOf(id) === 'codex') await codexCatalog.rename(id, title);
   else {
@@ -1435,19 +1562,25 @@ async function renameChat(id: string, title: string) {
 async function sendFromBot(id: string, text: string, images: ImageIn[]): Promise<SendResult> {
   const content = buildContent(text, images);
   if (!content) return 'ok';
+  if (movingChats.has(id)) throw new Error(CHAT_MOVING);
   let runner = runners.get(id);
   if (!runner && (await resolveEngine(id)) === 'codex') {
     await withinMs(prepareCodex(codexDeps), 10_000, 'Codex временно недоступен');
     const server = codexHost.server()!;
-    const cwd = codexCatalog.get(id)?.cwd ?? (await codexThreadCwd(server, id));
-    if (!cwd) return 'missing';
+    const original = codexCatalog.get(id)?.cwd ?? (await codexThreadCwd(server, id));
+    if (movingChats.has(id)) throw new Error(CHAT_MOVING);
+    if (!original) return 'missing';
+    const cwd = chatFolder(id, original);
     runner = runners.start({ engine: 'codex', sessionId: id, cwd, resume: id, settings: state.data.sessionSettings[id] || {} });
   } else if (!runner) {
     await catalog.refresh();
-    const s = catalog.get(id);
-    if (!s?.cwd) return 'missing';
-    if (liveProcesses().get(id)) return 'live';
-    runner = runners.start({ sessionId: id, cwd: s.cwd, resume: id, settings: state.data.sessionSettings[id] || {} });
+    if (movingChats.has(id)) throw new Error(CHAT_MOVING);
+    const session = catalog.get(id);
+    if (!session) return 'missing';
+    const cwd = chatFolder(id, session.cwd);
+    if (!cwd) return 'missing';
+    if (!runners.get(id) && liveProcesses().has(id)) return 'live';
+    runner = runners.start({ sessionId: id, cwd, resume: id, settings: state.data.sessionSettings[id] || {} });
   }
   runner.send(content);
   return 'ok';
@@ -1477,9 +1610,10 @@ function recentFolders(): { cwd: string; label: string }[] {
   const seen = new Set<string>();
   const out: { cwd: string; label: string }[] = [];
   for (const s of [...catalog.list(), ...codexCatalog.list()].sort((a, b) => b.createdAt - a.createdAt)) {
-    if (!s.cwd || seen.has(s.cwd) || !fs.existsSync(s.cwd)) continue;
-    seen.add(s.cwd);
-    out.push({ cwd: s.cwd, label: state.data.projectNames[s.cwd] || s.cwd.replace(home, '~') });
+    const cwd = chatFolder(s.id, s.cwd);
+    if (!cwd || seen.has(cwd) || !fs.existsSync(cwd)) continue;
+    seen.add(cwd);
+    out.push({ cwd, label: state.data.projectNames[cwd] || cwd.replace(home, '~') });
   }
   if (!seen.has(home)) out.push({ cwd: home, label: '~' });
   return out;
@@ -1501,7 +1635,10 @@ app.post('/api/projects/name', async (req, reply) => {
 function sidebarOrder(): SidebarOrder {
   if (!state.data.sidebarOrder) {
     const newest = new Map<string, number>();
-    for (const s of catalog.list()) newest.set(s.cwd || '', Math.max(newest.get(s.cwd || '') || 0, s.createdAt));
+    for (const s of catalog.list()) {
+      const cwd = chatFolder(s.id, s.cwd) || '';
+      newest.set(cwd, Math.max(newest.get(cwd) || 0, s.createdAt));
+    }
     state.data.sidebarOrder = { groups: [...newest.entries()].sort((a, b) => b[1] - a[1]).map(([cwd]) => cwd), chats: {} };
     state.save();
   }

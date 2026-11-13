@@ -292,7 +292,7 @@ test('чат без раннера: пустой раннер делает threa
   const cwd = os.tmpdir();
   const r = rig([[
     { expect: { method: 'thread/resume', params: { threadId: T, cwd, excludeTurns: true } }, reply: { result: {} } },
-    turnStart(),
+    turnStart({ cwd }),
     { expect: { method: 'turn/steer', params: { threadId: T } }, reply: { result: { turnId: 't1' } }, async: true },
   ]]);
   try {
@@ -301,6 +301,7 @@ test('чат без раннера: пустой раннер делает threa
     assert.ok(!r.methods(1).includes('thread/resume'), 'пока ничего не отправлено, resume не нужен');
     runner.send('снова');
     await waitFor(() => r.methods(1).includes('turn/start'), 'turn/start');
+    assert.equal(r.proto(1).find((m) => m.method === 'turn/start').params.cwd, cwd);
     assert.deepEqual(r.methods(1).filter((m) => m === 'thread/resume' || m === 'turn/start'), ['thread/resume', 'turn/start']);
     // повторный старт возвращает тот же раннер
     assert.equal(r.runners.start({ engine: 'codex', sessionId: T, cwd, resume: T, settings: {} }), runner);

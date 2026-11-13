@@ -180,6 +180,7 @@ export class Runner implements ChatRunner {
   readonly sessionId: string;
   readonly cwd: string;
   private q: Query;
+  private readonly done: Promise<void>;
   private input = new InputQueue();
   private abort = new AbortController();
   private pendingMap = new Map<string, PendingEntry>();
@@ -246,7 +247,7 @@ export class Runner implements ChatRunner {
         },
       },
     });
-    void this.loop();
+    this.done = this.loop();
     if (s.fast) this.checkFastSoon();
   }
 
@@ -470,6 +471,7 @@ export class Runner implements ChatRunner {
     for (const p of this.pendingMap.values()) p.resolve({ behavior: 'deny', message: 'Session closed' });
     this.pendingMap.clear();
     setTimeout(() => this.abort.abort(), 5000).unref();
+    return this.done;
   }
 
   /** State with all queued stream deltas flushed first, so the snapshot never runs ahead of them. */
