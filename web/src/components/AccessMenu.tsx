@@ -3,7 +3,7 @@ import { api } from '../lib/api';
 import { duration, fmtTime } from '../lib/format';
 import { setAccessToggles, toLocalTime, toServerTime, useStore } from '../lib/store';
 import type { AccessToggle } from '../lib/types';
-import { IconGlobe } from './icons';
+import { IconShield } from './icons';
 import { Switch } from './Switch';
 
 function meta(t: AccessToggle): string {
@@ -71,7 +71,7 @@ export function AccessMenu() {
         aria-busy={!loaded}
         title={anyError ? 'Не удалось выключить доступ — откройте список' : anyOn ? 'Доступ открыт' : 'Доступ к сайтам'}
       >
-        <IconGlobe size={15} />
+        <IconShield size={15} />
       </button>
       {open && !disabled && (
         <div className="access-menu" role="dialog" aria-label="Доступ к сайтам">

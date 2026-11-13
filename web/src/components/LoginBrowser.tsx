@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import type RFB from '@novnc/novnc';
 import { api } from '../lib/api';
 import { browserTextKeys } from '../lib/browserKeyboard';
+import { useRemoteBrowser } from '../lib/remoteBrowser';
 import { IconClaude, IconOpenAI, IconX, IconReset } from './icons';
 
 export type LoginProvider = 'claude' | 'codex';
@@ -16,8 +16,6 @@ interface LoginStatus {
 export function LoginBrowser({ provider, onClose, onSuccess }: { provider: LoginProvider; onClose: () => void; onSuccess: () => void }) {
   const [session, setSession] = useState<LoginStatus | null>(null);
   const [error, setError] = useState('');
-  const [connected, setConnected] = useState(false);
-  const [attempt, setAttempt] = useState(0);
   const [keyboard, setKeyboard] = useState(false);
   const [text, setText] = useState('');
   const [code, setCode] = useState('');
@@ -29,10 +27,10 @@ export function LoginBrowser({ provider, onClose, onSuccess }: { provider: Login
     update(); vv?.addEventListener('resize', update); vv?.addEventListener('scroll', update);
     return () => { vv?.removeEventListener('resize', update); vv?.removeEventListener('scroll', update); };
   }, []);
-  const screen = useRef<HTMLDivElement>(null);
   const dialog = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
-  const rfb = useRef<RFB | null>(null);
+  const remote = useRemoteBrowser(session?.state === 'pending' ? `/api/login-browser/${session.id}` : undefined);
+  const { connected, screen, rfb } = remote;
   const id = useRef<string>();
   const lastText = useRef('');
   const composing = useRef(false);
@@ -97,34 +95,6 @@ export function LoginBrowser({ provider, onClose, onSuccess }: { provider: Login
   }, [provider]);
 
   useEffect(() => {
-    if (session?.state !== 'pending' || !screen.current) return;
-    const host = screen.current;
-    let alive = true;
-    let client: RFB | undefined;
-    let retry: ReturnType<typeof setTimeout>;
-    setConnected(false);
-    const connect = async () => {
-      try {
-        const [{ default: Remote }, credentials] = await Promise.all([
-          import('@novnc/novnc'),
-          api.get<{ password: string }>(`/api/login-browser/${session.id}/connection`),
-        ]);
-        if (!alive) return;
-        const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-        client = new Remote(host, `${proto}//${location.host}/api/login-browser/${session.id}/ws`, { credentials });
-        rfb.current = client;
-        client.scaleViewport = true; client.resizeSession = false; client.clipViewport = false;
-        client.background = '#f7f6f3'; client.qualityLevel = 7; client.compressionLevel = 2;
-        client.addEventListener('connect', () => { if (alive) { setConnected(true); setError(''); } });
-        client.addEventListener('disconnect', () => { if (alive) { setConnected(false); setError('Восстанавливаем соединение с браузером…'); retry = setTimeout(() => setAttempt((a) => a + 1), 1500); } });
-        client.addEventListener('securityfailure', () => { if (alive) setError('Не удалось подключиться к браузеру.'); });
-      } catch (e) { if (alive) setError((e as Error).message); }
-    };
-    void connect();
-    return () => { alive = false; clearTimeout(retry); client?.disconnect(); if (rfb.current === client) rfb.current = null; };
-  }, [session?.id, session?.state, attempt]);
-
-  useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
     const overflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -132,7 +102,7 @@ export function LoginBrowser({ provider, onClose, onSuccess }: { provider: Login
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') { e.preventDefault(); callbacks.current.onClose(); }
       if (e.key === 'Tab') {
-        const nodes = [...(dialog.current?.querySelectorAll<HTMLElement>('button:not(:disabled), input, summary, [tabindex="0"]') ?? [])];
+        const nodes = [...(dialog.current?.querySelectorAll<HTMLElement>('button:not(:disabled), a[href], input, summary, [tabindex="0"]') ?? [])];
         if (!nodes.length) return;
         const first = nodes[0], last = nodes[nodes.length - 1];
         if (e.shiftKey && (document.activeElement === first || document.activeElement === dialog.current)) { e.preventDefault(); last.focus(); }
@@ -153,6 +123,7 @@ export function LoginBrowser({ provider, onClose, onSuccess }: { provider: Login
     if (keyboard) input.current?.focus();
   }
   const pending = session?.state === 'pending';
+  const displayError = error || (pending ? remote.error : '');
   return createPortal(
     <div className="login-browser-backdrop" style={viewport ? { height: viewport.height, top: viewport.top, bottom: 'auto' } : undefined}>
       <div className="login-browser-dialog" role="dialog" aria-modal="true" aria-labelledby="browser-login-title" tabIndex={-1} ref={dialog}>
@@ -161,9 +132,9 @@ export function LoginBrowser({ provider, onClose, onSuccess }: { provider: Login
           <div><h2 id="browser-login-title">Войти в {name}</h2><p>{connected ? 'Войдите в аккаунт на странице ниже' : 'Подключение к браузеру…'}</p></div>
           <button className="icon-btn" onClick={onClose} aria-label="Закрыть вход"><IconX size={20} /></button>
         </header>
-        {error && <div className="login-browser-message" role="status"><span>{error}</span>{pending && <button className="btn btn-small" onClick={() => { setError(''); setAttempt((a) => a + 1); }}><IconReset size={15} /> Подключиться</button>}</div>}
+        {displayError && <div className="login-browser-message" role="status"><span>{displayError}</span>{pending && <button className="btn btn-small" onClick={() => { setError(''); remote.retry(); }}><IconReset size={15} /> Подключиться</button>}</div>}
         <div className="login-browser-viewport">
-          {!connected && !error && <div className="login-browser-loading"><span className="spinner" /> Открываем страницу входа…</div>}
+          {!connected && !displayError && <div className="login-browser-loading"><span className="spinner" /> Открываем страницу входа…</div>}
           <div className="login-browser-screen" ref={screen} aria-label={`Браузер для входа в ${name}`} />
         </div>
         <div className="login-browser-tools">
@@ -174,7 +145,17 @@ export function LoginBrowser({ provider, onClose, onSuccess }: { provider: Login
           <button className="link-btn login-browser-cancel" onClick={onClose}>Отмена</button>
         </div>
         {keyboard && <div className="login-browser-keyboard"><label htmlFor="browser-keyboard">Сначала выберите поле на странице выше</label><input id="browser-keyboard" ref={input} type="password" maxLength={4096} autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={text} placeholder="Введите или вставьте текст" onCompositionStart={() => { composing.current = true; }} onCompositionEnd={(e) => { composing.current = false; sendText(e.currentTarget.value); }} onChange={(e) => sendText(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); remoteKey(0xff0d); } else if (e.key === 'Backspace' && !text) { e.preventDefault(); remoteKey(0xff08); } }} /></div>}
-        {provider === 'claude' && pending && !keyboard && <div className="login-browser-code"><button className="link-btn" onClick={() => setShowCode(!showCode)}>Claude показал код подтверждения?</button>{showCode && <form onSubmit={(e) => { e.preventDefault(); void api.post(`/api/login-browser/${session.id}/code`, { code }).then(() => { setCode(''); setShowCode(false); }).catch((e) => setError(e.message)); }}><input autoComplete="off" value={code} onChange={(e) => setCode(e.target.value)} placeholder="Код из Claude" aria-label="Код из Claude" /><button className="btn" disabled={!code.trim()}>Подтвердить</button></form>}</div>}
+        {provider === 'claude' && pending && <div className="login-browser-code">
+          <a className="link-btn" href={`/api/login-browser/${session.id}/authorization-url`} target="_blank" rel="noopener noreferrer" onClick={() => { setKeyboard(false); setShowCode(true); }}>Открыть Claude в новой вкладке</a>
+          {!keyboard && <button className="link-btn" onClick={() => setShowCode(!showCode)}>Claude показал код подтверждения?</button>}
+          {showCode && !keyboard && <form onSubmit={(e) => {
+            e.preventDefault();
+            void api.post(`/api/login-browser/${session.id}/code`, { code }).then(() => { setCode(''); setShowCode(false); }).catch((e) => setError(e.message));
+          }}>
+            <input autoComplete="off" value={code} onChange={(e) => setCode(e.target.value)} placeholder="Вставьте код из Claude" aria-label="Код из Claude" />
+            <button className="btn" disabled={!code.trim()}>Подтвердить</button>
+          </form>}
+        </div>}
         {!pending && error && <div className="login-browser-failed"><button className="btn" onClick={onClose}>Закрыть</button></div>}
       </div>
     </div>, document.body,

@@ -6,7 +6,7 @@ import websocket from '@fastify/websocket';
 import { LoginBrowser } from './login-browser.ts';
 import { registerLoginBrowserRoutes } from './login-browser-routes.ts';
 
-async function setup(port = 5999) {
+async function setup(port = 5999, authorizationUrl = 'https://claude.com/oauth/authorize?state=test') {
   const app = Fastify(); await app.register(websocket);
   const owners = new Set(['owner', 'other']);
   app.addHook('onRequest', async (req, reply) => {
@@ -14,7 +14,10 @@ async function setup(port = 5999) {
     if (!owners.has(owner)) return reply.code(401).send({ error: 'unauthorized' });
   });
   const manager = new LoginBrowser({ createRuntime: async () => ({ port, password: 'testpass', open: async () => {}, close: async () => {} }), providers: {
-    claude: { begin: async () => ({ done: new Promise<void>(() => {}), cancel: async () => {} }) },
+    claude: { begin: async (open) => {
+      await open(authorizationUrl);
+      return { done: new Promise<void>(() => {}), cancel: async () => {} };
+    } },
     codex: { begin: async () => ({ done: new Promise<void>(() => {}), cancel: async () => {} }) },
   } });
   registerLoginBrowserRoutes(app, { manager, claude: { status: async () => ({ installed: true, loggedIn: true }), logout: async () => {} }, available: () => ({ available: true }), owner: (req) => String(req.headers['x-owner']), origins: () => new Set(['http://localhost']), isAlive: (owner) => owners.has(owner), sessionCheckMs: 20 });
@@ -49,6 +52,35 @@ test('WebSocket rejects wrong Origin and foreign owner before tunneling', async 
     const s = await start();
     await assert.rejects(app.injectWS(`/api/login-browser/${s.id}/ws`, { headers: { 'x-owner': 'owner', origin: 'https://evil.test' } }));
     await assert.rejects(app.injectWS(`/api/login-browser/${s.id}/ws`, { headers: { 'x-owner': 'other', origin: 'http://localhost' } }));
+  } finally { await close(); }
+});
+
+test('Claude authorization redirects only for the owner of a pending login', async () => {
+  const { app, start, close } = await setup();
+  try {
+    const s = await start();
+    const url = `/api/login-browser/${s.id}/authorization-url`;
+    const headers = { 'x-owner': 'owner' };
+    assert.equal(s.authorizationUrl, undefined);
+    assert.equal((await app.inject(url)).statusCode, 401);
+    assert.equal((await app.inject({ url, headers: { 'x-owner': 'other' } })).statusCode, 404);
+    const redirect = await app.inject({ url, headers });
+    assert.equal(redirect.statusCode, 302);
+    assert.equal(redirect.headers.location, 'https://claude.com/oauth/authorize?state=test');
+    assert.equal(redirect.headers['cache-control'], 'no-store');
+    assert.equal(redirect.headers['referrer-policy'], 'no-referrer');
+    await app.inject({ method: 'POST', url: `/api/login-browser/${s.id}/cancel`, headers });
+    assert.equal((await app.inject({ url, headers })).statusCode, 409);
+  } finally { await close(); }
+});
+
+test('Claude authorization refuses redirects outside the login hosts', async () => {
+  const { app, start, close } = await setup(5999, 'https://evil.test/');
+  try {
+    const s = await start();
+    const response = await app.inject({ url: `/api/login-browser/${s.id}/authorization-url`, headers: { 'x-owner': 'owner' } });
+    assert.equal(response.statusCode, 502);
+    assert.equal(response.headers.location, undefined);
   } finally { await close(); }
 });
 

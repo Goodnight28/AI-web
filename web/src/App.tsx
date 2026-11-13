@@ -8,6 +8,10 @@ import { socket } from './lib/ws';
 import { Login } from './components/Login';
 import { Sidebar } from './components/Sidebar';
 import { ChatView } from './components/ChatView';
+import { ChangesView } from './components/ChangesView';
+import { AgentBrowserView } from './components/AgentBrowserView';
+import { MessageContextView } from './components/MessageContextView';
+import { WorkBrowserPage } from './components/WorkBrowserPage';
 import { NewChat } from './components/NewChat';
 import { UsagePage } from './components/UsagePage';
 import { SystemPage } from './components/SystemPage';
@@ -92,7 +96,10 @@ export function App() {
   let main: React.ReactNode;
   switch (route.name) {
     case 'session':
-      main = <ChatView key={route.id} id={route.id} onMenu={openMenu} />;
+      if (route.tab === 'changes') main = <ChangesView key={route.id} id={route.id} onMenu={openMenu} />;
+      else if (route.tab === 'browser') main = <AgentBrowserView key={route.id} id={route.id} onMenu={openMenu} />;
+      else if (route.message) main = <MessageContextView key={`${route.id}:${route.message}`} id={route.id} message={route.message} engine={route.engine} onMenu={openMenu} />;
+      else main = <ChatView key={route.id} id={route.id} onMenu={openMenu} />;
       break;
     case 'terminal':
       main = (
@@ -119,6 +126,9 @@ export function App() {
       break;
     case 'system':
       main = <SystemPage onMenu={openMenu} />;
+      break;
+    case 'browser':
+      main = <WorkBrowserPage onMenu={openMenu} />;
       break;
     case 'settings':
       main = (
