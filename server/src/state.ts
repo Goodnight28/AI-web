@@ -54,6 +54,8 @@ export interface SidebarOrder {
 export interface AppState {
   archived: Record<string, number>;
   sessionSettings: Record<string, SessionSettings>;
+  /** Рабочие папки перенесённых чатов. История остаётся в хранилище движка. */
+  sessionFolders: Record<string, string>;
   /** keyed by sha256(cookie token) */
   webSessions: Record<string, WebSession>;
   knownIps: string[];
@@ -77,6 +79,7 @@ export interface AppState {
 const EMPTY: AppState = {
   archived: {},
   sessionSettings: {},
+  sessionFolders: {},
   webSessions: {},
   knownIps: [],
   totpLastStep: 0,

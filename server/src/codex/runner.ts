@@ -499,6 +499,8 @@ export class CodexRunner implements ChatRunner {
         threadId: this.sessionId,
         clientUserMessageId: msg.uuid,
         input,
+        // An already loaded thread can retain its old directory when resumed.
+        cwd: this.cwd,
         model: s.model,
         effort: s.effort,
         approvalPolicy,

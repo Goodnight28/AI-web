@@ -31,7 +31,7 @@ export interface ChatRunner {
   supportedModels(): Promise<unknown[]>;
   planUsage(): Promise<unknown>;
   snapshot(): RunnerState;
-  close(): void;
+  close(): void | Promise<void>;
 }
 
 export type RunnerFactory = (o: RunnerOptions) => ChatRunner;

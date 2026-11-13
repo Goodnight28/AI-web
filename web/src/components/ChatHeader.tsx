@@ -6,6 +6,7 @@ import { toast } from '../lib/toast';
 import { filesUrl } from '../lib/files';
 import { navigate } from '../lib/router';
 import { openTerminal } from '../lib/terminals';
+import { ChatMoveDialog } from './ChatMoveDialog';
 import { ScrollingTitle } from './ScrollingTitle';
 import type { RunnerState, SessionItem } from '../lib/types';
 import { IconArchive, IconClaude, IconCopy, IconEdit, IconFolder, IconMenu, IconMore, IconOpenAI, IconTerminal, IconUnarchive } from './icons';
@@ -54,6 +55,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState('');
   const [menu, setMenu] = useState(false);
+  const [move, setMove] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -143,6 +145,11 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
               >
                 <IconEdit size={14} /> Переименовать
               </button>
+              {session && (
+                <button role="menuitem" onClick={() => { setMenu(false); setMove(true); }}>
+                  <IconFolder size={14} /> Перенести в другую папку
+                </button>
+              )}
               <button
                 role="menuitem"
                 onClick={() => {
@@ -198,6 +205,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
         </div>
       </div>
       <ChatTabs id={id} />
+      {move && session && <ChatMoveDialog chats={[session]} onClose={() => setMove(false)} />}
     </header>
   );
 }
