@@ -32,7 +32,8 @@ export function QueuePanel({
       {items.map((m) => (
         <div key={m.uuid} className="queue-item">
           <span className="queue-text">
-            {m.text || '(без текста)'}
+            {m.text || (!m.files?.length && '(без текста)')}
+            {m.files?.length ? <span className="muted"> {m.text && '· '}{m.files.map((file) => file.name).join(', ')}</span> : null}
             {m.images > 0 && <span className="muted"> · {m.images} изобр.</span>}
           </span>
           <button className="link-btn" disabled={busy === m.uuid} onClick={() => void act(m.uuid, onNow)}>

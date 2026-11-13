@@ -3,6 +3,7 @@ import path from 'node:path';
 import { CLAUDE_DIR, INDEX_CACHE_FILE, PROJECTS_DIR, readJson, writeJson } from './config.ts';
 import { estimateCost } from './pricing.ts';
 import type { Engine } from './engine.ts';
+import { splitChatFiles, type ChatFile } from './chat-attachments.ts';
 
 // =====================================================================
 // Line reading. Works in bytes so offsets can be used for random access
@@ -98,7 +99,8 @@ function promptPreview(e: any): string | null {
   if (e.type !== 'user' || e.isMeta || e.isSidechain || e.isCompactSummary) return null;
   const c = e.message?.content;
   if (Array.isArray(c) && c.some((b: any) => b?.type === 'tool_result')) return null;
-  const text = contentText(c);
+  const { text, files } = splitChatFiles(contentText(c));
+  if (files && !text.trim()) return files.map((file) => file.name).join(', ');
   if (!text) return Array.isArray(c) && c.some((b: any) => b?.type === 'image') ? '[изображение]' : null;
   const cmd = tag(text, 'command-name');
   if (cmd) return `${cmd.startsWith('/') ? cmd : '/' + cmd} ${tag(text, 'command-args') || ''}`.trim();
@@ -117,8 +119,8 @@ export function claudeSearchText(e: any): string {
   }
   if (e.type === 'assistant' && !e.isMeta && e.message?.model !== '<synthetic>') return contentText(e.message?.content);
   if (e.type === 'attachment' && e.attachment?.type === 'queued_command') {
-    const text = contentText(e.attachment.prompt);
-    return TASK_NOTIFICATION.test(text) ? '' : text;
+    const { text, files } = splitChatFiles(contentText(e.attachment.prompt));
+    return TASK_NOTIFICATION.test(text) ? '' : [text, ...files?.map((file) => file.name) ?? []].filter(Boolean).join('\n');
   }
   return '';
 }
@@ -597,6 +599,7 @@ export interface ClientItem {
   ts?: string;
   text?: string;
   images?: { ref: string; mediaType: string }[];
+  files?: ChatFile[];
   command?: { name: string; args: string };
   output?: string;
   msgId?: string;
@@ -700,17 +703,17 @@ export function toClientItem(e: any, seq: number, kind: Kind, full = false): Cli
     return { ...base, kind: 'compact', text: contentText(e.message?.content) };
   }
   if (kind === 'queued') {
-    // The prompt is a plain string, or a list of blocks when the message carried pictures.
     const prompt = e.attachment?.prompt;
-    const text = typeof prompt === 'string' ? prompt : contentText(prompt);
+    const { text, files } = splitChatFiles(contentText(prompt));
     if (TASK_NOTIFICATION.test(text)) return taskNotificationItem(base, text);
-    return { ...base, kind: 'queued', text, images: imageRefs(e.uuid, prompt) };
+    return { ...base, kind: 'queued', text, images: imageRefs(e.uuid, prompt), ...(files ? { files } : {}) };
   }
   // user
   const c = e.message?.content;
-  const text = contentText(c);
+  const { text, files } = splitChatFiles(contentText(c));
   if (TASK_NOTIFICATION.test(text)) return taskNotificationItem(base, text);
-  const item: ClientItem = { ...base, kind: 'user', text, images: imageRefs(e.uuid, c) };
+  const item: ClientItem = { ...base, kind: 'user', text, images: imageRefs(e.uuid, c), ...(files ? { files } : {}) };
+  if (files) return item;
   const cmd = tag(text, 'command-name');
   if (cmd) {
     item.command = { name: cmd.replace(/^\//, ''), args: (tag(text, 'command-args') || '').trim() };

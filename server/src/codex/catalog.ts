@@ -1,5 +1,6 @@
 import type { AppServer } from './appserver.ts';
 import { oneLine, type SessionSummary, type UsageBucket } from '../transcripts.ts';
+import { chatPromptPreview } from '../chat-attachments.ts';
 import type { Thread } from './gen/v2/Thread.ts';
 import type { ThreadListResponse } from './gen/v2/ThreadListResponse.ts';
 import type { ThreadTokenUsage } from './gen/v2/ThreadTokenUsage.ts';
@@ -240,7 +241,7 @@ export class CodexCatalog {
     if (children) addTokens(tokens, children.tokens);
     const cost = (stored?.tokens.cost ?? 0) + (children?.tokens.cost ?? 0);
     const named = t.name ? oneLine(t.name) : '';
-    const preview = oneLine(t.preview ?? '');
+    const preview = oneLine(chatPromptPreview(t.preview ?? ''));
     return {
       id: t.id,
       engine: 'codex',

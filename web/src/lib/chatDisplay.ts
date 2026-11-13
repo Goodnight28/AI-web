@@ -6,12 +6,20 @@ function itemText(it: ClientItem): string | undefined {
 }
 
 /** Whether a pending message already shows up among these transcript items. */
-export function isPersisted(p: { uuid: string; text: string; at: number }, items: ClientItem[]): boolean {
+export function isPersisted(p: { uuid: string; text: string; at: number; files?: { name: string }[] }, items: ClientItem[]): boolean {
   const text = p.text.trim();
   for (let k = items.length - 1; k >= 0; k--) {
     const it = items[k];
     if (it.kind !== 'user' && it.kind !== 'queued') continue;
     if (it.uuid === p.uuid) return true;
+    if (it.files?.length || p.files?.length) {
+      if (it.files?.length !== p.files?.length || !p.files?.every((file, i) => {
+        const other = it.files?.[i];
+        return other?.name === file.name && (!('batch' in file) || other.batch === file.batch);
+      })) continue;
+      if ((it.text ?? '').trim() === text && !(Date.parse(it.ts || '') < p.at - 15_000)) return true;
+      continue;
+    }
     // Slash commands and prompts queued mid-turn are written under ids of their own:
     // match by text, but never against an identical message sent earlier.
     if (text && itemText(it) === text && !(Date.parse(it.ts || '') < p.at - 15_000)) return true;

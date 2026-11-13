@@ -9,6 +9,7 @@ import { ToolCard } from './ToolCard';
 import { GeneratedImage } from './GeneratedImage';
 import { StreamText } from './StreamText';
 import { MarkdownContent } from './MarkdownContent';
+import { ChatFiles } from './ChatFiles';
 
 export function Markdown({ text, className = '' }: { text: string; className?: string }) {
   return <div className={`md ${className}`} onClick={handleMarkdownClick}><MarkdownContent text={text} /></div>;
@@ -124,6 +125,7 @@ export const MessageRow = memo(function MessageRow({ item, prevKind, sessionId, 
                   })}
                 </div>
               ) : null}
+              <ChatFiles files={item.files} sessionId={sessionId} />
               {item.text ? <LongText text={item.text} initiallyOpen={expandText} /> : null}
               {item.ts && <div className="row-time">{fmtTime(Date.parse(item.ts))}</div>}
             </div>

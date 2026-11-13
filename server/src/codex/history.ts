@@ -1,4 +1,5 @@
 import type { AppServer } from './appserver.ts';
+import { splitChatFiles } from '../chat-attachments.ts';
 import { blockOf } from './blocks.ts';
 import { isCapacityContinuation, isCapacityError } from './capacity.ts';
 import { changesOldNew } from './diff.ts';
@@ -333,7 +334,7 @@ export class CodexHistory implements HistoryIndex {
         images.push({ ref, mediaType: imageMediaType(input) });
         this.imageSources.set(ref, { input, itemId: String(it.id), index: index++ });
       }
-      return { item: { seq: 0, uuid, ts, kind: 'user', text: userText(it.content ?? []), ...(images.length ? { images } : {}) } };
+      return { item: { seq: 0, uuid, ts, kind: 'user', ...splitChatFiles(userText(it.content ?? [])), ...(images.length ? { images } : {}) } };
     }
     if (it?.type === 'contextCompaction') return { item: { seq: 0, uuid: String(it.id), ts, kind: 'compact', text: '' } };
     const b = blockFor(it);
