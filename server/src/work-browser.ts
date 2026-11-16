@@ -122,6 +122,19 @@ export function registerWorkBrowserRoutes(app: FastifyInstance, options: Browser
     try { return { password: manager.connection(idOf(req), owner(req)).password }; }
     catch (e) { return browserRouteError(reply, e); }
   });
+  app.post(base + '/:id/clipboard', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const id = idOf(req);
+    const login = owner(req);
+    try {
+      const runtime = manager.connection(id, login);
+      if (!runtime.readClipboard) throw new LoginBrowserError(503, 'Для копирования обновите установку Chromium на сервере.');
+      const text = await runtime.readClipboard();
+      manager.connection(id, login); // The login may have been revoked during the read.
+      if (!text) throw new LoginBrowserError(422, 'В буфере Chromium нет текста. Сначала скопируйте текст внутри браузера.');
+      return { text };
+    } catch (e) { return browserRouteError(reply, e); }
+  });
   app.post(base + '/:id/close', async (req, reply) => {
     try { await manager.end(idOf(req), owner(req)); return { ok: true }; }
     catch (e) { return browserRouteError(reply, e); }
