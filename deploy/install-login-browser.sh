@@ -9,7 +9,11 @@ LOGIN_TMP="$(mktemp -d)"
 trap 'rm -rf "$LOGIN_TMP"' EXIT
 mkdir -p "$LOGIN_DIR/runtime"
 # Extract missing distro packages privately, never apt install or change system configuration.
-(cd "$LOGIN_TMP" && apt-get download x11vnc libvncserver1 libvncclient1 libxtst6 libxinerama1 xvfb xauth libxfont2 >/dev/null)
+(
+  cd "$LOGIN_TMP"
+  apt-get download x11vnc libvncserver1 libvncclient1 libxtst6 libxinerama1 xvfb xauth libxfont2 xclip libxmu6 libsm6 libice6 >/dev/null
+  apt-get download libxt6t64 >/dev/null 2>&1 || apt-get download libxt6 >/dev/null
+)
 for pkg in "$LOGIN_TMP"/*.deb; do dpkg -x "$pkg" "$LOGIN_DIR/runtime"; done
 LOGIN_CHROME="${LOGIN_BROWSER_CHROME:-}"
 if [ ! -x "$LOGIN_DIR/chrome/chrome" ]; then
@@ -36,7 +40,7 @@ fi
 LOGIN_DIR="$LOGIN_DIR" python3 - <<'PY'
 import os,json,glob
 root=os.environ['LOGIN_DIR']; lib=glob.glob(root+'/runtime/usr/lib/*-linux-gnu')[0]
-config={'chrome':root+'/chrome/chrome','xvfb':root+'/runtime/usr/bin/Xvfb','x11vnc':root+'/runtime/usr/bin/x11vnc','xauth':root+'/runtime/usr/bin/xauth','libraryPath':lib}
+config={'chrome':root+'/chrome/chrome','xvfb':root+'/runtime/usr/bin/Xvfb','x11vnc':root+'/runtime/usr/bin/x11vnc','xauth':root+'/runtime/usr/bin/xauth','xclip':root+'/runtime/usr/bin/xclip','libraryPath':lib}
 with open(root+'/runtime.json','w') as f:json.dump(config,f)
 os.chmod(root+'/runtime.json',0o600)
 PY
