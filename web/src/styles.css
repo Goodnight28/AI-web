@@ -1358,6 +1358,8 @@ code { font-family: var(--mono); font-size: 0.92em; }
 .work-browser-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
 .work-browser-input.shown { position: static; flex: 1 1 220px; width: auto; height: auto; opacity: 1; pointer-events: auto; }
 .work-browser-input input { width: 100%; min-height: 40px; font-size: 16px; }
+.work-browser-clipboard { justify-content: space-between; }
+.work-browser-clipboard textarea { flex: 1 0 100%; width: 100%; max-height: 20vh; resize: vertical; }
 @media (max-width: 720px) {
   .chat-tabs button { min-height: 40px; }
   .git-body { padding: 16px 12px max(24px, env(safe-area-inset-bottom)); }

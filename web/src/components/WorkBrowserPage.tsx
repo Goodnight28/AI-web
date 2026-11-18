@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { ApiError, api } from '../lib/api';
 import { browserTextKeys } from '../lib/browserKeyboard';
+import { copyText } from '../lib/markdown';
 import { useRemoteBrowser } from '../lib/remoteBrowser';
-import { IconGlobe, IconMenu, IconReset } from './icons';
+import { toast } from '../lib/toast';
+import { IconCopy, IconGlobe, IconMenu, IconReset } from './icons';
 
 interface BrowserSession { id: string }
 interface BrowserStatus { available: boolean; reason?: string; session?: BrowserSession }
@@ -15,6 +17,8 @@ export function WorkBrowserPage({ onMenu }: { onMenu: () => void }) {
   const [error, setError] = useState('');
   const [keyboard, setKeyboard] = useState(false);
   const [text, setText] = useState('');
+  const [copying, setCopying] = useState(false);
+  const [clipboardFallback, setClipboardFallback] = useState('');
   const [mobileHeight, setMobileHeight] = useState<number>();
   const input = useRef<HTMLInputElement>(null);
   const sent = useRef('');
@@ -66,8 +70,35 @@ export function WorkBrowserPage({ onMenu }: { onMenu: () => void }) {
       else setError((e as Error).message);
     } finally {
       setKeyboard(false);
+      setClipboardFallback('');
       clearText();
       setBusy(false);
+    }
+  }
+
+  async function copyFromBrowser() {
+    if (!session || !connected || copying) return;
+    setCopying(true);
+    setClipboardFallback('');
+    try {
+      const request = api.post<{ text: string }>(`${BASE}/${session.id}/clipboard`);
+      if (typeof ClipboardItem !== 'undefined' && navigator.clipboard?.write) {
+        // Safari requires the write to start during the click, before the server responds.
+        const data = request.then(({ text }) => new Blob([text], { type: 'text/plain' }));
+        void data.catch(() => {}); // The clipboard may reject before it consumes the data.
+        try {
+          await navigator.clipboard.write([new ClipboardItem({ 'text/plain': data })]);
+          toast('Скопировано на устройство', 'ok');
+          return;
+        } catch { /* Use the fetched text below. */ }
+      }
+      const { text } = await request;
+      if (await copyText(text)) toast('Скопировано на устройство', 'ok');
+      else setClipboardFallback(text);
+    } catch (e) {
+      toast(e instanceof ApiError ? e.message : 'Не удалось получить текст из Chromium.', 'error');
+    } finally {
+      setCopying(false);
     }
   }
 
@@ -121,6 +152,10 @@ export function WorkBrowserPage({ onMenu }: { onMenu: () => void }) {
           <button className={`btn btn-small${keyboard ? ' on' : ''}`} disabled={!connected} aria-expanded={keyboard} onClick={() => {
             if (keyboard) { input.current?.blur(); setKeyboard(false); } else focusKeyboard();
           }}>Клавиатура</button>
+          <button className="btn btn-small" disabled={!connected || copying || busy} onClick={() => void copyFromBrowser()}
+            title="Сначала скопируйте текст внутри Chromium">
+            <IconCopy size={14} /> {copying ? 'Копируем…' : 'Скопировать на устройство'}
+          </button>
           <div className={`work-browser-input${keyboard ? ' shown' : ''}`}>
             <input ref={input} type="text" autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false}
               tabIndex={keyboard ? 0 : -1} aria-label="Ввод в удалённый браузер" placeholder="Введите или вставьте текст" value={text}
@@ -134,6 +169,11 @@ export function WorkBrowserPage({ onMenu }: { onMenu: () => void }) {
               }} />
           </div>
         </div>
+        {clipboardFallback && <div className="login-browser-tools work-browser-clipboard">
+          <label htmlFor="work-browser-copied-text">Выделите и скопируйте текст вручную</label>
+          <button className="btn btn-small" onClick={() => setClipboardFallback('')}>Закрыть</button>
+          <textarea id="work-browser-copied-text" readOnly rows={3} value={clipboardFallback} onFocus={(e) => e.currentTarget.select()} />
+        </div>}
       </> : <div className="page-body narrow">
         <section className="card work-browser-start">
           <IconGlobe size={24} />

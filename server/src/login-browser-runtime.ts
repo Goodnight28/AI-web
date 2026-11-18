@@ -7,11 +7,11 @@ import { promisify } from 'node:util';
 import type { Readable, Writable } from 'node:stream';
 import { DATA_DIR } from './config.ts';
 import { DevToolsPipe } from './browser-devtools.ts';
-import type { BrowserRuntime, BrowserSize } from './login-browser.ts';
+import { LoginBrowserError, type BrowserRuntime, type BrowserSize } from './login-browser.ts';
 
 const exec = promisify(execFile);
 export const LOGIN_BROWSER_DIR = path.join(DATA_DIR, 'login-browser');
-interface RuntimeConfig { chrome: string; xvfb: string; x11vnc: string; xauth: string; libraryPath?: string }
+interface RuntimeConfig { chrome: string; xvfb: string; x11vnc: string; xauth: string; xclip?: string; libraryPath?: string }
 const PROVIDER_HOSTS = new Set(['claude.ai', 'claude.com', 'platform.claude.com', 'console.anthropic.com', 'auth.openai.com', 'auth0.openai.com', 'chatgpt.com']);
 export function validLoginUrl(value: string): boolean {
   try {
@@ -68,6 +68,7 @@ export async function createBrowserRuntime(size: BrowserSize, options: { dir?: s
   const sessions = path.join(root, 'sessions');
   fs.mkdirSync(sessions, { recursive: true, mode: 0o700 });
   const workspaceHome = options.workspace && !options.agent ? path.join(root, 'workspace') : undefined;
+  const xclip = workspaceHome && cfg.xclip;
   if (workspaceHome) fs.mkdirSync(workspaceHome, { recursive: true, mode: 0o700 });
   const dir = fs.mkdtempSync(path.join(sessions, 'login-'));
   fs.chmodSync(dir, 0o700);
@@ -146,6 +147,21 @@ export async function createBrowserRuntime(size: BrowserSize, options: { dir?: s
     return {
       port, password,
       onExit(h) { exited.add(h); },
+      ...(xclip ? {
+        async readClipboard() {
+          try {
+            const { stdout } = await exec('/usr/bin/prlimit', ['--core=0', '--', xclip, '-selection', 'clipboard', '-out', '-target', 'UTF8_STRING'], {
+              env, cwd: dir, encoding: 'utf8', timeout: 2000, maxBuffer: 1024 * 1024,
+            });
+            return stdout;
+          } catch (error) {
+            const code = (error as { code?: number | string }).code;
+            if (code === 1) return ''; // No text selection on this display.
+            if (code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw new LoginBrowserError(413, 'Текст слишком большой. Скопируйте его по частям.');
+            throw new LoginBrowserError(502, 'Не удалось прочитать буфер Chromium.');
+          }
+        },
+      } : {}),
       ...(options.agent ? {
         devtools: async (method: string, params?: Record<string, unknown>, sessionId?: string) => {
           if (!devtools) throw new Error('Chromium не запущен');
