@@ -9,6 +9,7 @@ export interface BrowserRuntime {
   open(url: string): Promise<void>;
   close(): Promise<void>;
   onExit?(handler: () => void): void;
+  readClipboard?(): Promise<string>;
   devtools?: DevToolsRequest;
 }
 export interface LoginAttempt {
