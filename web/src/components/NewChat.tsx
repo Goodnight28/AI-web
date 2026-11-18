@@ -6,7 +6,8 @@ import { pickModel, settingsForModel } from '../lib/engine';
 import { handoff, toast } from '../lib/toast';
 import { engineData, shortPath, uuid as makeUuid } from '../lib/format';
 import type { Bootstrap, EffortLevel, Engine, PermissionMode, SlashCommand } from '../lib/types';
-import { Composer, type Attachment } from './Composer';
+import { Composer } from './Composer';
+import { encodeAttachments } from '../lib/attachments';
 import { FolderPicker } from './FolderPicker';
 import { ContextMeter, ModelEffortPicker, ModePicker } from './ChatControls';
 import { GoalStrip, useGoal } from './GoalControl';
@@ -132,7 +133,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
     });
   }
 
-  async function send(text: string, images: Attachment[], newGoal?: GoalPatch): Promise<boolean> {
+  async function send(text: string, attachments: File[], newGoal?: GoalPatch): Promise<boolean> {
     const dir = cwd.trim().replace(/^~(?=\/|$)/, boot?.home || '~');
     if (!dir) {
       toast('Укажите рабочую папку', 'error');
@@ -140,6 +141,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
     }
     const msgUuid = makeUuid();
     try {
+      const { images, files, preview } = await encodeAttachments(attachments);
       const r = await api.post<{ id: string }>('/api/sessions', {
         cwd: dir,
         model,
@@ -152,9 +154,10 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
         goal: engine === 'codex' && newGoal ? { objective: newGoal.objective } : undefined,
         text,
         uuid: msgUuid,
-        images: images.map((i) => ({ mediaType: i.mediaType, data: i.data })),
+        images,
+        files,
       });
-      handoff.pending = { sessionId: r.id, uuid: msgUuid, text, images: images.map((i) => i.preview) };
+      handoff.pending = { sessionId: r.id, uuid: msgUuid, text, ...preview };
       rememberNewChat(engine, dir, { model, effort, permissionMode: mode, fast: engine === 'codex' ? fast && supportsFast : fast });
       navigate(`/s/${r.id}`);
       return true;
@@ -245,7 +248,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
       </div>
       <Composer
         draftKey="draft:new"
-        onSend={(text, images) => send(text, images)}
+        onSend={(text, files) => send(text, files)}
         onCreateGoal={patch => send(patch.objective!, [], patch)}
         running={false}
         commands={commands}

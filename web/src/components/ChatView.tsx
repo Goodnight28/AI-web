@@ -1,6 +1,7 @@
 import { forwardRef, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 import { api, ApiError } from '../lib/api';
+import { encodeAttachments } from '../lib/attachments';
 import { socket } from '../lib/ws';
 import { patchSession, rememberCodexSettings, toLocalTime, toServerTime, useStore } from '../lib/store';
 import { navigate } from '../lib/router';
@@ -12,6 +13,7 @@ import { EngineContext, effortLevelsFor } from '../lib/engine';
 import { chatEngine, ENGINE_NAMES, engineData, uuid as makeUuid } from '../lib/format';
 import { useFileLinks } from '../lib/files';
 import type {
+  ChatFile,
   ClientItem,
   Engine,
   PermissionMode,
@@ -27,7 +29,8 @@ import { CapacityBanner } from './CapacityBanner';
 import { ActivityGroup } from './ActivityGroup';
 import { SubagentsPanel } from './SubagentsPanel';
 import { toolSummary } from './ToolCard';
-import { Composer, LOCAL_COMMANDS, type Attachment } from './Composer';
+import { Composer, LOCAL_COMMANDS } from './Composer';
+import { ChatFiles } from './ChatFiles';
 import { QueuePanel } from './QueuePanel';
 import { PermissionCard } from './PermissionCard';
 import { ChatHeader } from './ChatHeader';
@@ -56,6 +59,7 @@ interface PendingMsg {
   /** previews of our own attachments; messages known only from the server carry a count */
   images: string[];
   imageCount?: number;
+  files?: (ChatFile | { name: string })[];
   /** server clock */
   at: number;
   /** the server accepted it */
@@ -139,6 +143,7 @@ const Footer = memo(function Footer({ context }: { context?: FooterCtx }) {
                 {p.images.map((src, k) => <img key={k} src={src} alt="" />)}
               </div>
             )}
+            <ChatFiles files={p.files} sessionId={c.sessionId} />
             {p.text && <div className="user-text">{p.text}</div>}
             <div className="row-time">
               {p.imageCount ? `${p.imageCount} изобр. · ` : ''}
@@ -519,7 +524,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     stick.current = true;
     const h = handoff.pending;
     if (h && h.sessionId === id) {
-      setPending([{ uuid: h.uuid, text: h.text, images: h.images, at: toServerTime(Date.now()), acked: true }]);
+      setPending([{ uuid: h.uuid, text: h.text, images: h.images, files: h.files, at: toServerTime(Date.now()), acked: true }]);
       handoff.pending = undefined;
     } else setPending([]);
 
@@ -718,7 +723,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     const own = new Set(pending.map((p) => p.uuid));
     const fromServer: PendingMsg[] = (runner?.inflight || [])
       .filter((m) => !own.has(m.uuid))
-      .map((m) => ({ uuid: m.uuid, text: m.text, images: [], imageCount: m.images, at: m.at, acked: true }));
+      .map((m) => ({ uuid: m.uuid, text: m.text, images: [], imageCount: m.images, files: m.files, at: m.at, acked: true }));
     return fromServer.concat(pending).filter((p) => !isPersisted(p, data.items));
   }, [pending, runner?.inflight, data.items]);
 
@@ -877,26 +882,28 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     }
   }
 
-  async function send(text: string, images: Attachment[], queue = false): Promise<boolean> {
-    if (text.startsWith('/') && !images.length) {
+  async function send(text: string, attachments: File[], queue = false): Promise<boolean> {
+    if (text.startsWith('/') && !attachments.length) {
       const handled = await handleLocal(text);
       if (handled !== null) return handled;
     }
     const msgUuid = makeUuid();
-    // A queued message shows up in the queue list (it comes back in the runner state), not in the chat.
-    if (!queue) setPending((p) => [...p, { uuid: msgUuid, text, images: images.map((i) => i.preview), at: toServerTime(Date.now()) }]);
-    stick.current = true;
     try {
+      const { images, files, preview } = await encodeAttachments(attachments);
+      // The queue panel gets waiting messages from the runner state.
+      if (!queue) setPending((p) => [...p, { uuid: msgUuid, text, ...preview, at: toServerTime(Date.now()) }]);
+      stick.current = true;
       const r = await api.post<{ id: string; forked?: boolean }>(`/api/sessions/${id}/send`, {
         text,
         uuid: msgUuid,
         queue: queue || undefined,
-        images: images.map((i) => ({ mediaType: i.mediaType, data: i.data })),
+        images,
+        files,
         fork: session?.live ? true : undefined,
       });
       setPending((p) => p.map((x) => (x.uuid === msgUuid ? { ...x, acked: true } : x)));
       if (r.forked) {
-        handoff.pending = { sessionId: r.id, uuid: msgUuid, text, images: images.map((i) => i.preview) };
+        handoff.pending = { sessionId: r.id, uuid: msgUuid, text, ...preview };
         toast('Создана копия чата — оригинал открыт в терминале', 'info', 5000);
         navigate(`/s/${r.id}`);
       }

@@ -41,7 +41,8 @@ import { IndexCache, SessionCatalog, LIMITS, liveProcesses, type HistoryIndex } 
 import { claudeDefaults, rateLimits, recordPlanUsage, recordRateLimitStatus } from './usage.ts';
 import { registerUsageRoutes } from './usage-routes.ts';
 import { disks, historySince, onSample, saveHistory, systemNow, topProcesses } from './system.ts';
-import { registerFileRoutes } from './files.ts';
+import { disposition, registerFileRoutes } from './files.ts';
+import { AttachmentError, parseChatUploads, readChatUpload, saveChatUploads } from './chat-attachments.ts';
 import { listAccess, registerAccessRoutes, type AccessToggle } from './access.ts';
 import { Scheduler, registerScheduleRoutes, validZone } from './schedules.ts';
 import type { CodexLimits, CodexModelInfo } from './codex/account.ts';
@@ -1151,7 +1152,22 @@ function cleanSettings(b: any): SessionSettings {
 /** Что нужно маршрутам, чтобы создать или продолжить Codex-чат. */
 const codexDeps = { host: codexHost, account: codexAccount, catalog: codexCatalog, state, runners };
 
-const sendError = (reply: FastifyReply, err: unknown) => fail(reply, err instanceof ChatError || err instanceof GoalError ? err.status : 409, (err as Error).message);
+const sendError = (reply: FastifyReply, err: unknown) => fail(reply, err instanceof ChatError || err instanceof GoalError || err instanceof AttachmentError ? err.status : 409, (err as Error).message);
+
+app.get('/api/sessions/:id/file/:batch/:slot', { compress: false }, async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  const { batch, slot } = req.params as { batch: string; slot: string };
+  const { name } = req.query as { name?: unknown };
+  if (typeof name !== 'string') return fail(reply, 400, 'Не указано имя вложения');
+  try {
+    const data = await readChatUpload(batch, slot, name);
+    if (!data) return fail(reply, 404, 'Вложение не найдено');
+    return reply.type('application/octet-stream').header('content-disposition', disposition('attachment', name)).send(data);
+  } catch (err) {
+    return sendError(reply, err);
+  }
+});
 
 const resolveEngine = (id: string) =>
   resolveEngineOf(
@@ -1203,12 +1219,14 @@ app.post('/api/sessions', async (req, reply) => {
   const b = (req.body || {}) as any;
   const cwd = typeof b.cwd === 'string' ? path.resolve(b.cwd) : '';
   if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return fail(reply, 400, 'Папка не существует');
-  const content = buildContent(b.text, b.images);
-  if (!content) return fail(reply, 400, 'Пустое сообщение');
+  const message = buildContent(b.text, b.images);
   const engine: Engine = b.engine === 'claude' || b.engine === 'codex' ? b.engine : (state.data.defaults.engine ?? 'claude');
   const uuid = typeof b.uuid === 'string' && UUID_RE.test(b.uuid) ? b.uuid : undefined;
   let worktree: ChatWorktree | undefined;
+  let discard: (() => Promise<void>) | undefined;
   try {
+    const files = parseChatUploads(b.files, message);
+    if (!message && !files.length) return fail(reply, 400, 'Пустое сообщение');
     const branch = b.worktree === undefined ? undefined : chatWorktreeBranch(b.worktree);
     if (branch && !runners.hasRoom()) return fail(reply, 409, runners.fullMessage());
     if (engine === 'codex') {
@@ -1217,14 +1235,19 @@ app.post('/api/sessions', async (req, reply) => {
       const settings = parseCodexSettings(b, models);
       const goal = b.goal === undefined ? undefined : parseGoalUpdate(b.goal);
       if (goal && !goal.objective) return fail(reply, 400, 'Введите цель');
+      const saved = await saveChatUploads(message, files);
+      discard = saved.discard;
       if (branch) worktree = await createChatWorktree(cwd, branch);
-      const id = await openCodexChat(codexDeps, { cwd: worktree?.cwd ?? cwd, settings, content, uuid, goal });
+      const id = await openCodexChat(codexDeps, { cwd: worktree?.cwd ?? cwd, settings, content: saved.content!, uuid, goal });
+      discard = undefined;
       // модель и усилие Codex не кладём в общие «последние»: они не подходят Claude
       state.data.defaults = { ...state.data.defaults, cwd, engine };
       state.save();
       return newChatResponse(id, worktree);
     }
     const settings = cleanSettings(b);
+    const saved = await saveChatUploads(message, files);
+    discard = saved.discard;
     if (branch) worktree = await createChatWorktree(cwd, branch);
     const id = randomUUID();
     state.data.sessionSettings[id] = settings;
@@ -1232,7 +1255,8 @@ app.post('/api/sessions', async (req, reply) => {
     state.save();
     try {
       const runner = runners.start({ sessionId: id, cwd: worktree?.cwd ?? cwd, settings });
-      runner.send(content, uuid);
+      runner.send(saved.content!, uuid);
+      discard = undefined;
     } catch (err) {
       if (worktree) {
         runners.get(id)?.close();
@@ -1246,6 +1270,8 @@ app.post('/api/sessions', async (req, reply) => {
     if (worktree) await worktree.rollback().catch(error => console.error('[git worktree] cleanup:', error));
     if (err instanceof GitChangesError) return reply.code(err.status).send({ error: err.message, scope: 'worktree' });
     return sendError(reply, err);
+  } finally {
+    await discard?.().catch(() => {});
   }
 });
 
@@ -1262,15 +1288,24 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
   const capacityRetry = b.capacityRetry === true;
   if (capacityRetry && (typeof b.turnId !== 'string' || !b.turnId || b.turnId.length > 256)) return fail(reply, 400, 'Не указан прерванный ход');
   if (capacityRetry && (b.fork || b.queue)) return fail(reply, 400, 'Продолжение выполняется в текущем чате');
-  const content = capacityRetry ? CAPACITY_CONTINUE : buildContent(b.text, b.images);
-  if (!content) return fail(reply, 400, 'Пустое сообщение');
+  const message = capacityRetry ? CAPACITY_CONTINUE : buildContent(b.text, b.images);
   const uuid = typeof b.uuid === 'string' && UUID_RE.test(b.uuid) ? b.uuid : undefined;
   let runner = runners.get(id);
   if (capacityRetry && (runner?.engine ?? await resolveEngine(id)) !== 'codex') return fail(reply, 400, 'Продолжение доступно только в Codex');
-  // A process we start now has nothing to wait for.
-  const queue = b.queue === true && Boolean(runner);
-  if (typeof content === 'string' && content.trim() === '/compact' && !queue && (runner?.busy || runner?.state.compacting)) return fail(reply, 409, 'Дождитесь завершения ответа');
+  let discard: (() => Promise<void>) | undefined;
   try {
+    const files = capacityRetry ? [] : parseChatUploads(b.files, message);
+    if (!message && !files.length) return fail(reply, 400, 'Пустое сообщение');
+    let content = message!;
+    if (files.length) {
+      const saved = await saveChatUploads(message, files);
+      discard = saved.discard;
+      content = saved.content!;
+      runner = runners.get(id);
+    }
+    // A process we start now has nothing to wait for.
+    const queue = b.queue === true && Boolean(runner);
+    if (typeof content === 'string' && content.trim() === '/compact' && !queue && (runner?.busy || runner?.state.compacting)) return fail(reply, 409, 'Дождитесь завершения ответа');
     let savedTurnId: string | undefined;
     if (capacityRetry && !runner?.state.lastResult) {
       savedTurnId = await savedCapacityTurnId(await codexHost.ensure(), id);
@@ -1292,6 +1327,7 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
       if (settings.fast) await codexModels(codexDeps); // быстрый режим без списка моделей не знает своего уровня
       if (b.fork) {
         const newId = await openCodexChat(codexDeps, { cwd: s.cwd, settings, content, uuid, fromId: id });
+        discard = undefined;
         return { id: newId, forked: true };
       }
       await archiveCleanup.wait(id).catch(() => {});
@@ -1310,6 +1346,7 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
         state.save();
         const forked = runners.start({ sessionId: newId, cwd: s.cwd, resume: id, fork: true, settings });
         forked.send(content, uuid);
+        discard = undefined;
         return { id: newId, forked: true };
       }
       runner = runners.start({ sessionId: id, cwd: s.cwd, resume: id, settings });
@@ -1318,8 +1355,11 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
       if (!(runner instanceof CodexRunner) || !runner.continueAfterCapacity(b.turnId, savedTurnId)) return fail(reply, 409, 'Этот ход уже завершён или продолжен');
     } else if (queue) runner.enqueue(content, uuid);
     else runner.send(content, uuid);
+    discard = undefined;
   } catch (err) {
     return sendError(reply, err);
+  } finally {
+    await discard?.().catch(() => {});
   }
   return { id };
 });
