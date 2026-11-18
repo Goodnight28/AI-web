@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CODEX_HOME_DIR } from '../config.ts';
 import type { ChatRunner, UserContent } from '../engine.ts';
+import { splitChatFiles } from '../chat-attachments.ts';
 import type { InflightMessage, PendingRequest, PermissionDecision, RunnerOptions, RunnerState, RunnerStatus } from '../runner.ts';
 import type { EffortLevel, PermissionMode } from '../state.ts';
 import type { AppServer } from './appserver.ts';
@@ -329,7 +330,7 @@ export class CodexRunner implements ChatRunner {
     const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : (content as any[]);
     return {
       uuid,
-      text: blocks.filter((b) => b?.type === 'text').map((b) => b.text).join('\n'),
+      ...splitChatFiles(blocks.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')),
       images: blocks.filter((b) => b?.type === 'image').length,
       at,
     };
@@ -469,7 +470,7 @@ export class CodexRunner implements ChatRunner {
       await this.ensureLoaded();
       if (cancelled()) return;
       if (capacityRevision !== undefined) this.capacityDispatchUuid = null;
-      if (msg.text.trim() === '/compact' && !msg.images) {
+      if (msg.text.trim() === '/compact' && !msg.images && !msg.files) {
         this.state.compacting = true;
         this.emitState();
         try {
