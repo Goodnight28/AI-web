@@ -77,16 +77,28 @@ function UserQuoteBlock({ text, initiallyOpen }: { text: string; initiallyOpen?:
 }
 
 export function UserMessageText({ text, initiallyOpen }: { text: string; initiallyOpen?: boolean }) {
-  const { quotes, body } = splitMessageQuotes(text);
-  if (!quotes.length) return <LongText text={text} initiallyOpen={initiallyOpen} />;
+  const { entries, body } = splitMessageQuotes(text);
+  if (!entries.length) return <LongText text={text} initiallyOpen={initiallyOpen} />;
+  const hasPerQuoteComments = entries.some((entry) => Boolean(entry.comment));
   return (
     <>
-      <div className="user-quotes">
-        {quotes.map((quote, idx) => (
-          <UserQuoteBlock key={idx} text={quote} initiallyOpen={initiallyOpen} />
+      <div className={`user-quotes${hasPerQuoteComments ? ' paired' : ''}`}>
+        {entries.map((entry, idx) => (
+          <div key={idx} className={`user-quote-item${entry.comment ? ' has-comment' : ''}`}>
+            <UserQuoteBlock text={entry.quote} initiallyOpen={initiallyOpen} />
+            {entry.comment ? (
+              <div className="user-quote-comment">
+                <LongText text={entry.comment} initiallyOpen={initiallyOpen} />
+              </div>
+            ) : null}
+          </div>
         ))}
       </div>
-      {body ? <LongText text={body} initiallyOpen={initiallyOpen} /> : null}
+      {body ? (
+        <div className={hasPerQuoteComments ? 'user-quote-general' : undefined}>
+          <LongText text={body} initiallyOpen={initiallyOpen} />
+        </div>
+      ) : null}
     </>
   );
 }
