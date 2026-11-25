@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import readline from 'node:readline';
+import { Writable } from 'node:stream';
 import QRCode from 'qrcode';
 import {
   AUTH_FILE,
@@ -24,11 +25,17 @@ let rlInstance: readline.Interface | null = null;
 let muted = false;
 function rl(): readline.Interface {
   if (rlInstance) return rlInstance;
-  const r = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-  const origWrite = (r as any)._writeToOutput?.bind(r);
-  (r as any)._writeToOutput = (s: string) => {
-    if (!muted || s.includes('\n') || s.includes('\r')) origWrite?.(muted ? '\n' : s);
-  };
+  const output = new Writable({
+    write(chunk, _encoding, callback) {
+      if (!muted) process.stdout.write(chunk);
+      callback();
+    },
+  });
+  Object.defineProperty(output, 'columns', { get: () => process.stdout.columns });
+  const resize = () => output.emit('resize');
+  const r = readline.createInterface({ input: process.stdin, output, terminal: true, historySize: 0 });
+  process.stdout.on('resize', resize);
+  r.once('close', () => process.stdout.off('resize', resize));
   return (rlInstance = r);
 }
 
@@ -41,9 +48,12 @@ function ask(q: string, def?: string): Promise<string> {
 async function askHidden(q: string): Promise<string> {
   process.stdout.write(`${q}: `);
   muted = true;
-  const a = await new Promise<string>((resolve) => rl().question('', resolve));
-  muted = false;
-  return a;
+  try {
+    return await new Promise<string>((resolve) => rl().question('', resolve));
+  } finally {
+    muted = false;
+    process.stdout.write('\n');
+  }
 }
 
 async function askPassword(): Promise<string> {
