@@ -575,33 +575,124 @@ test('quote normalization, markdown composition, and parsing round-trip cleanly'
   const single = composeQuotedMessage([{ text: 'Retry up to 480s' }], 'Make it 120s instead');
   assert.equal(single, '> Retry up to 480s\n\nMake it 120s instead');
   assert.deepEqual(splitMessageQuotes(single), {
+    entries: [{ quote: 'Retry up to 480s', comment: 'Make it 120s instead' }],
     quotes: ['Retry up to 480s'],
-    body: 'Make it 120s instead',
+    body: '',
+  });
+
+  const singleWithComment = composeQuotedMessage([{ text: 'Retry up to 480s', comment: 'Cap at 120s' }], '');
+  assert.equal(singleWithComment, '> Retry up to 480s\n\nCap at 120s');
+  assert.deepEqual(splitMessageQuotes(singleWithComment), {
+    entries: [{ quote: 'Retry up to 480s', comment: 'Cap at 120s' }],
+    quotes: ['Retry up to 480s'],
+    body: '',
+  });
+
+  const singleWithCommentAndBody = composeQuotedMessage(
+    [{ text: 'Retry up to 480s', comment: 'Cap at 120s' }],
+    'Also update docs',
+  );
+  assert.equal(singleWithCommentAndBody, '> Retry up to 480s\n\nCap at 120s\n\n---\n\nAlso update docs');
+  assert.deepEqual(splitMessageQuotes(singleWithCommentAndBody), {
+    entries: [{ quote: 'Retry up to 480s', comment: 'Cap at 120s' }],
+    quotes: ['Retry up to 480s'],
+    body: 'Also update docs',
   });
 
   const multilineCode = 'function f() {\n  return 1;\n}\n\n// comment';
-  const encodedCode = composeQuotedMessage([{ text: multilineCode }], 'Simplify this');
+  const encodedCode = composeQuotedMessage([{ text: multilineCode, comment: 'Simplify this' }], '');
   assert.deepEqual(splitMessageQuotes(encodedCode), {
+    entries: [{ quote: multilineCode, comment: 'Simplify this' }],
     quotes: [multilineCode],
-    body: 'Simplify this',
+    body: '',
   });
 
   const nestedQuote = '> original note\nfollow-up';
-  const encodedNested = composeQuotedMessage([{ text: nestedQuote }], 'Keep this');
+  const encodedNested = composeQuotedMessage([{ text: nestedQuote, comment: 'Keep this' }], '');
   assert.deepEqual(splitMessageQuotes(encodedNested), {
+    entries: [{ quote: nestedQuote, comment: 'Keep this' }],
     quotes: [nestedQuote],
-    body: 'Keep this',
+    body: '',
   });
 
-  const multi = composeQuotedMessage([{ text: 'First point' }, { text: 'Second point' }], 'Compare both');
-  assert.equal(multi, '> First point\n\n> Second point\n\nCompare both');
-  assert.deepEqual(splitMessageQuotes(multi), {
+  // Multiple quotes each with their own separate comment (and optional multi-paragraph comment + general body).
+  const paired = composeQuotedMessage(
+    [
+      { text: 'First point', comment: 'Fix typo here\n\nAnd add type' },
+      { text: 'Second point', comment: 'Persist to disk' },
+    ],
+    '',
+  );
+  assert.equal(paired, '> First point\n\nFix typo here\n\nAnd add type\n\n> Second point\n\nPersist to disk');
+  assert.deepEqual(splitMessageQuotes(paired), {
+    entries: [
+      { quote: 'First point', comment: 'Fix typo here\n\nAnd add type' },
+      { quote: 'Second point', comment: 'Persist to disk' },
+    ],
+    quotes: ['First point', 'Second point'],
+    body: '',
+  });
+
+  const pairedWithGeneral = composeQuotedMessage(
+    [
+      { text: 'First point', comment: 'Comment 1' },
+      { text: 'Second point', comment: 'Comment 2' },
+    ],
+    'Cover both with tests',
+  );
+  assert.equal(
+    pairedWithGeneral,
+    '> First point\n\nComment 1\n\n> Second point\n\nComment 2\n\n---\n\nCover both with tests',
+  );
+  assert.deepEqual(splitMessageQuotes(pairedWithGeneral), {
+    entries: [
+      { quote: 'First point', comment: 'Comment 1' },
+      { quote: 'Second point', comment: 'Comment 2' },
+    ],
+    quotes: ['First point', 'Second point'],
+    body: 'Cover both with tests',
+  });
+
+  // Multiple uncommented quotes + shared general body.
+  const multiShared = composeQuotedMessage([{ text: 'First point' }, { text: 'Second point' }], 'Compare both');
+  assert.equal(multiShared, '> First point\n\n> Second point\n\n---\n\nCompare both');
+  assert.deepEqual(splitMessageQuotes(multiShared), {
+    entries: [
+      { quote: 'First point', comment: '' },
+      { quote: 'Second point', comment: '' },
+    ],
     quotes: ['First point', 'Second point'],
     body: 'Compare both',
   });
 
+  // Mixed: first quote uncommented, second quote commented, no general body.
+  const mixed = composeQuotedMessage(
+    [{ text: 'Context quote' }, { text: 'Target quote', comment: 'Change this' }],
+    '',
+  );
+  assert.deepEqual(splitMessageQuotes(mixed), {
+    entries: [
+      { quote: 'Context quote', comment: '' },
+      { quote: 'Target quote', comment: 'Change this' },
+    ],
+    quotes: ['Context quote', 'Target quote'],
+    body: '',
+  });
+
+  // A `---` inside an earlier quote's comment does not prematurely end quote parsing.
+  const dividerInsideFirst = '> Q1\n\nPart A\n\n---\n\nPart B\n\n> Q2\n\nComment 2';
+  assert.deepEqual(splitMessageQuotes(dividerInsideFirst), {
+    entries: [
+      { quote: 'Q1', comment: 'Part A\n\n---\n\nPart B' },
+      { quote: 'Q2', comment: 'Comment 2' },
+    ],
+    quotes: ['Q1', 'Q2'],
+    body: '',
+  });
+
   const quoteOnly = composeQuotedMessage([{ text: 'Attached with image' }], '');
   assert.deepEqual(splitMessageQuotes(quoteOnly), {
+    entries: [{ quote: 'Attached with image', comment: '' }],
     quotes: ['Attached with image'],
     body: '',
   });
@@ -614,7 +705,7 @@ test('quote normalization, markdown composition, and parsing round-trip cleanly'
     '> без пустой строки\nпродолжение',
     '>   \n\nпустая цитата',
   ]) {
-    assert.deepEqual(splitMessageQuotes(plain), { quotes: [], body: plain }, `must keep plain: ${plain}`);
+    assert.deepEqual(splitMessageQuotes(plain), { entries: [], quotes: [], body: plain }, `must keep plain: ${plain}`);
   }
 
   assert.equal(quotePreviewLine('  line 1\n\n  line 2  ', 10), 'line 1 li…');
@@ -679,6 +770,7 @@ test('draft quote store isolates chats, deduplicates, enforces limit, and preser
     clearDraftQuotes,
     readDraftQuotes,
     removeDraftQuote,
+    updateDraftQuoteComment,
   } = await moduleOf('quotes');
 
   const keyA = 'draft:chat-a';
@@ -695,6 +787,12 @@ test('draft quote store isolates chats, deduplicates, enforces limit, and preser
   assert.equal(addDraftQuote(keyA, '  First excerpt\n').status, 'duplicate');
   assert.equal(readDraftQuotes(keyA).length, 1);
   assert.equal(readDraftQuotes(keyB).length, 0, 'quotes stay isolated per chat');
+
+  updateDraftQuoteComment(keyA, first.quote!.id, 'Comment on first');
+  assert.equal(readDraftQuotes(keyA)[0].comment, 'Comment on first');
+  assert.ok(mem.get(`quotes:${keyA}`)?.includes('Comment on first'), 'per-quote comment persists to storage');
+  updateDraftQuoteComment(keyA, first.quote!.id, '');
+  assert.equal(readDraftQuotes(keyA)[0].comment, undefined);
 
   const snapAfterAdd1 = readDraftQuotes(keyA);
   const snapAfterAdd2 = readDraftQuotes(keyA);

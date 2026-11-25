@@ -31,8 +31,9 @@ export function QueuePanel({
     <div className="queue-panel">
       <div className="queue-head">{running ? 'В очереди — уйдёт после ответа' : 'Очередь приостановлена'}</div>
       {items.map((m) => {
-        const { quotes, body } = m.text ? splitMessageQuotes(m.text) : { quotes: [], body: '' };
-        const mainText = quotes.length ? body : m.text;
+        const { entries, quotes, body } = m.text ? splitMessageQuotes(m.text) : { entries: [], quotes: [], body: '' };
+        const firstComment = entries.find((e) => e.comment)?.comment || '';
+        const mainText = quotes.length ? (body || firstComment) : m.text;
         return (
           <div key={m.uuid} className="queue-item">
             <span className="queue-text">
