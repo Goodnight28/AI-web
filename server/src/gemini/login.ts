@@ -24,7 +24,7 @@ export function registerGeminiAccount(app: FastifyInstance, options: {
     attempt = undefined;
     if (!current) return;
     clearInterval(current.timer);
-    if (current.view.state !== 'success' && current.view.state !== 'failed') current.terminal.kill();
+    if (current.view.state !== 'success' && current.view.state !== 'failed') current.terminal.kill('SIGKILL');
   }
   function owned(req: FastifyRequest) {
     const id = (req.params as { id: string }).id;
