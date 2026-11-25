@@ -477,3 +477,77 @@ test('file preview modes, tabs, width clamping, and heading slugs behave predict
 
   assert.equal(headingSlug('1. Поэтапный roadmap (v2)'), '1-поэтапный-roadmap-v2');
 });
+
+test('live thinking and tool terminal output appear in displayItems and transition cleanly to persisted history', async () => {
+  const { displayItems, parsePartialToolInput, retainStream } = await moduleOf('chatDisplay');
+  const { buildRows } = await moduleOf('chatRows');
+
+  // Claude partial JSON tool input preview while streaming.
+  assert.deepEqual(parsePartialToolInput('{"command":"npm test -- --watch'), { command: 'npm test -- --watch' });
+  assert.deepEqual(parsePartialToolInput('{"file_path":"/tmp/a.ts","old_string":"a\\nb"}'), { file_path: '/tmp/a.ts', old_string: 'a\nb' });
+  assert.equal(parsePartialToolInput('{"com'), undefined);
+
+  // Live thinking + live Bash with ANSI terminal output (Codex / Gemini).
+  const stream = {
+    msgId: 'turn-live',
+    model: 'gemini-2.5-pro',
+    blocks: [
+      { i: 0, itemId: 'turn-live:b0', type: 'thinking', text: 'Analyzing project' },
+      { i: 1, itemId: 'cmd-1', type: 'tool_use', name: 'Bash', input: { command: 'git status' }, status: 'in_progress', text: '\x1b[32mOn branch main\x1b[0m\n' },
+      { i: 2, itemId: 'empty-thought', type: 'thinking', text: '  \n  ' },
+    ],
+  };
+  const liveItems = displayItems([], stream);
+  assert.equal(liveItems.length, 2, 'whitespace-only live thinking creates no row');
+  assert.equal(liveItems[0].streaming, true);
+  assert.deepEqual(liveItems[0].blocks, [{ type: 'thinking', text: 'Analyzing project' }]);
+  assert.equal(liveItems[1].streaming, true);
+  assert.deepEqual(liveItems[1].blocks, [{
+    type: 'tool_use',
+    id: 'cmd-1',
+    name: 'Bash',
+    input: { command: 'git status' },
+    liveOutput: 'On branch main\n',
+    status: 'in_progress',
+  }]);
+  const liveRows = buildRows(liveItems);
+  assert.equal(liveRows.length, 1);
+  assert.equal(liveRows[0].kind, 'group');
+
+  // When thinking persists and Bash continues streaming, the group keeps its exact identity.
+  const persistedThought = { seq: 0, uuid: 'turn-live:b0', itemId: 'turn-live:b0', kind: 'assistant', msgId: 'turn-live', blockIndex: 0, blocks: [{ type: 'thinking', text: 'Analyzing project' }] };
+  const midItems = displayItems([persistedThought], stream);
+  assert.equal(midItems.length, 2);
+  assert.equal(midItems[0].streaming, undefined);
+  assert.equal(midItems[1].streaming, true);
+  const midRows = buildRows(midItems, liveRows);
+  assert.equal(midRows[0].key, liveRows[0].key);
+
+  // When Bash persists too, retainStream releases the stream and the group key remains stable.
+  const persistedBash = { seq: 1, uuid: 'cmd-1', itemId: 'cmd-1', kind: 'assistant', msgId: 'turn-live', blockIndex: 1, blocks: [{ type: 'tool_use', id: 'cmd-1', name: 'Bash', input: { command: 'git status' } }] };
+  assert.ok(retainStream(stream, null, [persistedThought])?.ended, 'unpersisted live tool stays retained briefly');
+  assert.equal(retainStream(stream, null, [persistedThought, persistedBash]), null);
+  const finalRows = buildRows(displayItems([persistedThought, persistedBash], null), midRows);
+  assert.equal(finalRows[0].key, liveRows[0].key);
+
+  // Claude: tool_use with inputJson is not treated as terminal output, and deduplicates by tool_use.id without apiBlockIndex.
+  const claudeStream = {
+    msgId: 'claude-msg',
+    blocks: [
+      { i: 0, type: 'thinking', text: 'Claude thought' },
+      { i: 1, itemId: 'toolu_abc', type: 'tool_use', name: 'Bash', text: '{"command":"ls -la"}', inputJson: true },
+    ],
+  };
+  const claudeLive = displayItems([], claudeStream);
+  assert.equal(claudeLive[1].blocks[0].liveOutput, undefined);
+  assert.deepEqual(claudeLive[1].blocks[0].input, { command: 'ls -la' });
+  const claudeLiveRows = buildRows(claudeLive);
+  const claudeSaved = [
+    { seq: 0, uuid: 'u-think', kind: 'assistant', msgId: 'claude-msg', blocks: [{ type: 'thinking', text: 'Claude thought' }] },
+    { seq: 1, uuid: 'u-tool', kind: 'assistant', msgId: 'claude-msg', blocks: [{ type: 'tool_use', id: 'toolu_abc', name: 'Bash', input: { command: 'ls -la' } }] },
+  ];
+  assert.equal(displayItems(claudeSaved, claudeStream).length, 2, 'no duplicate Claude thinking or tool_use after persistence');
+  assert.equal(retainStream(claudeStream, null, claudeSaved), null);
+  const claudeSavedRows = buildRows(displayItems(claudeSaved, null), claudeLiveRows);
+  assert.equal(claudeSavedRows[0].key, claudeLiveRows[0].key, 'Claude group stays expanded after stream clears');
+});

@@ -15,16 +15,16 @@ export function Markdown({ text, className = '' }: { text: string; className?: s
   return <div className={`md ${className}`} onClick={handleMarkdownClick}><MarkdownContent text={text} /></div>;
 }
 
-function Thinking({ text }: { text: string }) {
-  const [open, setOpen] = useState(false);
+function Thinking({ text, streaming }: { text: string; streaming?: boolean }) {
+  const [open, setOpen] = useState(Boolean(streaming));
   if (!text.trim()) return null;
   return (
-    <div className={`thinking${open ? ' open' : ''}`}>
+    <div className={`thinking${open ? ' open' : ''}${streaming ? ' live' : ''}`}>
       <button className="thinking-head" onClick={() => setOpen(!open)} aria-expanded={open}>
         <IconChevron size={12} className="chev" />
-        <IconBrain size={14} /> Размышления
+        {streaming ? <span className="spinner small" /> : <IconBrain size={14} />} {streaming ? 'Размышляет' : 'Размышления'}
       </button>
-      {open && <Markdown text={text} className="thinking-body" />}
+      {open && (streaming ? <StreamText text={text} className="thinking-body" /> : <Markdown text={text} className="thinking-body" />)}
     </div>
   );
 }
@@ -170,7 +170,7 @@ export const MessageRow = memo(function MessageRow({ item, prevKind, sessionId, 
                 <Markdown key={k} text={b.text || ''} />
               );
             }
-            if (b.type === 'thinking') return <Thinking key={k} text={b.text || ''} />;
+            if (b.type === 'thinking') return <Thinking key={k} text={b.text || ''} streaming={item.streaming} />;
             if (b.type === 'image') return <GeneratedImage key={b.id || k} result={b.id ? results.get(b.id) : undefined} sessionId={sessionId} running={running} apiBase={base} />;
             if (b.type === 'tool_use') {
               return (
@@ -182,6 +182,7 @@ export const MessageRow = memo(function MessageRow({ item, prevKind, sessionId, 
                   itemUuid={item.uuid}
                   cwd={cwd}
                   running={running}
+                  streaming={item.streaming}
                   apiBase={base}
                 />
               );
