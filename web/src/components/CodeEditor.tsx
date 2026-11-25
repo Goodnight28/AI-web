@@ -24,8 +24,11 @@ import { tags as t } from '@lezer/highlight';
 
 export interface Reveal {
   line?: number;
+  endLine?: number;
   /** text to find and highlight (an edit's new text) */
   find?: string;
+  /** bump to re-trigger scroll/highlight when the same target is clicked again */
+  key?: number;
 }
 
 export interface EditorHandle {
@@ -142,9 +145,10 @@ function reveal(view: EditorView, r: Reveal) {
     to = from + r.find.length;
   }
   if (from < 0 && r.line) {
-    const l = doc.line(Math.min(Math.max(1, r.line), doc.lines));
-    from = l.from;
-    to = l.to;
+    const startNum = Math.min(Math.max(1, r.line), doc.lines);
+    const endNum = r.endLine ? Math.min(Math.max(startNum, r.endLine), doc.lines) : startNum;
+    from = doc.line(startNum).from;
+    to = doc.line(endNum).to;
   }
   if (from < 0) return;
   view.dispatch({
@@ -157,27 +161,30 @@ interface Props {
   path: string;
   text: string;
   readOnly: boolean;
+  /** false disables contenteditable (prevents on-screen keyboard on touch devices in read-only previews) */
+  editable?: boolean;
   wrap: boolean;
   reveal?: Reveal;
   hidden?: boolean;
-  onDirty: (dirty: boolean) => void;
-  onSave: () => void;
+  onDirty?: (dirty: boolean) => void;
+  onSave?: () => void;
 }
 
-export const CodeEditor = forwardRef<EditorHandle, Props>(function CodeEditor({ path, text, readOnly, wrap, reveal: rev, hidden, onDirty, onSave }, ref) {
+export const CodeEditor = forwardRef<EditorHandle, Props>(function CodeEditor({ path, text, readOnly, editable = true, wrap, reveal: rev, hidden, onDirty, onSave }, ref) {
   const host = useRef<HTMLDivElement>(null);
   const view = useRef<EditorView | null>(null);
   const saved = useRef<Text | null>(null);
   const dirty = useRef(false);
+  const mounted = useRef(false);
   const cb = useRef({ onDirty, onSave });
   cb.current = { onDirty, onSave };
-  const parts = useMemo(() => ({ lang: new Compartment(), wrap: new Compartment(), ro: new Compartment() }), []);
+  const parts = useMemo(() => ({ lang: new Compartment(), wrap: new Compartment(), ro: new Compartment(), ed: new Compartment() }), []);
 
   const checkDirty = (doc: Text) => {
     const d = !!saved.current && !doc.eq(saved.current);
     if (d !== dirty.current) {
       dirty.current = d;
-      cb.current.onDirty(d);
+      cb.current.onDirty?.(d);
     }
   };
 
@@ -206,7 +213,7 @@ export const CodeEditor = forwardRef<EditorHandle, Props>(function CodeEditor({ 
         search({ top: true }),
         scrollPastEnd(),
         keymap.of([
-          { key: 'Mod-s', preventDefault: true, run: () => (cb.current.onSave(), true) },
+          { key: 'Mod-s', preventDefault: true, run: () => (cb.current.onSave?.(), true) },
           ...closeBracketsKeymap,
           ...defaultKeymap,
           ...searchKeymap,
@@ -216,6 +223,7 @@ export const CodeEditor = forwardRef<EditorHandle, Props>(function CodeEditor({ 
         parts.lang.of([]),
         parts.wrap.of(wrap ? EditorView.lineWrapping : []),
         parts.ro.of(EditorState.readOnly.of(readOnly)),
+        parts.ed.of(EditorView.editable.of(editable)),
         EditorView.contentAttributes.of({ autocapitalize: 'off', autocorrect: 'off', spellcheck: 'false' }),
         EditorView.updateListener.of((u) => u.docChanged && checkDirty(u.state.doc)),
         theme,
@@ -226,6 +234,7 @@ export const CodeEditor = forwardRef<EditorHandle, Props>(function CodeEditor({ 
     const v = new EditorView({ state, parent: host.current! });
     view.current = v;
     saved.current = state.doc;
+    mounted.current = false;
     const lang = LanguageDescription.matchFilename(languages, path.split('/').pop() || '');
     lang
       ?.load()
@@ -245,6 +254,20 @@ export const CodeEditor = forwardRef<EditorHandle, Props>(function CodeEditor({ 
   useEffect(() => {
     view.current?.dispatch({ effects: parts.ro.reconfigure(EditorState.readOnly.of(readOnly)) });
   }, [readOnly, parts]);
+
+  useEffect(() => {
+    view.current?.dispatch({ effects: parts.ed.reconfigure(EditorView.editable.of(editable)) });
+  }, [editable, parts]);
+
+  useEffect(() => {
+    if (!mounted.current) {
+      mounted.current = true;
+      return;
+    }
+    if (view.current && rev && (rev.line || rev.find)) {
+      reveal(view.current, rev);
+    }
+  }, [rev?.line, rev?.endLine, rev?.find, rev?.key]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useImperativeHandle(
     ref,

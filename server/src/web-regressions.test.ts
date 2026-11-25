@@ -332,3 +332,119 @@ test('a persisted send cannot reappear as pending after more than 100 newer hist
   assert.equal(isPersisted({ ...pending, text: 'hello', at: at + 60000 }, [{ ...command, command: undefined, text: 'hello' }, ...later]), false, 'an old identical prompt does not acknowledge a new send');
   assert.equal(isPersisted(pending, later), false, 'unseen sends still remain visible');
 });
+
+test('file:// and local markdown hrefs decode paths, fragments, and reject unsafe schemes', async () => {
+  const { extractFileHref } = await moduleOf('filePreview');
+  assert.deepEqual(extractFileHref('file:///var/lib/ai-web/Projects/app/architecture_plan.md'), {
+    path: '/var/lib/ai-web/Projects/app/architecture_plan.md',
+    isFileUri: true,
+  });
+  assert.deepEqual(extractFileHref('file:///var/lib/ai-web/My%20Docs/plan%20(v2).md#L10-L20'), {
+    path: '/var/lib/ai-web/My Docs/plan (v2).md#L10-L20',
+    isFileUri: true,
+  });
+  assert.deepEqual(extractFileHref('file://localhost/opt/ai-web/app/README.md#roadmap'), {
+    path: '/opt/ai-web/app/README.md#roadmap',
+    isFileUri: true,
+  });
+  assert.deepEqual(extractFileHref('file:/tmp/c%23_notes.md?v=1#L5'), {
+    path: '/tmp/c#_notes.md#L5',
+    isFileUri: true,
+  });
+  assert.deepEqual(extractFileHref('file:///tmp/%D0%BF%D0%BB%D0%B0%D0%BD.md'), {
+    path: '/tmp/план.md',
+    isFileUri: true,
+  });
+  assert.deepEqual(extractFileHref('architecture_plan.md'), { path: 'architecture_plan.md', isFileUri: false });
+  assert.deepEqual(extractFileHref('./src/index.ts#L42'), { path: './src/index.ts#L42', isFileUri: false });
+  assert.deepEqual(extractFileHref('README.md:42'), { path: 'README.md:42', isFileUri: false });
+  assert.deepEqual(extractFileHref('app.ts:10-20'), { path: 'app.ts:10-20', isFileUri: false });
+  assert.deepEqual(extractFileHref('~/notes.md'), { path: '~/notes.md', isFileUri: false });
+
+  for (const rejected of [
+    '',
+    '#heading',
+    '//evil.example/file.md',
+    'https://github.com/Goodnight28/AI-web',
+    'http://127.0.0.1:8787/',
+    'mailto:user@example.com',
+    'javascript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'conversation://a4936c93-3a64-4b48-ad62-85d782bd40e7',
+  ]) {
+    assert.equal(extractFileHref(rejected), null, `must reject ${rejected}`);
+  }
+});
+
+test('path ref parsing handles line ranges, columns, heading anchors, spaces, and strict inline code', async () => {
+  const { parsePathRef, resolvePath } = await moduleOf('filePreview');
+  assert.deepEqual(parsePathRef('/var/lib/ai-web/My Docs/plan (v2).md#L10-L25', { explicit: true }), {
+    path: '/var/lib/ai-web/My Docs/plan (v2).md',
+    line: 10,
+    endLine: 25,
+  });
+  assert.deepEqual(parsePathRef('src/index.ts:42:7'), { path: 'src/index.ts', line: 42 });
+  assert.deepEqual(parsePathRef('src/index.ts:42-55'), { path: 'src/index.ts', line: 42, endLine: 55 });
+  assert.deepEqual(parsePathRef('architecture_plan.md#поэтапный-roadmap', { explicit: true }), {
+    path: 'architecture_plan.md',
+    hash: 'поэтапный-roadmap',
+  });
+  assert.deepEqual(parsePathRef('Makefile', { explicit: true }), { path: 'Makefile' });
+  assert.equal(parsePathRef('hello'), null, 'bare words in inline code are not paths');
+  assert.equal(parsePathRef('a b.md'), null, 'inline code with spaces is not auto-linked');
+  assert.equal(parsePathRef('--flag.ts'), null);
+  assert.equal(resolvePath('/opt/ai-web/app/README.md', null, undefined), '/opt/ai-web/app/README.md');
+  assert.equal(resolvePath('architecture_plan.md', null, undefined), null);
+  assert.equal(resolvePath('architecture_plan.md', '/var/lib/ai-web/Projects/demo', undefined), '/var/lib/ai-web/Projects/demo/architecture_plan.md');
+  assert.equal(resolvePath('~/plan.md', null, '/var/lib/ai-web'), '/var/lib/ai-web/plan.md');
+});
+
+test('file preview modes, tabs, width clamping, and heading slugs behave predictably', async () => {
+  const {
+    EMPTY_PREVIEW,
+    clampPreviewWidth,
+    closePreviewTab,
+    defaultPreviewMode,
+    headingSlug,
+    openPreviewTab,
+    previewKindFor,
+  } = await moduleOf('filePreview');
+
+  assert.equal(previewKindFor('/tmp/architecture_plan.md', true), 'md');
+  assert.equal(previewKindFor('/tmp/README.MARKDOWN', true), 'md');
+  assert.equal(previewKindFor('/tmp/diagram.svg', true), 'svg');
+  assert.equal(previewKindFor('/tmp/index.ts', true), null);
+  assert.equal(previewKindFor('/tmp/architecture_plan.md', false), null);
+
+  assert.equal(defaultPreviewMode('/tmp/architecture_plan.md', true), 'preview');
+  assert.equal(defaultPreviewMode('/tmp/architecture_plan.md', true, { line: 12 }), 'code');
+  assert.equal(defaultPreviewMode('/tmp/architecture_plan.md', true, { find: 'roadmap' }), 'code');
+  assert.equal(defaultPreviewMode('/tmp/index.ts', true), 'code');
+
+  let state = openPreviewTab(EMPTY_PREVIEW, '/a/plan.md');
+  assert.equal(state.active, '/a/plan.md');
+  assert.equal(state.tabs.length, 1);
+
+  state = openPreviewTab(state, '/a/index.ts', { line: 10, endLine: 20 });
+  assert.equal(state.active, '/a/index.ts');
+  assert.equal(state.tabs.length, 2);
+
+  state = openPreviewTab(state, '/a/index.ts', { line: 85 });
+  assert.equal(state.tabs.length, 2, 'reopening the same file updates its tab in place');
+  assert.equal(state.tabs[1].line, 85);
+  assert.equal(state.tabs[1].endLine, undefined);
+  assert.equal(state.tabs[1].rev, 2);
+
+  state = closePreviewTab(state, '/a/index.ts');
+  assert.equal(state.active, '/a/plan.md');
+  assert.equal(state.tabs.length, 1);
+
+  state = closePreviewTab(state, '/a/plan.md');
+  assert.deepEqual(state, EMPTY_PREVIEW);
+
+  assert.equal(clampPreviewWidth(200, 1200), 320);
+  assert.equal(clampPreviewWidth(1100, 1200), 860);
+  assert.equal(clampPreviewWidth(520, 1200), 520);
+
+  assert.equal(headingSlug('1. Поэтапный roadmap (v2)'), '1-поэтапный-roadmap-v2');
+});

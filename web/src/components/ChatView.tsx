@@ -1,4 +1,4 @@
-import { forwardRef, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, forwardRef, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 import { api, ApiError } from '../lib/api';
 import { encodeAttachments } from '../lib/attachments';
@@ -12,6 +12,7 @@ import { buildRows, firstRowIndex, type ChatRow } from '../lib/chatRows';
 import { EngineContext, effortLevelsFor } from '../lib/engine';
 import { chatEngine, ENGINE_NAMES, engineData, uuid as makeUuid } from '../lib/format';
 import { useFileLinks } from '../lib/files';
+import { useChatFilePreview } from '../lib/useFilePreview';
 import type {
   ChatFile,
   ClientItem,
@@ -40,6 +41,13 @@ import { IconDown, IconTerminal } from './icons';
 
 const BASE = 10_000_000;
 const PAGE = 80;
+
+const FilePreviewPanel = lazy(() =>
+  import('./FilePreviewPanel').catch((err) => {
+    location.reload();
+    throw err;
+  }),
+);
 
 interface ChatData {
   items: ClientItem[];
@@ -928,6 +936,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   const cwd = session?.cwd || runner?.cwd || null;
   const [body, setBody] = useState<HTMLDivElement | null>(null);
   useFileLinks(body, cwd);
+  const preview = useChatFilePreview(id);
   const lastItem = visibleItems[visibleItems.length - 1];
 
   // The single "working" indicator: what is happening right now.
@@ -985,7 +994,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   }
 
   return (
-    <div className="chat-layout">
+    <div className={`chat-layout${preview.active ? ' has-file-preview' : ''}`}>
     <div className="chat">
       <ChatHeader id={id} onMenu={onMenu} session={session} onArchive={archive} onRename={rename} runner={runner} />
       <EngineContext.Provider value={engine}>
@@ -1123,7 +1132,26 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         }
       />
     </div>
-    <SubagentsPanel key={id} parentId={id} engine={engine} />
+    {preview.active && (
+      <Suspense
+        fallback={
+          <aside className="file-preview-panel" aria-label="Загрузка предпросмотра">
+            <div className="file-preview-state" role="status"><span className="spinner" /> Загрузка…</div>
+          </aside>
+        }
+      >
+        <FilePreviewPanel
+          tabs={preview.tabs}
+          active={preview.active}
+          cwd={cwd}
+          onSelect={preview.select}
+          onCloseTab={preview.closeTab}
+          onClose={preview.close}
+          onOpenPath={preview.open}
+        />
+      </Suspense>
+    )}
+    <SubagentsPanel key={id} parentId={id} engine={engine} cwd={cwd} />
     </div>
   );
 }
