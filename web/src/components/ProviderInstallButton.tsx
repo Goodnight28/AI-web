@@ -2,9 +2,9 @@ import { useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 
 type Install = { state: 'idle' | 'installing' | 'installed' | 'failed'; error?: string };
-const PATH = '/api/codex/install';
 
-export function CodexInstallButton({ onInstalled }: { onInstalled: (openLogin: boolean) => void }) {
+export function ProviderInstallButton({ provider, onInstalled }: { provider: 'Codex' | 'Gemini'; onInstalled: (openLogin: boolean) => void }) {
+  const path = `/api/${provider.toLowerCase()}/install`;
   const [status, setStatus] = useState<Install>();
   const [posting, setPosting] = useState(false);
   const connect = useRef(false);
@@ -17,7 +17,7 @@ export function CodexInstallButton({ onInstalled }: { onInstalled: (openLogin: b
     let timer: ReturnType<typeof setTimeout>;
     async function check() {
       try {
-        const next = await api.get<Install>(PATH);
+        const next = await api.get<Install>(path);
         if (!active) return;
         if (next.state === 'installing') {
           connect.current = true;
@@ -31,13 +31,13 @@ export function CodexInstallButton({ onInstalled }: { onInstalled: (openLogin: b
     }
     void check();
     return () => { active = false; clearTimeout(timer); };
-  }, [checking, onInstalled]);
+  }, [checking, onInstalled, path]);
 
   async function install() {
     connect.current = true;
     setPosting(true);
     try {
-      const next = await api.post<Install>(PATH);
+      const next = await api.post<Install>(path);
       if (next.state === 'installed') onInstalled(true);
       else setStatus(next);
     } catch (error) { setStatus({ state: 'failed', error: (error as Error).message }); }
@@ -46,9 +46,9 @@ export function CodexInstallButton({ onInstalled }: { onInstalled: (openLogin: b
 
   return <>
     <button className="btn btn-primary settings-account-login" disabled={!status || posting || installing} onClick={() => void install()}>
-      {installing ? 'Устанавливаем Codex…' : 'Подключить Codex'}
+      {installing ? `Устанавливаем ${provider}…` : `Подключить ${provider}`}
     </button>
-    {installing && <p className="footnote" role="status">После установки откроется вход в ChatGPT.</p>}
+    {installing && <p className="footnote" role="status">После установки {provider === 'Gemini' ? 'можно будет войти через Google.' : 'откроется вход в ChatGPT.'}</p>}
     {status?.error && <p className="settings-account-error" role="alert">{status.error}</p>}
   </>;
 }

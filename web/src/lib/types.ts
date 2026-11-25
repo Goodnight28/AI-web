@@ -191,6 +191,7 @@ export interface RunnerState {
   queued?: InflightMessage[];
   settings: SessionSettings;
   model?: string;
+  context?: { used: number; size: number };
   subagents?: SubagentInfo[];
   pending: PendingRequest[];
   compacting: boolean;

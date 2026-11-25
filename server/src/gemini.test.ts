@@ -45,6 +45,7 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   if (id === 'permission') complete(request.result.outcome.optionId === 'no' ? 'Denied' : 'Allowed');
 });
 function complete(text) {
+  send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update', used: resumed ? 9506 : 4800, size: 1048576 } } });
   send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
   result(prompt, { stopReason: 'end_turn' });
 }
@@ -63,7 +64,7 @@ function complete(text) {
           if (event.type === 'turn_end') {
             clearTimeout(deadline);
             queueMicrotask(() => runner.close());
-            resolve(event.text);
+            resolve({ text: event.text, context: runner.state.context });
           }
         },
       });
@@ -71,10 +72,13 @@ function complete(text) {
       runner.send(text);
     });
   }
-  assert.equal(await turn('first'), 'Denied');
-  assert.equal(await turn('second'), 'Resumed');
+  assert.deepEqual(await turn('first'), { text: 'Denied', context: { used: 4800, size: 1048576 } });
+  assert.deepEqual(await turn('second'), { text: 'Resumed', context: { used: 9506, size: 1048576 } });
   const index = await new IndexCache().get(geminiHistory.file(id)!);
   const history = await index.window({ tail: 10 });
   assert.deepEqual(history.items.map((entry) => entry.kind), ['user', 'assistant', 'user', 'assistant']);
   assert.equal(geminiHistory.find(id)?.nativeId, 'native-acp-session');
+  assert.equal(geminiHistory.list()[0].contextTokens, 9506);
+  assert.equal(geminiHistory.list()[0].contextWindow, 1048576);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(cwd, 'state.json'), 'utf8')).geminiChats[id].context, { used: 9506, size: 1048576 });
 });

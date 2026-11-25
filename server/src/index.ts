@@ -31,7 +31,8 @@ import { ArchiveCleanup } from './codex/archive-cleanup.ts';
 import { CAPACITY_CONTINUE, savedCapacityTurnId } from './codex/capacity.ts';
 import { CodexCatalog } from './codex/catalog.ts';
 import { CodexHost } from './codex/host.ts';
-import { registerCodexInstallRoutes } from './codex/install.ts';
+import { registerProviderInstallRoutes } from './provider-install.ts';
+import { CODEX_VERSION } from './codex/version.ts';
 import { codexConfigArgs, codexThreadConfig, projectSkillRoot, syncCodexEnv } from './codex/env-sync.ts';
 import { CodexAccount } from './codex/account.ts';
 import { CodexTitles } from './codex/titles.ts';
@@ -39,7 +40,7 @@ import { buildListItems, diffItems, engineFor, type ListItem } from './sessionli
 import type { Engine } from './engine.ts';
 import type { AppServer } from './codex/appserver.ts';
 import { ChatBot, type SendResult } from './chatbot.ts';
-import { CLAUDE_DIR, CLAUDE_JSON, CODEX_HOME_DIR, CONTROL_SOCKET, WEB_DIST, cachedFile, ensureDirs, loadConfig, type Config } from './config.ts';
+import { CLAUDE_DIR, CLAUDE_JSON, CODEX_HOME_DIR, CONTROL_SOCKET, DEFAULT_CONFIG, WEB_DIST, cachedFile, ensureDirs, loadConfig, type Config } from './config.ts';
 import { RunnerManager, probe, probeUsage, type PermissionDecision } from './runner.ts';
 import { state, type EffortLevel, type PermissionMode, type ScheduledTask, type SessionSettings, type SidebarOrder } from './state.ts';
 import { Telegram, escapeHtml } from './telegram.ts';
@@ -802,7 +803,12 @@ async function codexBootstrap() {
 // Prior process is gone (systemd KillMode=control-group); discard crash leftovers.
 fs.rmSync(path.join(LOGIN_BROWSER_DIR, 'sessions'), { recursive: true, force: true });
 const claudeLogin = new ClaudeLogin(() => claudeExecutable(config.claudePath) ?? config.claudePath);
-const stopCodexInstall = registerCodexInstallRoutes(app, () => config.codexPath);
+const stopCodexInstall = registerProviderInstallRoutes(app, {
+  name: 'Codex', binary: () => config.codexPath, defaultPath: DEFAULT_CONFIG.codexPath, versionOutput: `codex-cli ${CODEX_VERSION}`,
+});
+const stopGeminiInstall = registerProviderInstallRoutes(app, {
+  name: 'Gemini', binary: () => config.geminiPath, defaultPath: DEFAULT_CONFIG.geminiPath,
+});
 const loginBrowser = new LoginBrowser({
   createRuntime: (size) => createBrowserRuntime(size),
   providers: {
@@ -2027,6 +2033,7 @@ console.log(`claude-web listening on http://${config.host}:${config.port}`);
 
 function shutdown() {
   stopCodexInstall();
+  stopGeminiInstall();
   stopGeminiLogin();
   const browsersClosed = [loginBrowser.stop(), workBrowser.stop(), agentBrowser.stop()];
   codexTitles.stop();

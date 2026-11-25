@@ -387,15 +387,16 @@ export function ContextMeter({
       setContextSaving(false);
     }
   }
-  // Codex without a window from the server: no share to show, only the token count
-  const unknownMax = engine === 'codex' && !window;
+  // Codex and Gemini report the effective window for the session.
+  const unknownMax = engine !== 'claude' && !window;
   const max = window || contextWindow(model);
   const pct = tokens && !unknownMax ? Math.min(1, tokens / max) : 0;
   const level = contextLevel(tokens, unknownMax ? undefined : max, engine === 'codex' ? modelInfo?.defaultContextWindow : undefined);
   const R = 9;
   const C = 2 * Math.PI * R;
   const left = cacheExpiresAt ? cacheExpiresAt - now : 0;
-  const cacheState = engine === 'codex' ? 'none' : running ? 'active' : !cacheExpiresAt ? 'none' : left > 0 ? 'alive' : 'expired';
+  const cacheState = engine !== 'claude' ? 'none' : running ? 'active' : !cacheExpiresAt ? 'none' : left > 0 ? 'alive' : 'expired';
+  const meterLabel = engine === 'gemini' ? 'Контекст' : 'Контекст и кеш';
   const compactReason = compactDisabledReason({ hasHistory: hasHistory && Boolean(onCompact), running, compacting: compacting || compressing });
 
   async function compress() {
@@ -408,7 +409,7 @@ export function ContextMeter({
 
   return (
     <div className="picker context-picker" ref={ref}>
-      <button className={`ctx-meter ${level}`} onClick={() => setOpen(!open)} aria-expanded={open} aria-label="Контекст и кеш">
+      <button className={`ctx-meter ${level}`} onClick={() => setOpen(!open)} aria-expanded={open} aria-label={meterLabel}>
         {cacheState === 'alive' && <span className="cache-left">{fmtLeft(left)}</span>}
         {cacheState === 'expired' && <IconSnowflake size={14} className="ctx-snowflake" />}
         <span className="ctx-indicator">
@@ -419,7 +420,7 @@ export function ContextMeter({
         </span>
       </button>
       {open && (
-        <div className="popover popover-right ctx-pop" ref={popRef} role="dialog" aria-label="Контекст и кеш">
+        <div className="popover popover-right ctx-pop" ref={popRef} role="dialog" aria-label={meterLabel}>
             <div className="ctx-pop-row">
               <div className={engine === 'codex' ? 'ctx-pop-head' : undefined}>
                 <div className="ctx-pop-label">Контекст{estimate ? ' (оценка после сжатия)' : ''}</div>
@@ -436,6 +437,7 @@ export function ContextMeter({
               </div>
               <div className="ctx-pop-value">{tokens !== undefined ? <>{estimate ? '≈ ' : ''}{unknownMax ? `${compact(tokens)} токенов` : `${compact(tokens)} из ${compact(max)} · ${Math.round(pct * 100)}%`}</> : 'Ещё нет данных'}</div>
               {tokens !== undefined && !unknownMax && <div className="ctx-bar"><div className={level} style={{ width: `${pct * 100}%` }} /></div>}
+              {engine === 'gemini' && tokens !== undefined && !unknownMax && <div className="popover-note">Осталось {compact(Math.max(0, max - tokens))} токенов</div>}
               {engine === 'codex' && contextError && <div className="popover-note" role="alert">{contextError}</div>}
             </div>
           {engine === 'claude' && (cacheState === 'expired' ? <div className="ctx-cache-expired">

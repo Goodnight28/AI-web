@@ -4,14 +4,23 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import type { FastifyInstance } from 'fastify';
-import { DATA_DIR, DEFAULT_CONFIG } from '../config.ts';
-import { CODEX_VERSION } from './version.ts';
+import { DATA_DIR } from './config.ts';
 
 type InstallStatus = { state: 'idle' | 'installing' | 'installed' | 'failed'; error?: string };
 const findVersion = promisify(execFile);
-const SCRIPT = path.resolve(import.meta.dirname, '../../../deploy/install-codex.sh');
+const DEPLOY_DIR = path.resolve(import.meta.dirname, '../../deploy');
 
-export function registerCodexInstallRoutes(app: FastifyInstance, binary: () => string, script = SCRIPT) {
+interface ProviderInstall {
+  name: 'Codex' | 'Gemini';
+  binary: () => string;
+  defaultPath: string;
+  versionOutput?: string;
+}
+
+export function registerProviderInstallRoutes(app: FastifyInstance, { name, binary, defaultPath, versionOutput }: ProviderInstall) {
+  const provider = name.toLowerCase();
+  const endpoint = `/api/${provider}/install`;
+  const script = path.join(DEPLOY_DIR, `install-${provider}.sh`);
   let child: ChildProcess | undefined;
   let failure: string | undefined;
   let stopped = false;
@@ -32,13 +41,13 @@ export function registerCodexInstallRoutes(app: FastifyInstance, binary: () => s
     try { process.kill(-proc.pid, signal); } catch { /* Already exited. */ }
   }
 
-  app.get('/api/codex/install', async () => status());
-  app.post('/api/codex/install', async (_req, reply) => {
+  app.get(endpoint, async () => status());
+  app.post(endpoint, async (_req, reply) => {
     if (child) return reply.code(202).send(status());
     if (installed()) { failure = undefined; return status(); }
-    if (stopped || process.platform !== 'linux') return reply.code(503).send({ error: 'Веб-установка Codex доступна на Linux' });
-    if (path.resolve(binary()) !== DEFAULT_CONFIG.codexPath) {
-      return reply.code(409).send({ error: 'В конфигурации указан отдельный путь Codex. Веб-установка использует стандартный путь.' });
+    if (stopped || process.platform !== 'linux') return reply.code(503).send({ error: `Веб-установка ${name} доступна на Linux` });
+    if (path.resolve(binary()) !== defaultPath) {
+      return reply.code(409).send({ error: `В конфигурации указан отдельный путь ${name}. Веб-установка использует стандартный путь.` });
     }
 
     failure = undefined;
@@ -47,13 +56,13 @@ export function registerCodexInstallRoutes(app: FastifyInstance, binary: () => s
       detached: true, stdio: 'ignore',
     });
     const deadline = setTimeout(() => {
-      failure = 'Установка Codex заняла слишком много времени. Попробуйте ещё раз.';
+      failure = `Установка ${name} заняла слишком много времени. Попробуйте ещё раз.`;
       terminate(installer, 'SIGKILL');
     }, 4 * 60_000).unref();
     installer.once('error', () => {
       clearTimeout(deadline);
       child = undefined;
-      failure = 'Не удалось запустить установку Codex.';
+      failure = `Не удалось запустить установку ${name}.`;
     });
     installer.once('exit', (code) => {
       clearTimeout(deadline);
@@ -61,8 +70,8 @@ export function registerCodexInstallRoutes(app: FastifyInstance, binary: () => s
         try {
           if (code !== 0) throw new Error('Install failed');
           const { stdout } = await findVersion(binary(), ['--version'], { timeout: 5000 });
-          if (stdout.trim() !== `codex-cli ${CODEX_VERSION}`) throw new Error('Unexpected version');
-        } catch { failure ??= 'Не удалось установить Codex. Попробуйте ещё раз.'; }
+          if (!stdout.trim() || (versionOutput && stdout.trim() !== versionOutput)) throw new Error('Unexpected version');
+        } catch { failure ??= `Не удалось установить ${name}. Попробуйте ещё раз.`; }
         finally { child = undefined; }
       })();
     });

@@ -6,7 +6,7 @@ import { toast } from '../lib/toast';
 import { IconClaude, IconOpenAI, IconLogout, IconMenu, IconMoon, IconSun, IconChevron } from './icons';
 import { LoginBrowser, type LoginProvider } from './LoginBrowser';
 import { GeminiAccount } from './GeminiAccount';
-import { CodexInstallButton } from './CodexInstallButton';
+import { ProviderInstallButton } from './ProviderInstallButton';
 interface WebSession { id: string; ip: string; device: string; createdAt: number; lastSeenAt: number; current: boolean }
 interface Account { installed: boolean; loggedIn: boolean; plan?: string }
 
@@ -105,7 +105,7 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
               {account?.loggedIn && <details className="settings-account-menu"><summary aria-label={`Действия аккаунта ${name}`}>•••</summary><div><button onClick={(e) => { e.currentTarget.closest('details')!.open = false; setLoginProvider(provider); }}>Сменить аккаунт</button><button onClick={(e) => { e.currentTarget.closest('details')!.open = false; setConfirmOut(provider); }}>Выйти из {name}</button></div></details>}
             </div>
             {account && !account.loggedIn && account.installed && <button className="btn btn-primary settings-account-login" disabled={busy} onClick={() => setLoginProvider(provider)}>Войти в {name}</button>}
-            {provider === 'codex' && account && !account.installed && <CodexInstallButton onInstalled={codexInstalled} />}
+            {provider === 'codex' && account && !account.installed && <ProviderInstallButton provider="Codex" onInstalled={codexInstalled} />}
             {error && <div className="settings-account-error"><span>{error}</span><button className="link-btn" onClick={() => void refreshAccounts()}>Повторить</button></div>}
             {confirmOut === provider && <div className="settings-account-confirm"><span>Выйти из {name}?</span><button className="btn btn-small btn-danger" disabled={busy} onClick={() => void disconnect(provider)}>Выйти</button><button className="btn btn-small" onClick={() => setConfirmOut(null)}>Отмена</button></div>}
           </div>;

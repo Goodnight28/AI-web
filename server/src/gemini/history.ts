@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DATA_DIR } from '../config.ts';
-import { state } from '../state.ts';
+import { state, type GeminiContext } from '../state.ts';
 import { oneLine, type SessionSummary } from '../transcripts.ts';
 
 const DIRECTORY = path.join(DATA_DIR, 'gemini-chats');
@@ -16,6 +16,7 @@ export const geminiHistory = {
       id, engine: 'gemini', cwd: chat.cwd, projectDir: chat.cwd, title: chat.title || chat.firstPrompt || 'Чат Gemini',
       firstPrompt: chat.firstPrompt, lastPrompt: chat.lastPrompt, prompts: chat.prompts, createdAt: chat.createdAt, updatedAt: chat.updatedAt,
       titleSource: chat.title ? 'custom' : chat.firstPrompt ? 'prompt' : 'none',
+      contextTokens: chat.context?.used, contextWindow: chat.context?.size,
       cost: 0, tokens: { cost: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, size: 0,
     }));
   },
@@ -39,6 +40,12 @@ export const geminiHistory = {
     if (!chat) throw new Error('Чат Gemini не найден');
     chat.nativeId = nativeId;
     state.saveNow();
+  },
+  setContext(id: string, context: GeminiContext) {
+    const chat = find(id);
+    if (!chat) return;
+    chat.context = context;
+    state.save();
   },
   rename(id: string, title: string) {
     const chat = find(id);
