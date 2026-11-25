@@ -2,6 +2,7 @@ import { memo, useContext, useState } from 'react';
 import { copyWithToast, handleMarkdownClick } from '../lib/markdown';
 import { compact, ENGINE_NAMES, fmtTime, modelLabel } from '../lib/format';
 import { EngineContext } from '../lib/engine';
+import { splitMessageQuotes } from '../lib/quotes';
 import type { ClientItem, ToolResult } from '../lib/types';
 import { CapacityBanner } from './CapacityBanner';
 import { IconBrain, IconChevron, IconCopy, IconSparkle } from './icons';
@@ -56,6 +57,36 @@ function LongText({ text, initiallyOpen }: { text: string; initiallyOpen?: boole
     <>
       <div className="user-text clamp">{text}</div>
       <button className="link-btn" onClick={() => setOpen(true)}>Показать полностью</button>
+    </>
+  );
+}
+
+function UserQuoteBlock({ text, initiallyOpen }: { text: string; initiallyOpen?: boolean }) {
+  const [open, setOpen] = useState(Boolean(initiallyOpen));
+  const long = text.length > 260 || text.split('\n').length > 4;
+  return (
+    <blockquote className="user-quote">
+      <div className={`user-quote-text${long && !open ? ' clamp' : ''}`}>{text}</div>
+      {long && (
+        <button type="button" className="link-btn user-quote-toggle" onClick={() => setOpen((v) => !v)}>
+          {open ? 'Свернуть' : 'Показать полностью'}
+        </button>
+      )}
+    </blockquote>
+  );
+}
+
+export function UserMessageText({ text, initiallyOpen }: { text: string; initiallyOpen?: boolean }) {
+  const { quotes, body } = splitMessageQuotes(text);
+  if (!quotes.length) return <LongText text={text} initiallyOpen={initiallyOpen} />;
+  return (
+    <>
+      <div className="user-quotes">
+        {quotes.map((quote, idx) => (
+          <UserQuoteBlock key={idx} text={quote} initiallyOpen={initiallyOpen} />
+        ))}
+      </div>
+      {body ? <LongText text={body} initiallyOpen={initiallyOpen} /> : null}
     </>
   );
 }
@@ -126,7 +157,7 @@ export const MessageRow = memo(function MessageRow({ item, prevKind, sessionId, 
                 </div>
               ) : null}
               <ChatFiles files={item.files} sessionId={sessionId} />
-              {item.text ? <LongText text={item.text} initiallyOpen={expandText} /> : null}
+              {item.text ? <UserMessageText text={item.text} initiallyOpen={expandText} /> : null}
               {item.ts && <div className="row-time">{fmtTime(Date.parse(item.ts))}</div>}
             </div>
             {item.text ? (

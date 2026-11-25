@@ -12,6 +12,7 @@ import { buildRows, firstRowIndex, type ChatRow } from '../lib/chatRows';
 import { EngineContext, effortLevelsFor } from '../lib/engine';
 import { chatEngine, ENGINE_NAMES, engineData, uuid as makeUuid } from '../lib/format';
 import { useFileLinks } from '../lib/files';
+import { composeQuotedMessage, useDraftQuotes } from '../lib/quotes';
 import { useChatFilePreview } from '../lib/useFilePreview';
 import type {
   ChatFile,
@@ -25,7 +26,7 @@ import type {
   ToolResult,
   WindowResult,
 } from '../lib/types';
-import { MessageRow } from './MessageRow';
+import { MessageRow, UserMessageText } from './MessageRow';
 import { CapacityBanner } from './CapacityBanner';
 import { ActivityGroup } from './ActivityGroup';
 import { SubagentsPanel } from './SubagentsPanel';
@@ -37,6 +38,7 @@ import { PermissionCard } from './PermissionCard';
 import { ChatHeader } from './ChatHeader';
 import { ContextMeter, ModelEffortPicker, ModePicker } from './ChatControls';
 import { GoalStrip, useGoal } from './GoalControl';
+import { SelectionQuoteBar, SelectionQuotePopover, useSelectionQuote } from './SelectionQuote';
 import { IconChevron, IconDown, IconTerminal } from './icons';
 
 const BASE = 10_000_000;
@@ -155,7 +157,7 @@ const Footer = memo(function Footer({ context }: { context?: FooterCtx }) {
               </div>
             )}
             <ChatFiles files={p.files} sessionId={c.sessionId} />
-            {p.text && <div className="user-text">{p.text}</div>}
+            {p.text && <UserMessageText text={p.text} />}
             <div className="row-time">
               {p.imageCount ? `${p.imageCount} изобр. · ` : ''}
               {p.acked ? 'отправлено' : 'отправляется…'}
@@ -907,19 +909,25 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     }
   }
 
-  async function send(text: string, attachments: File[], queue = false): Promise<boolean> {
-    if (text.startsWith('/') && !attachments.length) {
-      const handled = await handleLocal(text);
+  const draftKey = `draft:${id}`;
+  const { quotes, add: addQuote, remove: removeQuote, clear: clearQuotes } = useDraftQuotes(draftKey);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+
+  async function send(text: string, attachments: File[], queue = false, includeQuotes = true): Promise<boolean> {
+    const attachedQuotes = includeQuotes ? quotes : [];
+    const composed = attachedQuotes.length ? composeQuotedMessage(attachedQuotes, text) : text;
+    if (!attachedQuotes.length && composed.startsWith('/') && !attachments.length) {
+      const handled = await handleLocal(composed);
       if (handled !== null) return handled;
     }
     const msgUuid = makeUuid();
     try {
       const { images, files, preview } = await encodeAttachments(attachments);
       // The queue panel gets waiting messages from the runner state.
-      if (!queue) setPending((p) => [...p, { uuid: msgUuid, text, ...preview, at: toServerTime(Date.now()) }]);
+      if (!queue) setPending((p) => [...p, { uuid: msgUuid, text: composed, ...preview, at: toServerTime(Date.now()) }]);
       stick.current = true;
       const r = await api.post<{ id: string; forked?: boolean }>(`/api/sessions/${id}/send`, {
-        text,
+        text: composed,
         uuid: msgUuid,
         queue: queue || undefined,
         images,
@@ -927,8 +935,9 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         fork: session?.live ? true : undefined,
       });
       setPending((p) => p.map((x) => (x.uuid === msgUuid ? { ...x, acked: true } : x)));
+      if (attachedQuotes.length) clearQuotes();
       if (r.forked) {
-        handoff.pending = { sessionId: r.id, uuid: msgUuid, text, ...preview };
+        handoff.pending = { sessionId: r.id, uuid: msgUuid, text: composed, ...preview };
         toast('Создана копия чата — оригинал открыт в терминале', 'info', 5000);
         navigate(`/s/${r.id}`);
       }
@@ -952,7 +961,29 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   const cwd = session?.cwd || runner?.cwd || null;
   const [body, setBody] = useState<HTMLDivElement | null>(null);
   useFileLinks(body, cwd);
+  const selectionQuote = useSelectionQuote(body, id, Boolean(engine === 'codex' && goal.draft));
   const preview = useChatFilePreview(id);
+
+  function applySelectionQuote() {
+    const selected = selectionQuote.active?.text;
+    selectionQuote.dismiss(true);
+    if (!selected) return;
+    const res = addQuote(selected);
+    if (res.status === 'limit') {
+      toast('К сообщению можно добавить до 8 цитат', 'error');
+      return;
+    }
+    if (res.status === 'duplicate') {
+      toast('Этот фрагмент уже добавлен в цитаты', 'info', 2000);
+    }
+    // Focusing synchronously inside the click handler opens the virtual keyboard on iOS Safari.
+    const el = composerInputRef.current;
+    if (el) {
+      el.focus();
+      const end = el.value.length;
+      el.setSelectionRange(end, end);
+    }
+  }
   const lastItem = visibleItems[visibleItems.length - 1];
 
   // The single "working" indicator: what is happening right now.
@@ -1088,6 +1119,12 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
           />
         ) : null}
         {!positioned && <div className="empty-chat chat-loading" role="status"><span className="spinner" /> Загрузка…</div>}
+        <SelectionQuotePopover
+          active={selectionQuote.active}
+          popoverRef={selectionQuote.popoverRef}
+          onBeginAction={selectionQuote.beginAction}
+          onApply={applySelectionQuote}
+        />
         {positioned && !atBottom && (
           <button
             className="to-bottom"
@@ -1107,11 +1144,14 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
       </div>
       </EngineContext.Provider>
       <Composer
-        draftKey={`draft:${id}`}
+        draftKey={draftKey}
         onSend={send}
         onStop={running ? interrupt : undefined}
         running={running}
         goal={engine === 'codex' ? goal : undefined}
+        quotes={quotes}
+        onRemoveQuote={removeQuote}
+        inputRef={composerInputRef}
         commands={commands}
         onNeedCommands={loadCommands}
         controls={
@@ -1145,12 +1185,18 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
             window={engine === 'gemini' ? runner?.context?.size ?? session?.contextWindow : session?.contextWindow}
             hasHistory={data.items.some(item => item.kind === 'user' || item.kind === 'assistant')}
             compacting={runner?.compacting}
-            onCompact={() => send('/compact', [])}
+            onCompact={() => send('/compact', [], false, false)}
           />
         }
         autoFocus
         notice={
           <>
+            <SelectionQuoteBar
+              active={selectionQuote.active}
+              onBeginAction={selectionQuote.beginAction}
+              onApply={applySelectionQuote}
+              onDismiss={() => selectionQuote.dismiss(true)}
+            />
             {engine === 'codex' && <GoalStrip control={goal} />}
             <QueuePanel
               items={runner?.queued || []}
