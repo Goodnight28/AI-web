@@ -477,3 +477,164 @@ test('file preview modes, tabs, width clamping, and heading slugs behave predict
 
   assert.equal(headingSlug('1. Поэтапный roadmap (v2)'), '1-поэтапный-roadmap-v2');
 });
+
+test('quote normalization, markdown composition, and parsing round-trip cleanly', async () => {
+  const {
+    MAX_QUOTE_CHARS,
+    composeQuotedMessage,
+    normalizeQuoteText,
+    quotePreviewLine,
+    splitMessageQuotes,
+  } = await moduleOf('quotes');
+
+  assert.equal(normalizeQuoteText('   \r\n  hello\u00a0world  \n\n '), 'hello world');
+  assert.equal(normalizeQuoteText('   \n\t  '), '');
+  assert.equal(
+    normalizeQuoteText('\n    if (ok) {\n      run();\n    }\n\n\n\n    done();\n'),
+    'if (ok) {\n  run();\n}\n\ndone();',
+  );
+  const huge = 'a'.repeat(MAX_QUOTE_CHARS + 50);
+  const capped = normalizeQuoteText(huge);
+  assert.equal(capped.length, MAX_QUOTE_CHARS);
+  assert.ok(capped.endsWith('…'));
+
+  const single = composeQuotedMessage([{ text: 'Retry up to 480s' }], 'Make it 120s instead');
+  assert.equal(single, '> Retry up to 480s\n\nMake it 120s instead');
+  assert.deepEqual(splitMessageQuotes(single), {
+    quotes: ['Retry up to 480s'],
+    body: 'Make it 120s instead',
+  });
+
+  const multilineCode = 'function f() {\n  return 1;\n}\n\n// comment';
+  const encodedCode = composeQuotedMessage([{ text: multilineCode }], 'Simplify this');
+  assert.deepEqual(splitMessageQuotes(encodedCode), {
+    quotes: [multilineCode],
+    body: 'Simplify this',
+  });
+
+  const nestedQuote = '> original note\nfollow-up';
+  const encodedNested = composeQuotedMessage([{ text: nestedQuote }], 'Keep this');
+  assert.deepEqual(splitMessageQuotes(encodedNested), {
+    quotes: [nestedQuote],
+    body: 'Keep this',
+  });
+
+  const multi = composeQuotedMessage([{ text: 'First point' }, { text: 'Second point' }], 'Compare both');
+  assert.equal(multi, '> First point\n\n> Second point\n\nCompare both');
+  assert.deepEqual(splitMessageQuotes(multi), {
+    quotes: ['First point', 'Second point'],
+    body: 'Compare both',
+  });
+
+  const quoteOnly = composeQuotedMessage([{ text: 'Attached with image' }], '');
+  assert.deepEqual(splitMessageQuotes(quoteOnly), {
+    quotes: ['Attached with image'],
+    body: '',
+  });
+
+  // Ordinary messages and ambiguous markdown must remain unsplit.
+  for (const plain of [
+    'Обычное сообщение',
+    'Строка выше\n> цитата не в начале',
+    '>>output.log\n\nчто это?',
+    '> без пустой строки\nпродолжение',
+    '>   \n\nпустая цитата',
+  ]) {
+    assert.deepEqual(splitMessageQuotes(plain), { quotes: [], body: plain }, `must keep plain: ${plain}`);
+  }
+
+  assert.equal(quotePreviewLine('  line 1\n\n  line 2  ', 10), 'line 1 li…');
+});
+
+test('quote popover positioning flips near top, clamps horizontally, and hides off-screen', async () => {
+  const { computePopoverPosition } = await moduleOf('quotes');
+  const bounds = { top: 60, bottom: 700, left: 300, right: 1100 };
+  const size = { width: 120, height: 34 };
+
+  // Normal selection with plenty of room above.
+  assert.deepEqual(
+    computePopoverPosition({ top: 300, bottom: 324, left: 500, right: 660, width: 160, height: 24 }, bounds, size),
+    { x: 220, y: 198, placement: 'above' },
+  );
+
+  // Near top of chat-body: flips below selection.
+  assert.deepEqual(
+    computePopoverPosition({ top: 70, bottom: 94, left: 500, right: 660, width: 160, height: 24 }, bounds, size),
+    { x: 220, y: 42, placement: 'below' },
+  );
+
+  // Taller than viewport: pins cleanly inside top edge.
+  assert.deepEqual(
+    computePopoverPosition({ top: 10, bottom: 900, left: 500, right: 660, width: 160, height: 890 }, bounds, size),
+    { x: 220, y: 10, placement: 'inside' },
+  );
+
+  // Clamps left and right inside bounds.
+  assert.equal(
+    computePopoverPosition({ top: 200, bottom: 220, left: 302, right: 320, width: 18, height: 20 }, bounds, size)?.x,
+    10,
+  );
+  assert.equal(
+    computePopoverPosition({ top: 200, bottom: 220, left: 1080, right: 1098, width: 18, height: 20 }, bounds, size)?.x,
+    670,
+  );
+
+  // Scrolled completely out of view returns null.
+  assert.equal(
+    computePopoverPosition({ top: 10, bottom: 50, left: 500, right: 600, width: 100, height: 40 }, bounds, size),
+    null,
+  );
+  assert.equal(
+    computePopoverPosition({ top: 720, bottom: 750, left: 500, right: 600, width: 100, height: 30 }, bounds, size),
+    null,
+  );
+});
+
+test('draft quote store isolates chats, deduplicates, enforces limit, and preserves snapshot identity', async (t) => {
+  const mem = new Map<string, string>();
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => mem.set(k, v),
+    removeItem: (k: string) => mem.delete(k),
+  };
+  t.after(() => { delete (globalThis as any).localStorage; });
+
+  const {
+    MAX_QUOTES,
+    addDraftQuote,
+    clearDraftQuotes,
+    readDraftQuotes,
+    removeDraftQuote,
+  } = await moduleOf('quotes');
+
+  const keyA = 'draft:chat-a';
+  const keyB = 'draft:chat-b';
+
+  const snap1 = readDraftQuotes(keyA);
+  const snap2 = readDraftQuotes(keyA);
+  assert.equal(snap1, snap2, 'useSyncExternalStore snapshots must be referentially stable');
+  assert.deepEqual(snap1, []);
+
+  assert.equal(addDraftQuote(keyA, '   ').status, 'empty');
+  const first = addDraftQuote(keyA, 'First excerpt');
+  assert.equal(first.status, 'added');
+  assert.equal(addDraftQuote(keyA, '  First excerpt\n').status, 'duplicate');
+  assert.equal(readDraftQuotes(keyA).length, 1);
+  assert.equal(readDraftQuotes(keyB).length, 0, 'quotes stay isolated per chat');
+
+  const snapAfterAdd1 = readDraftQuotes(keyA);
+  const snapAfterAdd2 = readDraftQuotes(keyA);
+  assert.equal(snapAfterAdd1, snapAfterAdd2);
+
+  for (let i = 2; i <= MAX_QUOTES; i++) {
+    assert.equal(addDraftQuote(keyA, `Quote ${i}`).status, 'added');
+  }
+  assert.equal(addDraftQuote(keyA, 'One too many').status, 'limit');
+  assert.equal(readDraftQuotes(keyA).length, MAX_QUOTES);
+
+  removeDraftQuote(keyA, first.quote!.id);
+  assert.equal(readDraftQuotes(keyA).length, MAX_QUOTES - 1);
+  clearDraftQuotes(keyA);
+  assert.deepEqual(readDraftQuotes(keyA), []);
+  assert.equal(mem.has(`quotes:${keyA}`), false);
+});

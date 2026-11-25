@@ -7,7 +7,8 @@ import { toast } from '../lib/toast';
 import type { SlashCommand } from '../lib/types';
 import { startRecording, transcribe, useTranscribing, warmUp, type Recording } from '../lib/voice';
 import { readDraft, useDraft, writeDraft } from '../lib/drafts';
-import { IconAttach, IconFile, IconMic, IconSend, IconStopLarge, IconX } from './icons';
+import type { DraftQuote } from '../lib/quotes';
+import { IconAttach, IconFile, IconMic, IconReply, IconSend, IconStopLarge, IconX } from './icons';
 import type { GoalPatch } from '../lib/goal';
 import { GoalControl, GoalEditorHeader, GoalError, type GoalController } from './GoalControl';
 import { VoiceWave } from './VoiceWave';
@@ -54,6 +55,9 @@ export function Composer({
   meter,
   goal,
   onCreateGoal,
+  quotes,
+  onRemoveQuote,
+  inputRef,
 }: {
   /** `queue`: wait for the end of the current turn instead of joining it */
   onSend: (text: string, files: File[], queue?: boolean) => Promise<boolean>;
@@ -71,6 +75,9 @@ export function Composer({
   meter?: React.ReactNode;
   goal?: GoalController;
   onCreateGoal?: (patch: GoalPatch) => Promise<boolean>;
+  quotes?: DraftQuote[];
+  onRemoveQuote?: (id: string) => void;
+  inputRef?: React.MutableRefObject<HTMLTextAreaElement | null>;
 }) {
   const [text, setText] = useDraft(draftKey);
   const goalDraft = goal?.draft;
@@ -146,7 +153,8 @@ export function Composer({
     if (autoFocus && !coarse) ta.current?.focus();
   }, [autoFocus, draftKey]);
 
-  const slashQuery = goalDraft ? undefined : /^\/(\S*)$/.exec(text)?.[1];
+  const hasQuotes = Boolean(!goalDraft && quotes && quotes.length > 0);
+  const slashQuery = goalDraft || hasQuotes ? undefined : /^\/(\S*)$/.exec(text)?.[1];
   const suggestions = useMemo(() => {
     if (slashQuery === undefined || dismissedFor === text) return [];
     const q = slashQuery.toLowerCase();
@@ -362,6 +370,28 @@ export function Composer({
       )}
       <div className={`composer${goalDraft ? ' composer-goal' : ''}`}>
         {goal && <GoalEditorHeader control={goal} />}
+        {hasQuotes && (
+          <div className="composer-quotes" role="region" aria-label="Цитируемые фрагменты">
+            {quotes!.map((q) => (
+              <div key={q.id} className="composer-quote" title={q.text}>
+                <span className="composer-quote-icon" aria-hidden="true">
+                  <IconReply size={14} />
+                </span>
+                <span className="composer-quote-text">{q.text}</span>
+                <button
+                  type="button"
+                  className="icon-btn tiny composer-quote-remove"
+                  disabled={sending}
+                  onClick={() => onRemoveQuote?.(q.id)}
+                  aria-label="Убрать цитату"
+                  title="Убрать цитату"
+                >
+                  <IconX size={13} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
         {!goalDraft && attachments.length > 0 && (
           <div className="attachments">
             {attachments.map(({ id, file, preview }) => (
@@ -394,7 +424,11 @@ export function Composer({
           </div>
         )}
         <textarea
-          ref={el => { ta.current = el; if (goal) goal.inputRef.current = el; }}
+          ref={(el) => {
+            ta.current = el;
+            if (goal) goal.inputRef.current = el;
+            if (inputRef) inputRef.current = el;
+          }}
           value={inputText}
           onChange={(e) => setInputText(e.target.value)}
           aria-label={goalDraft ? 'Текст цели' : undefined}
@@ -402,7 +436,7 @@ export function Composer({
           readOnly={Boolean(goalDraft && (sending || goal?.saving))}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
-          placeholder={goalDraft ? 'Какого результата нужно достичь?' : placeholder}
+          placeholder={goalDraft ? 'Какого результата нужно достичь?' : hasQuotes ? (quotes!.length > 1 ? 'Ответьте на цитаты…' : 'Ответьте на цитату…') : placeholder}
           rows={1}
           spellCheck
         />
