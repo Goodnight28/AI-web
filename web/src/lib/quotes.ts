@@ -4,6 +4,19 @@ import { uuid } from './format';
 export interface DraftQuote {
   id: string;
   text: string;
+  /** Optional comment specifically addressing this quoted excerpt. */
+  comment?: string;
+}
+
+export interface MessageQuoteEntry {
+  quote: string;
+  comment: string;
+}
+
+export interface ParsedQuotedMessage {
+  entries: MessageQuoteEntry[];
+  quotes: string[];
+  body: string;
 }
 
 export interface RectLike {
@@ -97,68 +110,161 @@ export function quotePreviewLine(text: string, max = 120): string {
 }
 
 /**
- * Encodes attached quotes and the user's reply as standard Markdown blockquotes
- * so all engines (Claude, Codex, Gemini) and terminal sessions read them natively.
+ * Encodes attached quotes (with optional per-quote comments) and optional general reply text
+ * as clean Markdown blockquotes so all engines (Claude, Codex, Gemini) and terminal sessions
+ * read them natively.
  */
-export function composeQuotedMessage(quotes: readonly Pick<DraftQuote, 'text'>[], body: string): string {
+export function composeQuotedMessage(
+  quotes: readonly Pick<DraftQuote, 'text' | 'comment'>[],
+  body: string,
+): string {
   const cleanBody = body.trim();
-  const blocks: string[] = [];
+  const items: { quoteBlock: string; comment: string }[] = [];
   for (const item of quotes) {
     const clean = normalizeQuoteText(item.text);
     if (!clean) continue;
-    blocks.push(
-      clean
-        .split('\n')
-        .map((line) => (line.length ? `> ${line}` : '>'))
-        .join('\n'),
-    );
+    const quoteBlock = clean
+      .split('\n')
+      .map((line) => (line.length ? `> ${line}` : '>'))
+      .join('\n');
+    const comment = (item.comment || '').replace(/\r\n?/g, '\n').trim();
+    items.push({ quoteBlock, comment });
   }
-  if (!blocks.length) return cleanBody;
-  const prefix = blocks.join('\n\n');
-  return cleanBody ? `${prefix}\n\n${cleanBody}` : prefix;
+  if (!items.length) return cleanBody;
+
+  const hasPerQuoteComments = items.some((it) => it.comment.length > 0);
+  const parts: string[] = [];
+  for (const it of items) {
+    parts.push(it.quoteBlock);
+    if (it.comment) parts.push(it.comment);
+  }
+  const joined = parts.join('\n\n');
+  if (!cleanBody) return joined;
+
+  // Keep the concise `> quote\n\nreply` format for a single uncommented quote + reply.
+  if (items.length === 1 && !hasPerQuoteComments) {
+    return `${joined}\n\n${cleanBody}`;
+  }
+  // Separate a general closing message with a Markdown horizontal rule so it stays unambiguous
+  // from the last quote's comment for both LLMs and the UI parser.
+  return `${joined}\n\n---\n\n${cleanBody}`;
+}
+
+function readQuoteBlock(lines: string[], start: number): { content: string; next: number } | null {
+  if (start >= lines.length || !/^>(?: |$)/.test(lines[start])) return null;
+  const blockLines: string[] = [];
+  let i = start;
+  while (i < lines.length && /^>(?: |$)/.test(lines[i])) {
+    blockLines.push(lines[i].replace(/^> ?/, ''));
+    i++;
+  }
+  const content = blockLines.join('\n');
+  if (!content.trim()) return null;
+  // A quote block must end at EOF or a blank line (not a lazy single-newline continuation).
+  if (i < lines.length && lines[i] !== '') return null;
+  return { content, next: i };
+}
+
+function splitTrailingGeneralBody(lines: string[]): { comment: string; body: string } {
+  let start = 0;
+  let end = lines.length;
+  while (start < end && lines[start] === '') start++;
+  while (end > start && lines[end - 1] === '') end--;
+  const slice = lines.slice(start, end);
+  if (!slice.length) return { comment: '', body: '' };
+
+  // Case 1: immediately starts with `---` followed by blank line(s) and general body (no comment on last quote).
+  if (slice[0] === '---' && slice.length >= 3 && slice[1] === '') {
+    let bodyStart = 2;
+    while (bodyStart < slice.length && slice[bodyStart] === '') bodyStart++;
+    if (bodyStart < slice.length) {
+      return { comment: '', body: slice.slice(bodyStart).join('\n') };
+    }
+  }
+
+  // Case 2: comment text, blank line(s), `---`, blank line(s), then general body.
+  for (let idx = slice.length - 2; idx >= 1; idx--) {
+    if (slice[idx] !== '---') continue;
+    if (slice[idx - 1] !== '' || slice[idx + 1] !== '') continue;
+    let commentEnd = idx - 1;
+    while (commentEnd > 0 && slice[commentEnd - 1] === '') commentEnd--;
+    let bodyStart = idx + 2;
+    while (bodyStart < slice.length && slice[bodyStart] === '') bodyStart++;
+    if (commentEnd > 0 && bodyStart < slice.length) {
+      return {
+        comment: slice.slice(0, commentEnd).join('\n'),
+        body: slice.slice(bodyStart).join('\n'),
+      };
+    }
+  }
+
+  return { comment: slice.join('\n'), body: '' };
 }
 
 /**
- * Extracts leading Markdown quote blocks from a user message for structured display.
- * Preserves lossless round-tripping with `composeQuotedMessage` without mis-parsing
- * ordinary text, shell redirects (`>>file`), or lazy single-newline continuations.
+ * Extracts Markdown quote-and-comment blocks (plus optional trailing general body) from a user message.
+ * Preserves lossless round-tripping with `composeQuotedMessage` without mis-parsing ordinary text,
+ * shell redirects (`>>file`), or lazy single-newline continuations.
  */
-export function splitMessageQuotes(text: string): { quotes: string[]; body: string } {
+export function splitMessageQuotes(text: string): ParsedQuotedMessage {
   const normalized = text.replace(/\r\n?/g, '\n');
   const lines = normalized.split('\n');
-  if (!lines.length || !/^>(?: |$)/.test(lines[0])) {
-    return { quotes: [], body: text };
+  const first = readQuoteBlock(lines, 0);
+  if (!first) {
+    return { entries: [], quotes: [], body: text };
   }
 
-  const quotes: string[] = [];
+  const rawEntries: { quote: string; trailingLines: string[] }[] = [];
   let i = 0;
 
-  while (i < lines.length && /^>(?: |$)/.test(lines[i])) {
-    const blockLines: string[] = [];
-    while (i < lines.length && /^>(?: |$)/.test(lines[i])) {
-      blockLines.push(lines[i].replace(/^> ?/, ''));
+  while (i < lines.length) {
+    const block = readQuoteBlock(lines, i);
+    if (!block) break;
+    i = block.next;
+
+    // Skip blank line separator(s) after the quote block.
+    while (i < lines.length && lines[i] === '') i++;
+
+    const trailingLines: string[] = [];
+    while (i < lines.length) {
+      // Check if a new quote block starts at the beginning of a paragraph (either right after the previous quote or after a blank line).
+      const atParagraphBoundary = trailingLines.length === 0 || trailingLines[trailingLines.length - 1] === '';
+      if (atParagraphBoundary && readQuoteBlock(lines, i)) {
+        break;
+      }
+      trailingLines.push(lines[i]);
       i++;
     }
-    const content = blockLines.join('\n');
-    if (!content.trim()) return { quotes: [], body: text };
-    quotes.push(content);
 
-    // End of message right after quote(s) (e.g., quote + image attachment without extra text).
-    if (i === lines.length) {
-      return { quotes, body: '' };
-    }
-    // Must be followed by a blank line separating either the next quote block or the reply body.
-    if (lines[i] !== '') {
-      return { quotes: [], body: text };
-    }
-    while (i < lines.length && lines[i] === '') i++;
-    if (i === lines.length) {
-      return { quotes, body: '' };
+    rawEntries.push({ quote: block.content, trailingLines });
+  }
+
+  if (!rawEntries.length) return { entries: [], quotes: [], body: text };
+
+  const entries: MessageQuoteEntry[] = [];
+  let body = '';
+
+  for (let idx = 0; idx < rawEntries.length; idx++) {
+    const raw = rawEntries[idx];
+    const isLast = idx === rawEntries.length - 1;
+    if (isLast) {
+      const split = splitTrailingGeneralBody(raw.trailingLines);
+      entries.push({ quote: raw.quote, comment: split.comment });
+      body = split.body;
+    } else {
+      let s = 0;
+      let e = raw.trailingLines.length;
+      while (s < e && raw.trailingLines[s] === '') s++;
+      while (e > s && raw.trailingLines[e - 1] === '') e--;
+      entries.push({ quote: raw.quote, comment: raw.trailingLines.slice(s, e).join('\n') });
     }
   }
 
-  if (!quotes.length) return { quotes: [], body: text };
-  return { quotes, body: lines.slice(i).join('\n') };
+  return {
+    entries,
+    quotes: entries.map((e) => e.quote),
+    body,
+  };
 }
 
 /**
@@ -341,7 +447,8 @@ function parseStoredQuotes(raw: string | null): DraftQuote[] {
     const valid: DraftQuote[] = [];
     for (const entry of parsed) {
       if (entry && typeof entry.id === 'string' && typeof entry.text === 'string' && entry.text.trim()) {
-        valid.push({ id: entry.id, text: entry.text });
+        const comment = typeof entry.comment === 'string' && entry.comment ? entry.comment : undefined;
+        valid.push(comment ? { id: entry.id, text: entry.text, comment } : { id: entry.id, text: entry.text });
         if (valid.length >= MAX_QUOTES) break;
       }
     }
@@ -392,6 +499,19 @@ export function addDraftQuote(
   const quote: DraftQuote = { id: uuid(), text };
   writeDraftQuotes(key, [...current, quote]);
   return { status: 'added', quote };
+}
+
+export function updateDraftQuoteComment(key: string | undefined, quoteId: string, comment: string) {
+  const current = readDraftQuotes(key);
+  let changed = false;
+  const next = current.map((q) => {
+    if (q.id !== quoteId) return q;
+    const normalized = comment || undefined;
+    if (q.comment === normalized) return q;
+    changed = true;
+    return normalized ? { ...q, comment: normalized } : { id: q.id, text: q.text };
+  });
+  if (changed) writeDraftQuotes(key, next);
 }
 
 export function removeDraftQuote(key: string | undefined, quoteId: string) {
@@ -450,6 +570,19 @@ export function useDraftQuotes(key?: string) {
     return { status: 'added', quote };
   }
 
+  function updateComment(quoteId: string, comment: string) {
+    if (key) updateDraftQuoteComment(key, quoteId, comment);
+    else {
+      setLocal((prev) =>
+        prev.map((q) => {
+          if (q.id !== quoteId) return q;
+          const normalized = comment || undefined;
+          return normalized ? { ...q, comment: normalized } : { id: q.id, text: q.text };
+        }),
+      );
+    }
+  }
+
   function remove(quoteId: string) {
     if (key) removeDraftQuote(key, quoteId);
     else setLocal((prev) => prev.filter((q) => q.id !== quoteId));
@@ -460,5 +593,5 @@ export function useDraftQuotes(key?: string) {
     else setLocal(EMPTY_QUOTES);
   }
 
-  return { quotes, add, remove, clear };
+  return { quotes, add, updateComment, remove, clear };
 }

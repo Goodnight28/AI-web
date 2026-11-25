@@ -209,25 +209,28 @@ test('selecting agent output lets the user quote and reply on desktop and mobile
           assert.equal(await page.locator('.quote-popover').count(), 0);
         }
 
-        // 4. Clicking quote attaches the excerpt to Composer, clears selection, and focuses textarea.
+        // 4. Clicking quote attaches the excerpt to Composer, clears selection, and focuses its dedicated comment input.
         await trigger.click();
         await page.locator('.composer-quote').waitFor();
         assert.equal(await page.locator('.composer-quote-text').first().innerText(), 'TTL кэша и повторные попытки');
-        assert.equal(await page.evaluate(() => document.activeElement?.tagName), 'TEXTAREA');
+        assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('composer-quote-input')), true);
         assert.equal(await page.evaluate(() => window.getSelection()?.toString() || ''), '');
+        await page.locator('.composer-quote-input').first().fill('Сделай TTL 60 секунд');
 
-        // 5. Selecting from a second agent response (and code block) adds a second quote, without picking up Copy button text.
+        // 5. Selecting from a second agent response adds a second quote card and focuses the second comment input.
         await selectSubstring('[data-message-id="a-2"] .md', 'живёт в памяти сервера');
         await trigger.waitFor();
         await trigger.click();
         assert.equal(await page.locator('.composer-quote').count(), 2);
+        await page.locator('.composer-quote-input').nth(1).fill('Сохраняй на диск');
 
-        // 6. Removing one quote keeps the remaining quote.
+        // 6. Removing the first quote keeps the second quote and its comment intact.
         await page.locator('.composer-quote-remove').first().click();
         assert.equal(await page.locator('.composer-quote').count(), 1);
         assert.equal(await page.locator('.composer-quote-text').first().innerText(), 'живёт в памяти сервера');
+        assert.equal(await page.locator('.composer-quote-input').first().inputValue(), 'Сохраняй на диск');
 
-        // 7. Quoting from a live streaming message also works.
+        // 7. Quoting from a live streaming message adds a second independent quote+comment pair.
         socket.send(JSON.stringify({
           type: 'stream',
           sessionId: id,
@@ -242,22 +245,23 @@ test('selecting agent output lets the user quote and reply on desktop and mobile
         await trigger.waitFor();
         await trigger.click();
         assert.equal(await page.locator('.composer-quote').count(), 2);
+        await page.locator('.composer-quote-input').nth(1).fill('Раскрой этот пункт подробнее');
 
-        // 8. Sending composes markdown blockquotes + reply, clears draft quotes, and renders structured user quotes.
-        const input = page.locator('.composer textarea');
-        await input.fill('Сделай сохранение на диск');
+        // 8. Sending works directly from per-quote comments (even with empty main input) and renders paired items.
+        const mainInput = page.locator('.composer > textarea');
+        assert.equal(await mainInput.inputValue(), '');
         await page.locator('.send-btn:not(.stop)').click();
-        await page.locator('.user-bubble.pending .user-quote').first().waitFor();
+        await page.locator('.user-bubble.pending .user-quote-item').first().waitFor();
 
         assert.equal(sentPayloads.length, 1);
         assert.equal(
           sentPayloads[0].text,
-          '> живёт в памяти сервера\n\n> Стриминговый фрагмент\n\nСделай сохранение на диск',
+          '> живёт в памяти сервера\n\nСохраняй на диск\n\n> Стриминговый фрагмент\n\nРаскрой этот пункт подробнее',
         );
         assert.equal(await page.locator('.composer-quote').count(), 0);
-        assert.equal(await input.inputValue(), '');
-        assert.equal(await page.locator('.user-bubble.pending .user-quote').count(), 2);
-        assert.equal(await page.locator('.user-bubble.pending .user-text').innerText(), 'Сделай сохранение на диск');
+        assert.equal(await page.locator('.user-bubble.pending .user-quote-item').count(), 2);
+        assert.equal(await page.locator('.user-bubble.pending .user-quote-comment').nth(0).innerText(), 'Сохраняй на диск');
+        assert.equal(await page.locator('.user-bubble.pending .user-quote-comment').nth(1).innerText(), 'Раскрой этот пункт подробнее');
 
         assert.deepEqual(errors, []);
         assert.ok(
