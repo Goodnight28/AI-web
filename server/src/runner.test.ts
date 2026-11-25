@@ -233,3 +233,21 @@ test('a failed compact without a boundary cannot consume the next successful com
   (r as any).handle({ type: 'system', subtype: 'compact_boundary', compact_metadata: { trigger: 'manual' } });
   assert.deepEqual(r.state.inflight, []);
 });
+
+test('Claude stream events carry thinking text and tool_use itemId with inputJson flag', () => {
+  const emitted: any[] = [];
+  const { r } = bare('running');
+  (r as any).emit = (_id: string, event: any) => emitted.push(event);
+  (r as any).handle({ type: 'stream_event', event: { type: 'message_start', message: { id: 'msg-1', model: 'claude-sonnet' } } });
+  (r as any).handle({ type: 'stream_event', event: { type: 'content_block_start', index: 0, content_block: { type: 'thinking' } } });
+  (r as any).handle({ type: 'stream_event', event: { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'Checking files' } } });
+  (r as any).handle({ type: 'stream_event', event: { type: 'content_block_start', index: 1, content_block: { type: 'tool_use', id: 'toolu_123', name: 'Bash' } } });
+  (r as any).handle({ type: 'stream_event', event: { type: 'content_block_delta', index: 1, delta: { type: 'input_json_delta', partial_json: '{"command":"ls"}' } } });
+  const snap = r.snapshot();
+  assert.deepEqual(snap.stream?.blocks, [
+    { i: 0, type: 'thinking', name: undefined, text: 'Checking files' },
+    { i: 1, itemId: 'toolu_123', type: 'tool_use', name: 'Bash', text: '{"command":"ls"}', inputJson: true },
+  ]);
+  const streamEvents = emitted.filter((e) => e.type === 'stream').flatMap((e) => e.events);
+  assert.ok(streamEvents.some((e) => e.k === 'block' && e.itemId === 'toolu_123' && e.inputJson === true));
+});

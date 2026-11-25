@@ -52,13 +52,18 @@ export function buildRows(items: ClientItem[], previous: ChatRow[] = []): ChatRo
   }
   const previousGroups = new Map<string, string>();
   for (const row of previous) if (row.kind === 'group') {
-    for (const item of row.items) previousGroups.set(displayItemKey(item), row.key);
+    for (const item of row.items) {
+      previousGroups.set(displayItemKey(item), row.key);
+      previousGroups.set(`uuid:${item.uuid}`, row.key);
+      for (const b of item.blocks ?? []) if (b.id) previousGroups.set(`tool:${b.id}`, row.key);
+    }
   }
   const usedKeys = new Set<string>();
   for (const row of rows) if (row.kind === 'group') {
     for (const item of row.items) {
-      const key = previousGroups.get(displayItemKey(item));
-      if (key && !usedKeys.has(key)) { row.key = key; break; }
+      const candidates = [displayItemKey(item), `uuid:${item.uuid}`, ...(item.blocks ?? []).flatMap((b) => (b.id ? [`tool:${b.id}`] : []))];
+      const key = candidates.map((k) => previousGroups.get(k)).find((k) => k && !usedKeys.has(k));
+      if (key) { row.key = key; break; }
     }
     const base = row.key;
     for (let suffix = 1; usedKeys.has(row.key); suffix++) row.key = `${base}:${suffix}`;
