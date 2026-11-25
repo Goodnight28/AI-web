@@ -2,6 +2,8 @@ import { Marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { toast } from './toast';
 import { followPathLink } from './files';
+import { extractFileHref, filesUrl, headingSlug, resolvePath } from './filePreview';
+export { extractFileHref, headingSlug } from './filePreview';
 import hljs from 'highlight.js/lib/core';
 import bash from 'highlight.js/lib/languages/bash';
 import csharp from 'highlight.js/lib/languages/csharp';
@@ -62,46 +64,94 @@ const marked = new Marked({
   },
 });
 
-DOMPurify.addHook('afterSanitizeAttributes', (node) => {
-  if (node.tagName === 'A') {
-    const href = node.getAttribute('href') || '';
-    if (!/^(https?:|mailto:|#)/i.test(href)) {
-      node.removeAttribute('href');
-      // [index.ts:42](src/index.ts#L42): a file, linked later if it exists (useFileLinks)
-      if (href && !/^[a-z][a-z0-9+.-]*:/i.test(href)) {
-        try {
-          node.setAttribute('data-path', decodeURI(href));
-        } catch {
-          /* malformed escape */
+export function scrollToMarkdownHash(container: HTMLElement, hash: string): boolean {
+  const clean = hash.replace(/^#/, '');
+  if (!clean) return false;
+  let decoded = clean;
+  try {
+    decoded = decodeURIComponent(clean);
+  } catch {
+    /* keep raw */
+  }
+  const byId = container.querySelector<HTMLElement>(`#${CSS.escape(decoded)}`);
+  if (byId) {
+    byId.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    return true;
+  }
+  const wanted = headingSlug(decoded);
+  const wantedCompact = wanted.replace(/-+/g, '-');
+  for (const h of container.querySelectorAll<HTMLElement>('h1, h2, h3, h4, h5, h6')) {
+    const slug = headingSlug(h.textContent || '');
+    if (slug === wanted || slug.replace(/-+/g, '-') === wantedCompact) {
+      h.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      return true;
+    }
+  }
+  return false;
+}
+
+if (typeof DOMPurify.addHook === 'function') {
+  // Intercept file:// and local paths before DOMPurify strips unknown URI schemes.
+  DOMPurify.addHook('beforeSanitizeAttributes', (node) => {
+    if (node.tagName === 'A') {
+      node.removeAttribute('data-file-uri');
+      node.removeAttribute('data-line');
+      node.removeAttribute('data-end-line');
+      node.removeAttribute('data-hash');
+      const href = node.getAttribute('href') || '';
+      const file = extractFileHref(href);
+      if (file) {
+        node.removeAttribute('href');
+        node.setAttribute('data-path', file.path);
+        if (file.line) node.setAttribute('data-line', String(file.line));
+        if (file.endLine) node.setAttribute('data-end-line', String(file.endLine));
+        if (file.hash) node.setAttribute('data-hash', file.hash);
+        if (file.isFileUri) {
+          node.setAttribute('data-file-uri', '1');
+          const abs = resolvePath(file.path, null, undefined);
+          // Give file:// links a real internal href immediately so Tab/Enter focus works out of the box.
+          if (abs) node.setAttribute('href', filesUrl(abs, file.line));
         }
       }
     }
-    node.setAttribute('target', '_blank');
-    node.setAttribute('rel', 'noopener noreferrer nofollow');
-  }
-  if (node.tagName === 'IMG') {
-    // No remote images: they'd leak that the page is open (and CSP blocks them anyway).
-    const src = node.getAttribute('src') || '';
-    if (!src.startsWith('data:image/')) {
-      node.removeAttribute('src');
-      // Local images are resolved against the chat folder by useFileLinks.
-      if (src && !/^(?:[a-z][a-z0-9+.-]*:|\/\/)/i.test(src)) {
-        try {
-          node.setAttribute('data-image-path', decodeURIComponent(src));
-        } catch {
-          /* malformed escape */
-        }
+    if (node.tagName === 'IMG') {
+      const src = node.getAttribute('src') || '';
+      if (src && !src.startsWith('data:image/')) {
+        const file = extractFileHref(src);
+        node.removeAttribute('src');
+        if (file) node.setAttribute('data-image-path', file.path);
       }
     }
-  }
-});
+  });
+
+  DOMPurify.addHook('afterSanitizeAttributes', (node) => {
+    if (node.tagName === 'A') {
+      const href = node.getAttribute('href') || '';
+      const isInternalFile = node.getAttribute('data-file-uri') === '1' && href.startsWith('/files/');
+      if (!isInternalFile && !/^(https?:|mailto:|#)/i.test(href)) {
+        node.removeAttribute('href');
+      } else if (/^(https?:|mailto:)/i.test(href)) {
+        node.setAttribute('target', '_blank');
+        node.setAttribute('rel', 'noopener noreferrer nofollow');
+      }
+    }
+    if (node.tagName === 'IMG') {
+      // No remote images: they'd leak that the page is open (and CSP blocks them anyway).
+      const src = node.getAttribute('src') || '';
+      if (src && !src.startsWith('data:image/')) node.removeAttribute('src');
+    }
+  });
+}
 
 const PURIFY_CFG = {
   ALLOWED_TAGS: [
     'a', 'b', 'blockquote', 'br', 'code', 'del', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'img', 'input',
     'li', 'ol', 'p', 'pre', 's', 'span', 'strong', 'sub', 'sup', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul', 'button', 'details', 'summary',
   ],
-  ALLOWED_ATTR: ['href', 'class', 'title', 'src', 'alt', 'type', 'checked', 'disabled', 'data-copy', 'data-path', 'align', 'start'],
+  ALLOWED_ATTR: [
+    'href', 'class', 'title', 'src', 'alt', 'type', 'checked', 'disabled',
+    'data-copy', 'data-path', 'data-file-uri', 'data-line', 'data-end-line', 'data-hash', 'data-image-path', 'align', 'start',
+  ],
 };
 
 const cache = new Map<string, string>();
@@ -123,13 +173,26 @@ export function renderMarkdown(src: string, useCache = true): string {
   return html;
 }
 
-/** Delegated click handler for the copy buttons and file links inside rendered markdown. */
+/** Delegated click handler for the copy buttons, anchor links, and file links inside rendered markdown. */
 export function handleMarkdownClick(e: React.MouseEvent) {
-  if (followPathLink(e.target as HTMLElement)) {
+  const target = e.target as HTMLElement;
+  const modified = e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0;
+  // Let Cmd/Ctrl/Shift-click on real internal file anchors use native browser open-in-new-tab behavior.
+  if (modified && target.closest<HTMLAnchorElement>('a[data-path][href^="/files/"]')) return;
+  if (followPathLink(target, { fullPage: modified })) {
     e.preventDefault();
     return;
   }
-  const btn = (e.target as HTMLElement).closest('[data-copy]') as HTMLElement | null;
+  const anchor = target.closest<HTMLAnchorElement>('a[href^="#"]');
+  if (anchor) {
+    const md = anchor.closest<HTMLElement>('.md');
+    const hash = anchor.getAttribute('href') || '';
+    if (md && scrollToMarkdownHash(md, hash)) {
+      e.preventDefault();
+      return;
+    }
+  }
+  const btn = target.closest('[data-copy]') as HTMLElement | null;
   if (!btn) return;
   const pre = btn.parentElement?.querySelector('pre');
   const code = pre?.textContent || '';
