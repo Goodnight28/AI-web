@@ -18,6 +18,7 @@ import { WorkBrowser, registerWorkBrowserRoutes } from './work-browser.ts';
 import { geminiAccount } from './gemini/account.ts';
 import { geminiHistory } from './gemini/history.ts';
 import { registerGeminiAccount } from './gemini/login.ts';
+import { geminiLimits } from './gemini/quota.ts';
 import { GEMINI_MODES, GeminiRunner } from './gemini/runner.ts';
 import { geminiError } from './gemini/transport.ts';
 import { AgentBrowser, agentBrowserConfig, registerAgentBrowserControl, registerAgentBrowserRoutes } from './agent-browser.ts';
@@ -809,6 +810,7 @@ const stopCodexInstall = registerProviderInstallRoutes(app, {
 const stopGeminiInstall = registerProviderInstallRoutes(app, {
   name: 'Gemini', binary: () => config.geminiPath, defaultPath: DEFAULT_CONFIG.geminiPath,
 });
+app.get('/api/gemini/limits', async () => ({ limits: await geminiLimits(config.geminiPath) }));
 const loginBrowser = new LoginBrowser({
   createRuntime: (size) => createBrowserRuntime(size),
   providers: {
