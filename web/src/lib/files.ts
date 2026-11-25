@@ -5,8 +5,8 @@ import { navigate } from './router';
 import { useStore } from './store';
 import { toast } from './toast';
 import { prepareImagePreviews } from './imagePreviews';
-import { parsePathRef, resolvePath, type OpenFileOptions, type PathRef } from './filePreview';
-export { parsePathRef, resolvePath, type OpenFileOptions, type PathRef } from './filePreview';
+import { filesUrl, parsePathRef, resolvePath, type OpenFileOptions, type PathRef } from './filePreview';
+export { filesUrl, parsePathRef, resolvePath, type OpenFileOptions, type PathRef } from './filePreview';
 
 export interface FileEntry {
   name: string;
@@ -39,12 +39,6 @@ export interface FileInfo {
   text?: string | null;
   /** text, but too big for the editor */
   tooLarge?: boolean;
-}
-
-/** /home/dev/x → /files/home/dev/x */
-export function filesUrl(p: string, line?: number) {
-  const tail = p === '/' ? '' : p.slice(1).split('/').map(encodeURIComponent).join('/');
-  return `/files/${tail}${line ? `?line=${line}` : ''}`;
 }
 
 export const rawUrl = (p: string, opts: { download?: boolean; v?: string } = {}) =>
@@ -187,15 +181,24 @@ async function flushExists() {
   }
 }
 
+/** Updates the cached existence kind (e.g. after the preview panel loads or gets 404). */
+export function markPathKind(p: string, kind: Kind) {
+  known.set(p, { kind, at: Date.now() });
+}
+
 /** Whether a path exists; batched and cached (briefly for misses so freshly created files appear quickly). */
-export function pathKind(p: string): Promise<Kind> {
-  const k = known.get(p);
-  if (k && Date.now() - k.at < (k.kind ? KNOWN_FOUND_MS : KNOWN_MISSING_MS)) return Promise.resolve(k.kind);
+export function pathKind(p: string, opts: { fresh?: boolean } = {}): Promise<Kind> {
+  if (!opts.fresh) {
+    const k = known.get(p);
+    if (k && Date.now() - k.at < (k.kind ? KNOWN_FOUND_MS : KNOWN_MISSING_MS)) return Promise.resolve(k.kind);
+  } else {
+    known.delete(p);
+  }
   return new Promise((resolve) => {
     const list = waiting.get(p);
     if (list) list.push(resolve);
     else waiting.set(p, [resolve]);
-    if (!batchTimer) batchTimer = window.setTimeout(flushExists, 60);
+    if (!batchTimer) batchTimer = window.setTimeout(flushExists, opts.fresh ? 0 : 60);
   });
 }
 
@@ -211,9 +214,26 @@ function linkifyImages(root: HTMLElement, base: string | null | undefined, home:
   }
 }
 
+function readAnchorRef(el: HTMLElement): PathRef | null {
+  const rawPath = (el.dataset.path || '').trim();
+  if (!rawPath || rawPath.length > 4096 || /[\0\r\n]/.test(rawPath)) return null;
+  const line = Number(el.dataset.line) || undefined;
+  const endLine = Number(el.dataset.endLine) || undefined;
+  const hash = el.dataset.hash || undefined;
+  return {
+    path: rawPath,
+    ...(line ? { line } : {}),
+    ...(endLine ? { endLine } : {}),
+    ...(hash ? { hash } : {}),
+  };
+}
+
 function setPathMeta(el: HTMLElement, abs: string, ref: PathRef, kind: 'file' | 'dir' | null) {
   el.classList.add('path-link');
+  el.dataset.pl = '1';
+  delete el.dataset.plMiss;
   el.dataset.abs = abs;
+  if (el.tagName === 'A') el.setAttribute('href', filesUrl(abs, ref.line));
   if (ref.line) el.dataset.line = String(ref.line);
   else delete el.dataset.line;
   if (ref.endLine) el.dataset.endLine = String(ref.endLine);
@@ -229,7 +249,11 @@ function setPathMeta(el: HTMLElement, abs: string, ref: PathRef, kind: 'file' | 
 
 /** Turns paths in rendered markdown (inline code, file:// and relative links) into clickable preview links. */
 function linkifyPaths(root: HTMLElement, base: string | null | undefined, home: string | undefined) {
-  const els = root.querySelectorAll<HTMLElement>('.md :not(pre) > code:not([data-pl]), .md a[data-path]:not([data-pl])');
+  const now = Date.now();
+  const baseKey = base || '';
+  const els = root.querySelectorAll<HTMLElement>(
+    '.md :not(pre) > code:not([data-pl]), .md :not(pre) > code[data-pl="miss"], .md a[data-path]:not([data-pl]), .md a[data-path][data-pl="miss"]',
+  );
   for (const el of els) {
     const isAnchor = el.tagName === 'A';
     // Inline code inside a markdown link belongs to that link, not a separate relative path.
@@ -237,7 +261,10 @@ function linkifyPaths(root: HTMLElement, base: string | null | undefined, home: 
       el.dataset.pl = '1';
       continue;
     }
-    const ref = parsePathRef(isAnchor ? el.dataset.path || '' : el.textContent || '', { explicit: isAnchor });
+    if (el.dataset.pl === 'miss' && el.dataset.plBase === baseKey) {
+      if (now - Number(el.dataset.plMiss || 0) < KNOWN_MISSING_MS) continue;
+    }
+    const ref = isAnchor ? readAnchorRef(el) : parsePathRef(el.textContent || '');
     if (!ref) {
       el.dataset.pl = '1';
       continue;
@@ -245,13 +272,15 @@ function linkifyPaths(root: HTMLElement, base: string | null | undefined, home: 
     const abs = resolvePath(ref.path, base, home);
     // Relative path before chat cwd is known: leave unmarked so it resolves once cwd loads.
     if (!abs) continue;
-    el.dataset.pl = '1';
+    el.dataset.pl = 'pending';
+    el.dataset.plBase = baseKey;
     const isFileUri = isAnchor && el.dataset.fileUri === '1';
     if (isFileUri) {
       setPathMeta(el, abs, ref, 'file');
     } else if (isAnchor) {
-      // Allow immediate clicks while the existence check is in flight.
+      // Preserve the resolved path and internal href so keyboard focus and clicks keep working even if the file is created later.
       el.dataset.abs = abs;
+      el.setAttribute('href', filesUrl(abs, ref.line));
       if (ref.line) el.dataset.line = String(ref.line);
       if (ref.endLine) el.dataset.endLine = String(ref.endLine);
       if (ref.hash) el.dataset.hash = ref.hash;
@@ -260,8 +289,9 @@ function linkifyPaths(root: HTMLElement, base: string | null | undefined, home: 
       if (!el.isConnected) return;
       if (kind) {
         setPathMeta(el, abs, ref, kind);
-      } else if (!isFileUri && isAnchor) {
-        delete el.dataset.abs;
+      } else {
+        el.dataset.pl = 'miss';
+        el.dataset.plMiss = String(Date.now());
       }
     });
   }
@@ -281,6 +311,9 @@ export function useFileLinks(root: HTMLElement | null, base: string | null | und
       t = 0;
       linkifyPaths(root, base, home);
     };
+    const onVisible = () => {
+      if (!document.hidden) run();
+    };
     images();
     run();
     const mo = new MutationObserver(() => {
@@ -288,31 +321,40 @@ export function useFileLinks(root: HTMLElement | null, base: string | null | und
       if (!t) t = window.setTimeout(run, 120);
     });
     mo.observe(root, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+    window.addEventListener('focus', run);
+    document.addEventListener('visibilitychange', onVisible);
     return () => {
       mo.disconnect();
       clearTimeout(t);
+      window.removeEventListener('focus', run);
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [root, base, home]);
 }
 
 /** Click on a linked path (from handleMarkdownClick). */
 export function followPathLink(target: HTMLElement, opts: { fullPage?: boolean } = {}): boolean {
-  const link = target.closest<HTMLElement>('.path-link') || target.closest<HTMLElement>('a[data-path][data-abs]');
+  const link = target.closest<HTMLElement>('.path-link, a[data-path][data-abs]');
   if (link?.dataset.abs) {
     if (getSelection()?.toString()) return true; // selecting the text, not following
-    openFile(link.dataset.abs, {
-      line: Number(link.dataset.line) || undefined,
-      endLine: Number(link.dataset.endLine) || undefined,
-      hash: link.dataset.hash || undefined,
-      fullPage: opts.fullPage,
-    });
+    const abs = link.dataset.abs;
+    const line = Number(link.dataset.line) || undefined;
+    const endLine = Number(link.dataset.endLine) || undefined;
+    const hash = link.dataset.hash || undefined;
+    if (link.dataset.pl === 'miss' && link.tagName === 'A') {
+      // Re-verify freshly so a file created after the initial render upgrades to .path-link right away.
+      void pathKind(abs, { fresh: true }).then((kind) => {
+        if (kind && link.isConnected) setPathMeta(link, abs, { path: abs, line, endLine, hash }, kind);
+      });
+    }
+    openFile(abs, { line, endLine, hash, fullPage: opts.fullPage });
     return true;
   }
   // Fallback if an explicit file:// link is clicked before the debounced MutationObserver pass runs.
   const rawLink = target.closest<HTMLElement>('a[data-path][data-file-uri="1"]');
   if (rawLink?.dataset.path) {
     if (getSelection()?.toString()) return true;
-    const ref = parsePathRef(rawLink.dataset.path, { explicit: true });
+    const ref = readAnchorRef(rawLink);
     const abs = ref && resolvePath(ref.path, null, undefined);
     if (abs) {
       openFile(abs, { line: ref.line, endLine: ref.endLine, hash: ref.hash, fullPage: opts.fullPage });
