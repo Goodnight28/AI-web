@@ -51,6 +51,11 @@ export interface SidebarOrder {
   chats: Record<string, string[]>;
 }
 
+export interface GeminiContext {
+  used: number;
+  size: number;
+}
+
 export interface GeminiChat {
   cwd: string;
   createdAt: number;
@@ -61,6 +66,7 @@ export interface GeminiChat {
   lastPrompt?: string;
   nativeId?: string;
   lastEntry?: string;
+  context?: GeminiContext;
 }
 
 export interface AppState {

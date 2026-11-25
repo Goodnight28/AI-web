@@ -769,6 +769,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   // Context as of the latest API call. Right after a compaction there is no call yet:
   // estimate it as the kept messages plus the system prompt + tools part.
   const context = useMemo((): { tokens?: number; estimate: boolean } => {
+    if (engine === 'gemini') return { tokens: runner?.context?.used ?? session?.contextTokens, estimate: false };
     for (let k = data.items.length - 1; k >= 0; k--) {
       const it = data.items[k];
       if (it.kind === 'system' && it.subtype === 'compact_boundary') {
@@ -779,7 +780,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
       }
     }
     return { tokens: session?.contextTokens, estimate: Boolean(session?.contextEstimate) };
-  }, [data.items, session?.contextTokens, session?.contextEstimate, session?.baseTokens]);
+  }, [data.items, engine, runner?.context?.used, session?.contextTokens, session?.contextEstimate, session?.baseTokens]);
 
   async function updateSettings(patch: SessionSettings) {
     const prev = settings;
@@ -1091,7 +1092,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
             cacheTtl={cache.ttl}
             running={running}
             engine={engine}
-            window={engine === 'codex' ? session?.contextWindow : undefined}
+            window={engine === 'gemini' ? runner?.context?.size ?? session?.contextWindow : session?.contextWindow}
             hasHistory={data.items.some(item => item.kind === 'user' || item.kind === 'assistant')}
             compacting={runner?.compacting}
             onCompact={() => send('/compact', [])}

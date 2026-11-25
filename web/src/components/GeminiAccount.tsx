@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import { loadBootstrap, useStore } from '../lib/store';
 import { toast } from '../lib/toast';
 import { IconSparkle } from './icons';
+import { ProviderInstallButton } from './ProviderInstallButton';
 
 interface Login { id: string; state: 'starting' | 'code' | 'verifying' | 'success' | 'failed'; url?: string; error?: string }
 interface Account { installed: boolean; loggedIn: boolean; plan?: string }
@@ -51,13 +52,22 @@ export function GeminiAccount() {
     } catch (cause) { setError((cause as Error).message); }
   }
 
-  async function action(run: () => Promise<void>) {
+  const action = useCallback(async (run: () => Promise<void>) => {
     setBusy(true);
     setError('');
     try { await run(); }
     catch (cause) { setError((cause as Error).message); }
     finally { setBusy(false); }
-  }
+  }, []);
+
+  const startLogin = useCallback(() => action(async () => {
+    setLogin(await api.post<Login>('/api/gemini/login'));
+  }), [action]);
+  const onInstalled = useCallback((openLogin: boolean) => {
+    setAccount({ installed: true, loggedIn: false });
+    if (openLogin) void startLogin();
+    else void api.get<Account>('/api/gemini/account').then(setAccount).catch(() => {});
+  }, [startLogin]);
 
   if (installed === undefined) return null;
   return <div className="settings-account">
@@ -71,7 +81,8 @@ export function GeminiAccount() {
       </div>
       {loggedIn && !login && <button className="btn btn-small" disabled={busy} onClick={() => setConfirmLogout(true)}>Выйти из Gemini</button>}
     </div>
-    {installed && !login && !confirmLogout && <button className="btn btn-small settings-account-login" disabled={busy} onClick={() => void action(async () => setLogin(await api.post<Login>('/api/gemini/login')))}>{loggedIn ? 'Сменить аккаунт' : 'Войти через Google'}</button>}
+    {!installed && <ProviderInstallButton provider="Gemini" onInstalled={onInstalled} />}
+    {installed && !login && !confirmLogout && <button className={`btn ${loggedIn ? 'btn-small' : 'btn-primary'} settings-account-login`} disabled={busy} onClick={() => void startLogin()}>{loggedIn ? 'Сменить аккаунт' : 'Войти через Google'}</button>}
     {login && <div className="settings-account-login">
       {login.state === 'starting' && <p role="status">Запускаем вход через Google…</p>}
       {login.state === 'verifying' && <p role="status">Проверяем код…</p>}

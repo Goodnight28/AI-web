@@ -61,6 +61,7 @@ export class GeminiRunner implements ChatRunner {
     this.state = {
       sessionId: this.sessionId, cwd: this.cwd, status: 'idle', stream: null, settings: { ...opts.settings, engine: this.engine },
       pending: [], inflight: [], queued: [], compacting: false,
+      context: geminiHistory.find(this.sessionId)?.context,
     };
   }
 
@@ -218,6 +219,13 @@ export class GeminiRunner implements ChatRunner {
       this.commands = update.availableCommands.map(({ name, description }) => ({ name, description }));
     } else if (update.sessionUpdate === 'config_option_update') {
       this.configOptions = update.configOptions;
+    } else if (update.sessionUpdate === 'usage_update') {
+      const { used, size } = update;
+      if (!Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(size) || size <= 0) return;
+      if (this.state.context?.used === used && this.state.context.size === size) return;
+      this.state.context = { used, size };
+      geminiHistory.setContext(this.sessionId, this.state.context);
+      this.emit();
     } else if (this.turnId && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')) {
       this.tools.set(update.toolCallId, { ...this.tools.get(update.toolCallId), ...update });
     } else if (this.state.stream && (update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') && update.content.type === 'text') {
