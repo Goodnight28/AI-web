@@ -36,7 +36,7 @@ export interface EditorHandle {
   snapshot(): { doc: Text; text: string };
   markSaved(doc: Text): void;
   /** the text on disk replaces the document and becomes the saved state */
-  replaceText(text: string): void;
+  replaceText(text: string, opts?: { preserveReveal?: boolean }): void;
   openSearch(): void;
 }
 
@@ -135,8 +135,7 @@ const revealField = StateField.define<DecorationSet>({
   provide: (f) => EditorView.decorations.from(f),
 });
 
-function reveal(view: EditorView, r: Reveal) {
-  const { doc } = view.state;
+function revealRange(doc: Text, r: Reveal): { from: number; to: number } | null {
   let from = -1;
   let to = -1;
   if (r.find?.trim()) {
@@ -150,11 +149,22 @@ function reveal(view: EditorView, r: Reveal) {
     from = doc.line(startNum).from;
     to = doc.line(endNum).to;
   }
-  if (from < 0) return;
-  view.dispatch({
-    selection: { anchor: from },
-    effects: [EditorView.scrollIntoView(from, { y: 'center' }), setReveal.of({ from: doc.lineAt(from).number, to: doc.lineAt(to).number })],
-  });
+  return from < 0 ? null : { from, to };
+}
+
+function reveal(view: EditorView, r: Reveal, scroll = true) {
+  const { doc } = view.state;
+  const range = revealRange(doc, r);
+  if (!range) return;
+  const effect = setReveal.of({ from: doc.lineAt(range.from).number, to: doc.lineAt(range.to).number });
+  if (scroll) {
+    view.dispatch({
+      selection: { anchor: range.from },
+      effects: [EditorView.scrollIntoView(range.from, { y: 'center' }), effect],
+    });
+  } else {
+    view.dispatch({ effects: effect });
+  }
 }
 
 interface Props {
@@ -176,6 +186,8 @@ export const CodeEditor = forwardRef<EditorHandle, Props>(function CodeEditor({ 
   const saved = useRef<Text | null>(null);
   const dirty = useRef(false);
   const mounted = useRef(false);
+  const revRef = useRef(rev);
+  revRef.current = rev;
   const cb = useRef({ onDirty, onSave });
   cb.current = { onDirty, onSave };
   const parts = useMemo(() => ({ lang: new Compartment(), wrap: new Compartment(), ro: new Compartment(), ed: new Compartment() }), []);
@@ -281,23 +293,28 @@ export const CodeEditor = forwardRef<EditorHandle, Props>(function CodeEditor({ 
         saved.current = doc;
         checkDirty(view.current!.state.doc);
       },
-      replaceText(text) {
+      replaceText(text, opts) {
         const v = view.current!;
         const next = v.state.toText(text);
         // touch only the changed middle, so the cursor and scroll stay put;
         // "\n" for every line break keeps string offsets equal to document positions
         const x = v.state.doc.sliceString(0, v.state.doc.length, '\n');
         const y = next.sliceString(0, next.length, '\n');
-        let a = 0;
-        while (a < x.length && a < y.length && x[a] === y[a]) a++;
-        let b = 0;
-        while (b < x.length - a && b < y.length - a && x[x.length - 1 - b] === y[y.length - 1 - b]) b++;
-        v.dispatch({
-          changes: { from: a, to: x.length - b, insert: next.slice(a, y.length - b) },
-          annotations: Transaction.addToHistory.of(false),
-        });
+        if (x !== y) {
+          let a = 0;
+          while (a < x.length && a < y.length && x[a] === y[a]) a++;
+          let b = 0;
+          while (b < x.length - a && b < y.length - a && x[x.length - 1 - b] === y[y.length - 1 - b]) b++;
+          v.dispatch({
+            changes: { from: a, to: x.length - b, insert: next.slice(a, y.length - b) },
+            annotations: Transaction.addToHistory.of(false),
+          });
+        }
         saved.current = v.state.doc;
         checkDirty(v.state.doc);
+        if (opts?.preserveReveal && revRef.current) {
+          reveal(v, revRef.current, false);
+        }
       },
       openSearch() {
         if (view.current) openSearchPanel(view.current);

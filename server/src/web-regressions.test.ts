@@ -334,21 +334,39 @@ test('a persisted send cannot reappear as pending after more than 100 newer hist
 });
 
 test('file:// and local markdown hrefs decode paths, fragments, and reject unsafe schemes', async () => {
-  const { extractFileHref } = await moduleOf('filePreview');
+  const { extractFileHref, filesUrl } = await moduleOf('filePreview');
   assert.deepEqual(extractFileHref('file:///var/lib/ai-web/Projects/app/architecture_plan.md'), {
     path: '/var/lib/ai-web/Projects/app/architecture_plan.md',
     isFileUri: true,
   });
   assert.deepEqual(extractFileHref('file:///var/lib/ai-web/My%20Docs/plan%20(v2).md#L10-L20'), {
-    path: '/var/lib/ai-web/My Docs/plan (v2).md#L10-L20',
+    path: '/var/lib/ai-web/My Docs/plan (v2).md',
     isFileUri: true,
+    line: 10,
+    endLine: 20,
   });
   assert.deepEqual(extractFileHref('file://localhost/opt/ai-web/app/README.md#roadmap'), {
-    path: '/opt/ai-web/app/README.md#roadmap',
+    path: '/opt/ai-web/app/README.md',
     isFileUri: true,
+    hash: 'roadmap',
   });
   assert.deepEqual(extractFileHref('file:/tmp/c%23_notes.md?v=1#L5'), {
-    path: '/tmp/c#_notes.md#L5',
+    path: '/tmp/c#_notes.md',
+    isFileUri: true,
+    line: 5,
+  });
+  assert.deepEqual(extractFileHref('file:///fixture/c%23_notes.md#L1'), {
+    path: '/fixture/c#_notes.md',
+    isFileUri: true,
+    line: 1,
+  });
+  assert.deepEqual(extractFileHref('file:///fixture/c%23_notes.md#section-1'), {
+    path: '/fixture/c#_notes.md',
+    isFileUri: true,
+    hash: 'section-1',
+  });
+  assert.deepEqual(extractFileHref('file:///fixture/notes%3A2.md'), {
+    path: '/fixture/notes:2.md',
     isFileUri: true,
   });
   assert.deepEqual(extractFileHref('file:///tmp/%D0%BF%D0%BB%D0%B0%D0%BD.md'), {
@@ -356,10 +374,12 @@ test('file:// and local markdown hrefs decode paths, fragments, and reject unsaf
     isFileUri: true,
   });
   assert.deepEqual(extractFileHref('architecture_plan.md'), { path: 'architecture_plan.md', isFileUri: false });
-  assert.deepEqual(extractFileHref('./src/index.ts#L42'), { path: './src/index.ts#L42', isFileUri: false });
-  assert.deepEqual(extractFileHref('README.md:42'), { path: 'README.md:42', isFileUri: false });
-  assert.deepEqual(extractFileHref('app.ts:10-20'), { path: 'app.ts:10-20', isFileUri: false });
+  assert.deepEqual(extractFileHref('./src/index.ts#L42'), { path: './src/index.ts', isFileUri: false, line: 42 });
+  assert.deepEqual(extractFileHref('README.md:42'), { path: 'README.md', isFileUri: false, line: 42 });
+  assert.deepEqual(extractFileHref('app.ts:10-20'), { path: 'app.ts', isFileUri: false, line: 10, endLine: 20 });
+  assert.deepEqual(extractFileHref('app.ts:10:5'), { path: 'app.ts', isFileUri: false, line: 10 });
   assert.deepEqual(extractFileHref('~/notes.md'), { path: '~/notes.md', isFileUri: false });
+  assert.equal(filesUrl('/fixture/c#_notes.md', 1), '/files/fixture/c%23_notes.md?line=1');
 
   for (const rejected of [
     '',
@@ -382,6 +402,10 @@ test('path ref parsing handles line ranges, columns, heading anchors, spaces, an
     path: '/var/lib/ai-web/My Docs/plan (v2).md',
     line: 10,
     endLine: 25,
+  });
+  assert.deepEqual(parsePathRef('/fixture/c#_notes.md#L1', { explicit: true }), {
+    path: '/fixture/c#_notes.md',
+    line: 1,
   });
   assert.deepEqual(parsePathRef('src/index.ts:42:7'), { path: 'src/index.ts', line: 42 });
   assert.deepEqual(parsePathRef('src/index.ts:42-55'), { path: 'src/index.ts', line: 42, endLine: 55 });
@@ -406,6 +430,7 @@ test('file preview modes, tabs, width clamping, and heading slugs behave predict
     closePreviewTab,
     defaultPreviewMode,
     headingSlug,
+    maxPreviewWidth,
     openPreviewTab,
     previewKindFor,
   } = await moduleOf('filePreview');
@@ -445,6 +470,10 @@ test('file preview modes, tabs, width clamping, and heading slugs behave predict
   assert.equal(clampPreviewWidth(200, 1200), 320);
   assert.equal(clampPreviewWidth(1100, 1200), 860);
   assert.equal(clampPreviewWidth(520, 1200), 520);
+  // With a 270px sibling panel at 1440px viewport (1152px chat-layout), chat keeps >= 340px.
+  assert.equal(maxPreviewWidth(1152, 270), 542);
+  assert.equal(clampPreviewWidth(900, 1152, 270), 542);
+  assert.equal(1152 - 270 - clampPreviewWidth(900, 1152, 270), 340);
 
   assert.equal(headingSlug('1. Поэтапный roadmap (v2)'), '1-поэтапный-roadmap-v2');
 });

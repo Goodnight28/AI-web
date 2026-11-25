@@ -1,9 +1,10 @@
-import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../lib/api';
 import {
   downloadFile,
   filesUrl,
   joinPath,
+  markPathKind,
   nameOf,
   parentOf,
   rawUrl,
@@ -15,6 +16,7 @@ import {
 import {
   clampPreviewWidth,
   defaultPreviewMode,
+  maxPreviewWidth,
   previewKindFor,
   type PreviewTab,
 } from '../lib/filePreview';
@@ -77,6 +79,28 @@ function displaySubpath(path: string, cwd: string | null | undefined, home: stri
     return rel || nameOf(cwd);
   }
   return shortPath(dir, home);
+}
+
+/** Width occupied by other docked right-side panels (e.g. SubagentsPanel) inside `.chat-layout`. */
+function siblingPanelWidth(panel: HTMLElement): number {
+  const parent = panel.parentElement;
+  if (!parent) return 0;
+  let total = 0;
+  for (const child of Array.from(parent.children)) {
+    if (!(child instanceof HTMLElement)) continue;
+    if (
+      child === panel ||
+      child.classList.contains('chat') ||
+      child.classList.contains('page') ||
+      child.classList.contains('file-preview-scrim')
+    ) {
+      continue;
+    }
+    const style = getComputedStyle(child);
+    if (style.display === 'none' || style.position === 'absolute' || style.position === 'fixed') continue;
+    total += child.getBoundingClientRect().width;
+  }
+  return total;
 }
 
 function MdPreviewBody({ text, base, hash, rev }: { text: string; base: string; hash?: string; rev: number }) {
@@ -179,6 +203,7 @@ export default function FilePreviewPanel({
   );
   const [wrap, setWrap] = useState(readStoredWrap);
   const [width, setWidth] = useState<number | null>(readStoredWidth);
+  const [maxW, setMaxW] = useState<number | null>(null);
   const [resizing, setResizing] = useState(false);
 
   const panelRef = useRef<HTMLElement>(null);
@@ -188,8 +213,10 @@ export default function FilePreviewPanel({
   const dataRef = useRef<DirListing | FileInfo | null>(null);
   dataRef.current = data;
 
-  const isFile = data?.type === 'file' || data?.type === 'other';
-  const fileInfo = isFile ? data : null;
+  const currentData = data && data.path === path ? data : null;
+  const stale = !currentData;
+  const isFile = currentData?.type === 'file' || currentData?.type === 'other';
+  const fileInfo = isFile ? currentData : null;
   const isText = Boolean(fileInfo && typeof fileInfo.text === 'string');
   const previewKind = fileInfo ? previewKindFor(fileInfo.path, isText) : null;
 
@@ -210,6 +237,7 @@ export default function FilePreviewPanel({
       try {
         const res = await api.get<DirListing | FileInfo>(`/api/files?path=${encodeURIComponent(path)}`);
         if (n !== seqRef.current) return;
+        markPathKind(res.path, res.type === 'dir' ? 'dir' : 'file');
         const prev = dataRef.current;
         if (
           quiet &&
@@ -219,7 +247,7 @@ export default function FilePreviewPanel({
           typeof res.text === 'string' &&
           editorRef.current
         ) {
-          editorRef.current.replaceText(res.text);
+          editorRef.current.replaceText(res.text, { preserveReveal: true });
         }
         versionRef.current = res.type === 'dir' ? null : res.version;
         setData(res);
@@ -227,6 +255,7 @@ export default function FilePreviewPanel({
         setDeleted(false);
       } catch (err) {
         if (n !== seqRef.current) return;
+        if (err instanceof ApiError && err.status === 404) markPathKind(path, null);
         if (quiet && err instanceof ApiError && err.status === 404) {
           setDeleted(true);
         } else if (!quiet) {
@@ -247,7 +276,7 @@ export default function FilePreviewPanel({
 
   // Live refresh if the agent or terminal updates the file on disk while previewing.
   useEffect(() => {
-    if (!data || data.type !== 'file') return;
+    if (!currentData || currentData.type !== 'file') return;
     let stop = false;
     let busy = false;
     const check = async () => {
@@ -275,7 +304,38 @@ export default function FilePreviewPanel({
       clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisible);
     };
-  }, [path, data?.type, load]);
+  }, [path, currentData?.type, load]);
+
+  // Keep both default and stored widths clamped so chat always keeps >= 340px even alongside SubagentsPanel.
+  useLayoutEffect(() => {
+    const panel = panelRef.current;
+    const parent = panel?.parentElement;
+    if (!panel || !parent) return;
+    const sync = () => {
+      const containerW = parent.getBoundingClientRect().width;
+      if (!containerW) return;
+      const siblingW = siblingPanelWidth(panel);
+      setMaxW(maxPreviewWidth(containerW, siblingW));
+    };
+    const ro = new ResizeObserver(sync);
+    const observeAll = () => {
+      ro.disconnect();
+      ro.observe(parent);
+      for (const child of Array.from(parent.children)) {
+        if (child instanceof HTMLElement && child !== panel && !child.classList.contains('chat') && !child.classList.contains('page')) {
+          ro.observe(child);
+        }
+      }
+      sync();
+    };
+    observeAll();
+    const mo = new MutationObserver(observeAll);
+    mo.observe(parent, { childList: true });
+    return () => {
+      ro.disconnect();
+      mo.disconnect();
+    };
+  }, []);
 
   // Escape closes the panel unless CodeMirror's search box has focus.
   useEffect(() => {
@@ -320,11 +380,12 @@ export default function FilePreviewPanel({
     const startX = e.clientX;
     const startW = panel.getBoundingClientRect().width;
     const containerW = parent.getBoundingClientRect().width;
+    const siblingW = siblingPanelWidth(panel);
     setResizing(true);
-    let latest = startW;
+    let latest = clampPreviewWidth(startW, containerW, siblingW);
 
     const onMove = (ev: PointerEvent) => {
-      latest = clampPreviewWidth(startW + (startX - ev.clientX), containerW);
+      latest = clampPreviewWidth(startW + (startX - ev.clientX), containerW, siblingW);
       setWidth(latest);
     };
     const onEnd = () => {
@@ -342,8 +403,11 @@ export default function FilePreviewPanel({
   const name = nameOf(path);
   const sub = displaySubpath(path, cwd, home);
   const lineBadge = active.line ? (active.endLine ? `:${active.line}–${active.endLine}` : `:${active.line}`) : '';
-  const stale = !data || data.path !== path;
   const effectiveMode: 'preview' | 'code' = previewKind ? mode : 'code';
+  const clampedWidth = width !== null ? (maxW !== null ? Math.min(Math.max(width, 320), maxW) : width) : null;
+  const panelStyle: Record<string, string> = {};
+  if (clampedWidth !== null) panelStyle['--preview-width'] = `${clampedWidth}px`;
+  if (maxW !== null) panelStyle['--preview-max-width'] = `${maxW}px`;
 
   let body: React.ReactNode;
   if (loading && stale) {
@@ -371,8 +435,8 @@ export default function FilePreviewPanel({
         </div>
       </div>
     );
-  } else if (data?.type === 'dir') {
-    body = <DirPreviewBody listing={data} onOpen={(p) => onOpenPath(p)} />;
+  } else if (currentData?.type === 'dir') {
+    body = <DirPreviewBody listing={currentData} onOpen={(p) => onOpenPath(p)} />;
   } else if (fileInfo && isText) {
     if (effectiveMode === 'preview' && previewKind === 'md') {
       body = <MdPreviewBody text={fileInfo.text!} base={parentOf(fileInfo.path)} hash={active.hash} rev={active.rev} />;
@@ -459,7 +523,7 @@ export default function FilePreviewPanel({
       <aside
         ref={panelRef}
         className={`file-preview-panel${resizing ? ' resizing' : ''}`}
-        style={width ? ({ '--preview-width': `${width}px` } as React.CSSProperties) : undefined}
+        style={Object.keys(panelStyle).length ? (panelStyle as React.CSSProperties) : undefined}
         aria-label={`Просмотр файла: ${name}`}
       >
         <div
@@ -476,12 +540,13 @@ export default function FilePreviewPanel({
             if (!panel || !parent) return;
             const cur = panel.getBoundingClientRect().width;
             const containerW = parent.getBoundingClientRect().width;
+            const siblingW = siblingPanelWidth(panel);
             if (e.key === 'ArrowLeft') {
               e.preventDefault();
-              persistWidth(clampPreviewWidth(cur + 32, containerW));
+              persistWidth(clampPreviewWidth(cur + 32, containerW, siblingW));
             } else if (e.key === 'ArrowRight') {
               e.preventDefault();
-              persistWidth(clampPreviewWidth(cur - 32, containerW));
+              persistWidth(clampPreviewWidth(cur - 32, containerW, siblingW));
             }
           }}
         />
@@ -526,8 +591,8 @@ export default function FilePreviewPanel({
           </div>
         )}
         <header className="file-preview-head">
-          <span className={`file-preview-icon${data?.type === 'dir' ? ' dir' : ''}`}>
-            {data?.type === 'dir' ? <IconFolder size={17} /> : IMAGE_EXT.has(extOf(path)) ? <IconImage size={17} /> : <IconFile size={17} />}
+          <span className={`file-preview-icon${currentData?.type === 'dir' ? ' dir' : ''}`}>
+            {currentData?.type === 'dir' ? <IconFolder size={17} /> : IMAGE_EXT.has(extOf(path)) ? <IconImage size={17} /> : <IconFile size={17} />}
           </span>
           <div className="file-preview-title-wrap" title={path}>
             <div className="file-preview-title">
@@ -579,7 +644,7 @@ export default function FilePreviewPanel({
             </button>
           </div>
         </header>
-        {data && !stale && (
+        {currentData && (
           <div className="file-preview-toolbar">
             {previewKind && (
               <div className="seg small">
@@ -614,9 +679,9 @@ export default function FilePreviewPanel({
               </>
             )}
             <span className="files-facts ellipsis file-preview-facts">
-              {data.type === 'dir'
-                ? plural(data.entries.length, 'элемент', 'элемента', 'элементов')
-                : `${bytes(data.size)} · ${relTime(data.mtime)}`}
+              {currentData.type === 'dir'
+                ? plural(currentData.entries.length, 'элемент', 'элемента', 'элементов')
+                : `${bytes(currentData.size)} · ${relTime(currentData.mtime)}`}
             </span>
             <button
               type="button"
@@ -629,7 +694,7 @@ export default function FilePreviewPanel({
             </button>
           </div>
         )}
-        {deleted && (
+        {deleted && !stale && (
           <div className="files-banner" role="alert">
             <span>Файл удалён с диска.</span>
           </div>

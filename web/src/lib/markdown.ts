@@ -2,7 +2,7 @@ import { Marked } from 'marked';
 import DOMPurify from 'dompurify';
 import { toast } from './toast';
 import { followPathLink } from './files';
-import { extractFileHref, headingSlug } from './filePreview';
+import { extractFileHref, filesUrl, headingSlug, resolvePath } from './filePreview';
 export { extractFileHref, headingSlug } from './filePreview';
 import hljs from 'highlight.js/lib/core';
 import bash from 'highlight.js/lib/languages/bash';
@@ -94,12 +94,24 @@ if (typeof DOMPurify.addHook === 'function') {
   // Intercept file:// and local paths before DOMPurify strips unknown URI schemes.
   DOMPurify.addHook('beforeSanitizeAttributes', (node) => {
     if (node.tagName === 'A') {
+      node.removeAttribute('data-file-uri');
+      node.removeAttribute('data-line');
+      node.removeAttribute('data-end-line');
+      node.removeAttribute('data-hash');
       const href = node.getAttribute('href') || '';
       const file = extractFileHref(href);
       if (file) {
         node.removeAttribute('href');
         node.setAttribute('data-path', file.path);
-        if (file.isFileUri) node.setAttribute('data-file-uri', '1');
+        if (file.line) node.setAttribute('data-line', String(file.line));
+        if (file.endLine) node.setAttribute('data-end-line', String(file.endLine));
+        if (file.hash) node.setAttribute('data-hash', file.hash);
+        if (file.isFileUri) {
+          node.setAttribute('data-file-uri', '1');
+          const abs = resolvePath(file.path, null, undefined);
+          // Give file:// links a real internal href immediately so Tab/Enter focus works out of the box.
+          if (abs) node.setAttribute('href', filesUrl(abs, file.line));
+        }
       }
     }
     if (node.tagName === 'IMG') {
@@ -115,7 +127,8 @@ if (typeof DOMPurify.addHook === 'function') {
   DOMPurify.addHook('afterSanitizeAttributes', (node) => {
     if (node.tagName === 'A') {
       const href = node.getAttribute('href') || '';
-      if (!/^(https?:|mailto:|#)/i.test(href)) {
+      const isInternalFile = node.getAttribute('data-file-uri') === '1' && href.startsWith('/files/');
+      if (!isInternalFile && !/^(https?:|mailto:|#)/i.test(href)) {
         node.removeAttribute('href');
       } else if (/^(https?:|mailto:)/i.test(href)) {
         node.setAttribute('target', '_blank');
@@ -135,7 +148,10 @@ const PURIFY_CFG = {
     'a', 'b', 'blockquote', 'br', 'code', 'del', 'div', 'em', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'hr', 'i', 'img', 'input',
     'li', 'ol', 'p', 'pre', 's', 'span', 'strong', 'sub', 'sup', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul', 'button', 'details', 'summary',
   ],
-  ALLOWED_ATTR: ['href', 'class', 'title', 'src', 'alt', 'type', 'checked', 'disabled', 'data-copy', 'data-path', 'data-file-uri', 'data-image-path', 'align', 'start'],
+  ALLOWED_ATTR: [
+    'href', 'class', 'title', 'src', 'alt', 'type', 'checked', 'disabled',
+    'data-copy', 'data-path', 'data-file-uri', 'data-line', 'data-end-line', 'data-hash', 'data-image-path', 'align', 'start',
+  ],
 };
 
 const cache = new Map<string, string>();
@@ -160,7 +176,10 @@ export function renderMarkdown(src: string, useCache = true): string {
 /** Delegated click handler for the copy buttons, anchor links, and file links inside rendered markdown. */
 export function handleMarkdownClick(e: React.MouseEvent) {
   const target = e.target as HTMLElement;
-  if (followPathLink(target, { fullPage: e.metaKey || e.ctrlKey || e.shiftKey })) {
+  const modified = e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0;
+  // Let Cmd/Ctrl/Shift-click on real internal file anchors use native browser open-in-new-tab behavior.
+  if (modified && target.closest<HTMLAnchorElement>('a[data-path][href^="/files/"]')) return;
+  if (followPathLink(target, { fullPage: modified })) {
     e.preventDefault();
     return;
   }

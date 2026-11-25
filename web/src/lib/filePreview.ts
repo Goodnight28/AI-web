@@ -14,6 +14,10 @@ export interface PathRef {
   hash?: string;
 }
 
+export interface ExtractedFileHref extends PathRef {
+  isFileUri: boolean;
+}
+
 export interface PreviewTab {
   path: string;
   line?: number;
@@ -31,6 +35,13 @@ export interface PreviewState {
 
 export const EMPTY_PREVIEW: PreviewState = { tabs: [], active: null };
 const MAX_TABS = 12;
+const EXPLICIT_FORBIDDEN = /[\0\r\n]/;
+
+/** /home/dev/x → /files/home/dev/x */
+export function filesUrl(p: string, line?: number) {
+  const tail = p === '/' ? '' : p.slice(1).split('/').map(encodeURIComponent).join('/');
+  return `/files/${tail}${line ? `?line=${line}` : ''}`;
+}
 
 function safeDecodePath(raw: string): string {
   try {
@@ -45,10 +56,11 @@ function safeDecodePath(raw: string): string {
 }
 
 /**
- * Extracts a local file path (keeping optional `#L10-L20` or `#section` fragment) from a markdown link or image URL.
- * Supports `file:///abs/path`, `file://localhost/abs/path`, `file:/abs/path`, and relative/absolute paths without a URI scheme.
+ * Extracts a local file path and separate line/range/anchor metadata from a markdown link or image URL.
+ * Parses `#...` fragments and `:line` suffixes before percent-decoding so encoded `#` (`%23`) or `:` (`%3A`)
+ * remain part of the filename.
  */
-export function extractFileHref(rawHref: string): { path: string; isFileUri: boolean } | null {
+export function extractFileHref(rawHref: string): ExtractedFileHref | null {
   const href = rawHref.trim();
   if (!href || href.startsWith('#') || href.startsWith('//')) return null;
 
@@ -63,15 +75,48 @@ export function extractFileHref(rawHref: string): { path: string; isFileUri: boo
     return null;
   }
 
-  const hashIdx = body.indexOf('#');
-  const pathPart = hashIdx >= 0 ? body.slice(0, hashIdx) : body;
-  const hashPart = hashIdx >= 0 ? body.slice(hashIdx) : '';
-  if (!pathPart) return null;
-  const qIdx = isFileUri ? pathPart.indexOf('?') : -1;
-  const cleanPath = qIdx >= 0 ? pathPart.slice(0, qIdx) : pathPart;
-  if (!cleanPath) return null;
+  let line: number | undefined;
+  let endLine: number | undefined;
+  let hash: string | undefined;
 
-  return { path: safeDecodePath(cleanPath) + hashPart, isFileUri };
+  const hashIdx = body.indexOf('#');
+  let rawPath = hashIdx >= 0 ? body.slice(0, hashIdx) : body;
+  const frag = hashIdx >= 0 ? body.slice(hashIdx + 1) : '';
+  if (frag) {
+    const lm = /^L(\d+)(?:-L?(\d+))?$/i.exec(frag);
+    if (lm) {
+      line = Number(lm[1]) || undefined;
+      endLine = Number(lm[2]) || undefined;
+      if (line && endLine && endLine < line) endLine = undefined;
+    } else {
+      hash = safeDecodePath(frag);
+    }
+  }
+
+  const qIdx = isFileUri ? rawPath.indexOf('?') : -1;
+  if (qIdx >= 0) rawPath = rawPath.slice(0, qIdx);
+
+  if (!line) {
+    const cm = /^(.+?):(\d+)(?:(?::\d+)|(?:-(\d+)))?$/.exec(rawPath);
+    if (cm) {
+      rawPath = cm[1];
+      line = Number(cm[2]) || undefined;
+      endLine = Number(cm[3]) || undefined;
+      if (line && endLine && endLine < line) endLine = undefined;
+    }
+  }
+
+  if (!rawPath) return null;
+  const decoded = safeDecodePath(rawPath);
+  if (!decoded || decoded.length > 4096 || EXPLICIT_FORBIDDEN.test(decoded)) return null;
+
+  return {
+    path: decoded,
+    isFileUri,
+    ...(line ? { line } : {}),
+    ...(endLine ? { endLine } : {}),
+    ...(hash ? { hash } : {}),
+  };
 }
 
 /** Resolves `src/a.ts`, `./a`, `~/x`, `/etc/x` against the chat's folder. */
@@ -94,7 +139,6 @@ export function resolvePath(raw: string, base: string | null | undefined, home: 
 }
 
 const PATH_CHARS = /^[\p{L}\p{N}_.@+~/-]+$/u;
-const EXPLICIT_FORBIDDEN = /[\0\r\n]/;
 
 /** `server/src/index.ts:419` or `file.md#L10-L20` → path + line/range/hash. */
 export function parsePathRef(text: string, opts: { explicit?: boolean } = {}): PathRef | null {
@@ -108,21 +152,18 @@ export function parsePathRef(text: string, opts: { explicit?: boolean } = {}): P
   let endLine: number | undefined;
   let hash: string | undefined;
 
-  const hashIdx = body.indexOf('#');
+  const hashIdx = body.lastIndexOf('#');
   if (hashIdx >= 0) {
     const frag = body.slice(hashIdx + 1);
-    body = body.slice(0, hashIdx);
     const lm = /^L(\d+)(?:-L?(\d+))?$/i.exec(frag);
     if (lm) {
+      body = body.slice(0, hashIdx);
       line = Number(lm[1]) || undefined;
       endLine = Number(lm[2]) || undefined;
       if (line && endLine && endLine < line) endLine = undefined;
-    } else if (frag) {
-      try {
-        hash = decodeURIComponent(frag);
-      } catch {
-        hash = frag;
-      }
+    } else if (frag && opts.explicit) {
+      body = body.slice(0, hashIdx);
+      hash = safeDecodePath(frag);
     }
   }
 
@@ -220,8 +261,15 @@ export function closePreviewTab(state: PreviewState, path: string): PreviewState
   return { tabs, active: nextActive };
 }
 
-export function clampPreviewWidth(width: number, containerWidth: number): number {
+/** Maximum width the preview panel may take while leaving at least 340 px for the chat alongside sibling panels. */
+export function maxPreviewWidth(containerWidth: number, siblingWidth = 0): number {
   const min = 320;
-  const max = Math.max(min, Math.min(containerWidth - 340, Math.round(containerWidth * 0.72)));
+  const available = Math.max(0, containerWidth - siblingWidth);
+  return Math.round(Math.max(min, Math.min(available - 340, Math.round(available * 0.72))));
+}
+
+export function clampPreviewWidth(width: number, containerWidth: number, siblingWidth = 0): number {
+  const min = 320;
+  const max = maxPreviewWidth(containerWidth, siblingWidth);
   return Math.round(Math.min(Math.max(width, min), max));
 }
