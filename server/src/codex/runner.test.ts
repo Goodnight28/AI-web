@@ -45,6 +45,23 @@ test('codex runner: image tool progress keeps the last real message in the strea
   } finally { done(); }
 });
 
+test('codex runner: started commands and searches carry structured input and live output in stream blocks', async () => {
+  const { runner, events, done } = await setup([startedTurn('t1', 'u1')]);
+  try {
+    runner.send('Проверь тесты', 'u1');
+    await up(runner, 'u1');
+    note(runner, 'item/started', { turnId: 't1', item: { type: 'commandExecution', id: 'cmd1', command: 'npm test' } });
+    note(runner, 'item/commandExecution/outputDelta', { turnId: 't1', itemId: 'cmd1', delta: 'running...\n' });
+    note(runner, 'item/commandExecution/outputDelta', { turnId: 't1', itemId: 'cmd1', delta: 'PASS\n' });
+    note(runner, 'item/started', { turnId: 't1', item: { type: 'webSearch', id: 'ws1', query: 'node test' } });
+    const snap = runner.snapshot();
+    assert.deepEqual(snap.stream?.blocks[0], { i: 0, itemId: 'cmd1', type: 'tool_use', name: 'Bash', text: 'running...\nPASS\n', input: { command: 'npm test' } });
+    assert.deepEqual(snap.stream?.blocks[1], { i: 1, itemId: 'ws1', type: 'tool_use', name: 'WebSearch', text: '', input: { query: 'node test' } });
+    const stream = events.filter((e) => e.type === 'stream').flatMap((e) => e.events);
+    assert.ok(stream.some((e) => e.k === 'block' && e.itemId === 'cmd1' && e.input?.command === 'npm test'));
+  } finally { done(); }
+});
+
 const turn = (id: string, status = 'inProgress', extra: object = {}) => ({ id, status, items: [], error: null, durationMs: 5, ...extra });
 const ev = (method: string, params: object) => ({ method, params: { threadId: TH, ...params } });
 const started = (id: string) => ev('turn/started', { turn: turn(id) });

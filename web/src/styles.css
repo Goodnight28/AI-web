@@ -790,11 +790,19 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 .activity-head { display: flex; align-items: center; gap: 7px; max-width: 100%; padding: 4px 8px 4px 2px; margin: 1px 0; border-radius: 7px; font-size: 13px; color: var(--muted); text-align: left; min-width: 0; -webkit-user-select: none; user-select: none; }
 .activity-head:hover { color: var(--text-2); background: var(--surface-2); }
 .activity.open > .activity-head .chev { transform: rotate(90deg); }
+.activity.live > .activity-head { color: var(--text-2); }
 .activity-text { min-width: 0; }
-.activity-current { color: var(--text-2); font-family: var(--mono); font-size: 12px; }
+.activity-current { color: var(--muted); font-family: var(--mono); font-size: 12px; min-width: 0; flex: 1 2 auto; }
+.activity-current::before { content: '· '; color: var(--border-strong); }
 .activity-errors { flex-shrink: 0; color: var(--danger); font-size: 12px; }
 .activity-body { border-left: 2px solid var(--border); margin: 2px 0 6px 7px; padding-left: 12px; }
 .activity-body .row { max-width: none; padding: 0; }
+.thinking.live > .thinking-head { color: var(--text-2); }
+.tool.live { border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }
+.tool-result.live .tool-pre.live-output { max-height: 280px; }
+.status-toggle { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; padding: 2px 6px 2px 2px; margin: -2px 0 -2px -2px; border-radius: 6px; text-align: left; color: inherit; }
+.status-toggle:hover { background: var(--surface-2); color: var(--text); }
+.status-toggle.open .chev { transform: rotate(90deg); }
 .spinner.small { width: 10px; height: 10px; border-width: 1.5px; }
 
 /* ---------- composer bar: pickers, context ring, stop ---------- */
@@ -1013,6 +1021,7 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
   .ctx-meter:hover:not([aria-expanded='true']),
   .group-row:hover,
   .activity-head:hover,
+  .status-toggle:hover,
   .tool-head:hover,
   .icon-btn:hover,
   .popover-option:hover:not(.on),

@@ -675,6 +675,7 @@ export function toClientItem(e: any, seq: number, kind: Kind, full = false): Cli
       ...base,
       kind: 'assistant',
       msgId: m.id,
+      itemId: typeof e.itemId === 'string' ? e.itemId : undefined,
       model: m.model,
       effort: typeof e.effort === 'string' ? e.effort : undefined,
       blockIndex: typeof e.apiBlockIndex === 'number' ? e.apiBlockIndex : undefined,

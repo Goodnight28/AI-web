@@ -38,11 +38,17 @@ export interface PendingRequest {
 
 export interface StreamBlock {
   i: number;
-  /** Codex item identity, independent of snapshot block numbering. */
+  /** Codex item identity, Gemini toolCallId/block id, or Claude tool_use id. */
   itemId?: string;
   type: string;
   name?: string;
   text: string;
+  /** Structured tool input available while a tool is running (Codex/Gemini). */
+  input?: unknown;
+  /** True when `text` accumulates partial JSON arguments (Claude `input_json_delta`), not tool output. */
+  inputJson?: boolean;
+  /** Live execution status for tools before persistence. */
+  status?: 'pending' | 'in_progress' | 'completed' | 'failed';
 }
 
 export interface StreamSnapshot {
@@ -634,8 +640,24 @@ export class Runner implements ChatRunner {
         break;
       case 'content_block_start': {
         const b = ev.content_block || {};
-        snap?.blocks.push({ i: ev.index, type: b.type, name: b.name, text: '' });
-        this.queue({ k: 'block', i: ev.index, type: b.type, name: b.name });
+        const itemId = typeof b.id === 'string' ? b.id : undefined;
+        const inputJson = b.type === 'tool_use' || b.type === 'server_tool_use' ? true : undefined;
+        snap?.blocks.push({
+          i: ev.index,
+          ...(itemId ? { itemId } : {}),
+          type: b.type,
+          name: b.name,
+          text: '',
+          ...(inputJson ? { inputJson } : {}),
+        });
+        this.queue({
+          k: 'block',
+          i: ev.index,
+          ...(itemId ? { itemId } : {}),
+          type: b.type,
+          name: b.name,
+          ...(inputJson ? { inputJson } : {}),
+        });
         break;
       }
       case 'content_block_delta': {

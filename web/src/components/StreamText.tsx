@@ -8,10 +8,10 @@ const StreamChunk = memo(function StreamChunk({ src }: { src: string }) {
   return <div className="md-chunk"><MarkdownContent text={src} cache={false} /></div>;
 });
 
-export function StreamText({ text }: { text: string }) {
+export function StreamText({ text, className = '' }: { text: string; className?: string }) {
   const { settled, tail } = useMemo(() => splitSettled(text), [text]);
   return (
-    <div className="md streaming" onClick={handleMarkdownClick}>
+    <div className={`md streaming${className ? ` ${className}` : ''}`} onClick={handleMarkdownClick}>
       {settled.map((src, k) => (
         <StreamChunk key={k} src={src} />
       ))}

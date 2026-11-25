@@ -42,6 +42,10 @@ export interface ClientBlock {
   name?: string;
   input?: any;
   truncated?: boolean;
+  /** Live streaming output for an in-flight tool before its persisted tool_result arrives. */
+  liveOutput?: string;
+  /** Live execution status for an in-flight tool block. */
+  status?: 'pending' | 'in_progress' | 'completed' | 'failed';
 }
 
 export interface ChatFile {
@@ -157,6 +161,9 @@ export interface StreamBlock {
   type: string;
   name?: string;
   text: string;
+  input?: any;
+  inputJson?: boolean;
+  status?: 'pending' | 'in_progress' | 'completed' | 'failed';
 }
 
 export interface StreamSnapshot {
