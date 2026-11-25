@@ -1,8 +1,12 @@
+import { useEffect, useState } from 'react';
+import { api } from '../lib/api';
 import { useStore } from '../lib/store';
 import { navigate, useRoute } from '../lib/router';
 import { fmtDateTime, fmtTime } from '../lib/format';
-import type { CodexWindow } from '../lib/types';
-import { IconClaude, IconOpenAI } from './icons';
+import type { CodexWindow, RateLimits } from '../lib/types';
+import { IconClaude, IconOpenAI, IconSparkle } from './icons';
+
+type GeminiLimits = Required<Pick<RateLimits, 'fiveHour' | 'sevenDay' | 'at'>>;
 
 function severity(p: number) {
   return p >= 90 ? 'crit' : p >= 70 ? 'warn' : 'ok';
@@ -52,17 +56,50 @@ export function windowLabel(minutes?: number): string {
   return `${minutes} мин`;
 }
 
+function GeminiQuotaMini() {
+  const account = useStore((s) => s.bootstrap?.gemini);
+  const [limits, setLimits] = useState<GeminiLimits | null>();
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    setLimits(undefined);
+    async function refresh() {
+      try {
+        const result = await api.get<{ limits: GeminiLimits | null }>('/api/gemini/limits', controller.signal);
+        if (!controller.signal.aborted) setLimits(result.limits ?? null);
+      } catch {
+        if (!controller.signal.aborted) setLimits(null);
+      }
+      if (!controller.signal.aborted) timer = setTimeout(() => void refresh(), 5 * 60_000);
+    }
+    void refresh();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [account]);
+
+  return <div className="rl-service" role="group" aria-label="Лимиты Gemini" aria-busy={limits === undefined}
+    title={limits ? `Лимиты Gemini · обновлено в ${fmtTime(limits.at)}` : 'Лимиты Gemini'}>
+    <span className="rl-mark rl-mark-gemini" role="img" aria-label="Gemini"><IconSparkle size={24} /></span>
+    {limits === null ? <span className="rl-quota-unavailable">Квоты недоступны</span> : <div className="rl-windows">
+      {limits ? <>
+        <Meter label="5 часов" value={limits.fiveHour.utilization} resetsAt={limits.fiveHour.resetsAt} />
+        <Meter label="Неделя" value={limits.sevenDay.utilization} resetsAt={limits.sevenDay.resetsAt} />
+      </> : <><MeterSkeleton label="5 часов" /><MeterSkeleton label="Неделя" /></>}
+    </div>}
+  </div>;
+}
+
 export function RateLimitMini() {
   const route = useRoute();
   const rl = useStore((s) => s.rateLimits);
   const bootstrap = useStore((s) => s.bootstrap);
   const account = bootstrap?.codex;
   const codex = account?.loggedIn ? account.limits : null;
+  const geminiLoggedIn = bootstrap?.gemini?.loggedIn;
   const claude = rl && (rl.fiveHour || rl.sevenDay);
   const windows = codex ? [codex.primary, codex.secondary].filter((w): w is CodexWindow => Boolean(w)) : [];
   const claudeLoading = !rl && (!bootstrap || bootstrap.defaults.subscription);
   const codexLoading = !codex && (!bootstrap || Boolean(account?.pending || account?.loggedIn));
-  if (!claude && !windows.length && !claudeLoading && !codexLoading) return null;
+  if (!claude && !windows.length && !claudeLoading && !codexLoading && !geminiLoggedIn) return null;
   return (
     <div className="rate-limits">
       {(claude || claudeLoading) && (
@@ -88,6 +125,7 @@ export function RateLimitMini() {
           </div>
         </a>
       )}
+      {geminiLoggedIn && <GeminiQuotaMini />}
     </div>
   );
 }
