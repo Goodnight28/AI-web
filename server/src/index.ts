@@ -12,6 +12,7 @@ import type { WebSocket } from 'ws';
 import { LoginBrowser } from './login-browser.ts';
 import { createBrowserRuntime, browserAvailability, LOGIN_BROWSER_DIR } from './login-browser-runtime.ts';
 import { ClaudeLogin, codexLoginAdapter } from './login-providers.ts';
+import { claudeExecutable } from './claude-cli.ts';
 import { registerLoginBrowserRoutes } from './login-browser-routes.ts';
 import { WorkBrowser, registerWorkBrowserRoutes } from './work-browser.ts';
 import { AgentBrowser, agentBrowserConfig, registerAgentBrowserControl, registerAgentBrowserRoutes } from './agent-browser.ts';
@@ -25,6 +26,7 @@ import { ArchiveCleanup } from './codex/archive-cleanup.ts';
 import { CAPACITY_CONTINUE, savedCapacityTurnId } from './codex/capacity.ts';
 import { CodexCatalog } from './codex/catalog.ts';
 import { CodexHost } from './codex/host.ts';
+import { registerCodexInstallRoutes } from './codex/install.ts';
 import { codexConfigArgs, codexThreadConfig, projectSkillRoot, syncCodexEnv } from './codex/env-sync.ts';
 import { CodexAccount } from './codex/account.ts';
 import { CodexTitles } from './codex/titles.ts';
@@ -789,7 +791,8 @@ async function codexBootstrap() {
 
 // Prior process is gone (systemd KillMode=control-group); discard crash leftovers.
 fs.rmSync(path.join(LOGIN_BROWSER_DIR, 'sessions'), { recursive: true, force: true });
-const claudeLogin = new ClaudeLogin(() => config.claudePath);
+const claudeLogin = new ClaudeLogin(() => claudeExecutable(config.claudePath) ?? config.claudePath);
+const stopCodexInstall = registerCodexInstallRoutes(app, () => config.codexPath);
 const loginBrowser = new LoginBrowser({
   createRuntime: (size) => createBrowserRuntime(size),
   providers: {
@@ -1935,6 +1938,7 @@ await app.listen({ host: config.host, port: config.port });
 console.log(`claude-web listening on http://${config.host}:${config.port}`);
 
 function shutdown() {
+  stopCodexInstall();
   const browsersClosed = [loginBrowser.stop(), workBrowser.stop(), agentBrowser.stop()];
   codexTitles.stop();
   runners.closeAll();

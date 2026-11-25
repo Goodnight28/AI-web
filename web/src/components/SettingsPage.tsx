@@ -5,6 +5,7 @@ import { loadBootstrap, useStore } from '../lib/store';
 import { toast } from '../lib/toast';
 import { IconClaude, IconOpenAI, IconLogout, IconMenu, IconMoon, IconSun, IconChevron } from './icons';
 import { LoginBrowser, type LoginProvider } from './LoginBrowser';
+import { CodexInstallButton } from './CodexInstallButton';
 interface WebSession { id: string; ip: string; device: string; createdAt: number; lastSeenAt: number; current: boolean }
 interface Account { installed: boolean; loggedIn: boolean; plan?: string }
 
@@ -64,6 +65,12 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
     try { const r = await api.get<{ sessions: WebSession[] }>('/api/auth/sessions'); setSessions(r.sessions); setSessionError(''); }
     catch (e) { setSessionError((e as Error).message); }
   }, []);
+  const codexInstalled = useCallback((openLogin: boolean) => {
+    setAccounts((previous) => ({ ...previous, codex: { installed: true, loggedIn: false } }));
+    if (openLogin) setLoginProvider('codex');
+    void refreshAccounts();
+    void loadBootstrap().catch(() => {});
+  }, [refreshAccounts]);
   useEffect(() => { void refreshAccounts(); }, [refreshAccounts, codexLoggedIn]);
   useEffect(() => { void loadSessions(); }, [loadSessions]);
   async function revoke(id: string) {
@@ -97,6 +104,7 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
               {account?.loggedIn && <details className="settings-account-menu"><summary aria-label={`Действия аккаунта ${name}`}>•••</summary><div><button onClick={(e) => { e.currentTarget.closest('details')!.open = false; setLoginProvider(provider); }}>Сменить аккаунт</button><button onClick={(e) => { e.currentTarget.closest('details')!.open = false; setConfirmOut(provider); }}>Выйти из {name}</button></div></details>}
             </div>
             {account && !account.loggedIn && account.installed && <button className="btn btn-primary settings-account-login" disabled={busy} onClick={() => setLoginProvider(provider)}>Войти в {name}</button>}
+            {provider === 'codex' && account && !account.installed && <CodexInstallButton onInstalled={codexInstalled} />}
             {error && <div className="settings-account-error"><span>{error}</span><button className="link-btn" onClick={() => void refreshAccounts()}>Повторить</button></div>}
             {confirmOut === provider && <div className="settings-account-confirm"><span>Выйти из {name}?</span><button className="btn btn-small btn-danger" disabled={busy} onClick={() => void disconnect(provider)}>Выйти</button><button className="btn btn-small" onClick={() => setConfirmOut(null)}>Отмена</button></div>}
           </div>;
