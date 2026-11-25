@@ -270,9 +270,12 @@ export function ModePicker({ value, onChange, engine = 'claude', loading = false
   const { open, setOpen, ref, popRef } = usePopover();
   if (loading || !boot || (engine === 'codex' && boot.codex?.pending) || !modes.length) return <PickerSkeleton mode />;
   const label = MODE_LABELS[value]?.label || value;
+  const hint = (mode: PermissionMode) => engine === 'gemini' && mode === 'auto'
+    ? 'Правки и команды в песочнице — автоматически. Рискованные команды требуют подтверждения.'
+    : MODE_LABELS[mode]?.hint;
   return (
     <div className="picker mode-picker" ref={ref}>
-      <button className={`pill mode-pill mode-${value}${open ? ' on' : ''}`} onClick={() => setOpen(!open)} aria-expanded={open} title={MODE_LABELS[value]?.hint || 'Режим подтверждений'}>
+      <button className={`pill mode-pill mode-${value}${open ? ' on' : ''}`} onClick={() => setOpen(!open)} aria-expanded={open} title={hint(value) || 'Режим подтверждений'}>
         <IconShield size={15} />
         <span className="mode-label ellipsis">{label}</span>
       </button>
@@ -291,7 +294,7 @@ export function ModePicker({ value, onChange, engine = 'claude', loading = false
               >
                 <span className="option-main">
                   <span className={`option-label mode-text-${m}`}>{MODE_LABELS[m]?.label || m}</span>
-                  <span className="option-desc">{MODE_LABELS[m]?.hint}</span>
+                  <span className="option-desc">{hint(m)}</span>
                 </span>
                 {m === value && <IconCheck size={15} />}
               </button>

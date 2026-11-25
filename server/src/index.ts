@@ -21,6 +21,7 @@ import { registerGeminiAccount } from './gemini/login.ts';
 import { geminiLimits } from './gemini/quota.ts';
 import { GEMINI_MODES, GeminiRunner } from './gemini/runner.ts';
 import { geminiError } from './gemini/transport.ts';
+import { registerGitHubAccount } from './github-account.ts';
 import { AgentBrowser, agentBrowserConfig, registerAgentBrowserControl, registerAgentBrowserRoutes } from './agent-browser.ts';
 import { GitChangesError, gitWorkspaceChanges, gitWorkspaceFileDiff } from './git-changes.ts';
 import { chatWorktreeBranch, createChatWorktree, type ChatWorktree } from './git-worktree.ts';
@@ -836,6 +837,7 @@ const stopGeminiLogin = registerGeminiAccount(app, {
   binary: () => config.geminiPath,
   closeRunners: () => { for (const runner of runners.all()) if (runner.engine === 'gemini') runner.close(); },
 });
+const stopGitHubLogin = registerGitHubAccount(app, browserAccess);
 const agentBrowser = new AgentBrowser(() => createBrowserRuntime({ width: 1200, height: 800 }, { agent: true }));
 registerAgentBrowserRoutes(app, { ...browserAccess, manager: agentBrowser });
 
@@ -2037,6 +2039,7 @@ function shutdown() {
   stopCodexInstall();
   stopGeminiInstall();
   stopGeminiLogin();
+  stopGitHubLogin();
   const browsersClosed = [loginBrowser.stop(), workBrowser.stop(), agentBrowser.stop()];
   codexTitles.stop();
   runners.closeAll();
