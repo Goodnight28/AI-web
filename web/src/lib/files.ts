@@ -5,6 +5,8 @@ import { navigate } from './router';
 import { useStore } from './store';
 import { toast } from './toast';
 import { prepareImagePreviews } from './imagePreviews';
+import { parsePathRef, resolvePath, type OpenFileOptions, type PathRef } from './filePreview';
+export { parsePathRef, resolvePath, type OpenFileOptions, type PathRef } from './filePreview';
 
 export interface FileEntry {
   name: string;
@@ -67,8 +69,23 @@ export function crumbs(p: string, home?: string) {
   return out;
 }
 
-/** Opens a file from a chat; `find` (an edit's new text) is highlighted and scrolled to. */
-export function openFile(p: string, opts: { line?: number; find?: string } = {}) {
+type FilePreviewHandler = (path: string, opts: OpenFileOptions) => void;
+let previewHandler: FilePreviewHandler | null = null;
+
+/** Registers the in-chat side preview panel while a chat view is mounted. */
+export function setFilePreviewHandler(fn: FilePreviewHandler | null): () => void {
+  previewHandler = fn;
+  return () => {
+    if (previewHandler === fn) previewHandler = null;
+  };
+}
+
+/** Opens a file; inside a chat opens the side preview panel unless `fullPage` is set. */
+export function openFile(p: string, opts: OpenFileOptions = {}) {
+  if (!opts.fullPage && previewHandler) {
+    previewHandler(p, opts);
+    return;
+  }
   navigate(filesUrl(p, opts.line), false, opts.find ? { find: opts.find } : null);
 }
 
@@ -145,45 +162,12 @@ export async function trashPaths(paths: string[]): Promise<FileOperationResult[]
 
 // ---------- paths written in chat messages ----------
 
-/** Resolves `src/a.ts`, `./a`, `~/x`, `/etc/x` against the chat's folder. */
-export function resolvePath(raw: string, base: string | null | undefined, home: string | undefined): string | null {
-  let p = raw;
-  if (p === '~' || p.startsWith('~/')) {
-    if (!home) return null;
-    p = home + p.slice(1);
-  } else if (!p.startsWith('/')) {
-    if (!base) return null;
-    p = base + '/' + p;
-  }
-  const out: string[] = [];
-  for (const seg of p.split('/')) {
-    if (!seg || seg === '.') continue;
-    if (seg === '..') out.pop();
-    else out.push(seg);
-  }
-  return '/' + out.join('/');
-}
-
-const PATH_CHARS = /^[\p{L}\p{N}_.@+~/-]+$/u;
-
-/** `server/src/index.ts:419` → path + line. Only things that look like paths; the server says if they exist. */
-export function parsePathRef(text: string): { path: string; line?: number } | null {
-  const s = text.trim();
-  if (s.length < 3 || s.length > 300) return null;
-  const m = /^(.+?)(?::(\d+)(?:[-:]\d+)?|#L(\d+)(?:-L?\d+)?)?$/.exec(s);
-  if (!m) return null;
-  const path = m[1];
-  if (!PATH_CHARS.test(path) || path.startsWith('-') || !/\p{L}/u.test(path)) return null;
-  if (!path.includes('/') && !/\.[A-Za-z0-9]{1,10}$/.test(path)) return null;
-  const line = Number(m[2] || m[3]) || undefined;
-  return { path, line };
-}
-
 type Kind = 'file' | 'dir' | null;
 const known = new Map<string, { kind: Kind; at: number }>();
 const waiting = new Map<string, ((k: Kind) => void)[]>();
 let batchTimer = 0;
-const KNOWN_MS = 60_000;
+const KNOWN_FOUND_MS = 60_000;
+const KNOWN_MISSING_MS = 3_000;
 
 async function flushExists() {
   batchTimer = 0;
@@ -194,7 +178,7 @@ async function flushExists() {
   try {
     found = (await api.post<{ found: Record<string, 'file' | 'dir'> }>('/api/files/exists', { paths: batch.map(([p]) => p) })).found;
   } catch {
-    /* treat as missing, retried after KNOWN_MS */
+    /* treat as missing, retried after KNOWN_MISSING_MS */
   }
   for (const [p, cbs] of batch) {
     const kind = found[p] || null;
@@ -203,10 +187,10 @@ async function flushExists() {
   }
 }
 
-/** Whether a path exists; batched and cached for a minute. */
+/** Whether a path exists; batched and cached (briefly for misses so freshly created files appear quickly). */
 export function pathKind(p: string): Promise<Kind> {
   const k = known.get(p);
-  if (k && Date.now() - k.at < KNOWN_MS) return Promise.resolve(k.kind);
+  if (k && Date.now() - k.at < (k.kind ? KNOWN_FOUND_MS : KNOWN_MISSING_MS)) return Promise.resolve(k.kind);
   return new Promise((resolve) => {
     const list = waiting.get(p);
     if (list) list.push(resolve);
@@ -227,20 +211,58 @@ function linkifyImages(root: HTMLElement, base: string | null | undefined, home:
   }
 }
 
-/** Turns paths in rendered markdown (inline code, relative links) into links to the file manager. */
-function linkifyPaths(root: HTMLElement, base: string, home: string | undefined) {
+function setPathMeta(el: HTMLElement, abs: string, ref: PathRef, kind: 'file' | 'dir' | null) {
+  el.classList.add('path-link');
+  el.dataset.abs = abs;
+  if (ref.line) el.dataset.line = String(ref.line);
+  else delete el.dataset.line;
+  if (ref.endLine) el.dataset.endLine = String(ref.endLine);
+  else delete el.dataset.endLine;
+  if (ref.hash) el.dataset.hash = ref.hash;
+  else delete el.dataset.hash;
+  el.title = kind === 'dir'
+    ? 'Открыть папку'
+    : ref.line
+      ? (ref.endLine ? `Открыть файл на строках ${ref.line}–${ref.endLine}` : `Открыть файл на строке ${ref.line}`)
+      : 'Открыть файл';
+}
+
+/** Turns paths in rendered markdown (inline code, file:// and relative links) into clickable preview links. */
+function linkifyPaths(root: HTMLElement, base: string | null | undefined, home: string | undefined) {
   const els = root.querySelectorAll<HTMLElement>('.md :not(pre) > code:not([data-pl]), .md a[data-path]:not([data-pl])');
   for (const el of els) {
+    const isAnchor = el.tagName === 'A';
+    // Inline code inside a markdown link belongs to that link, not a separate relative path.
+    if (!isAnchor && el.closest('a')) {
+      el.dataset.pl = '1';
+      continue;
+    }
+    const ref = parsePathRef(isAnchor ? el.dataset.path || '' : el.textContent || '', { explicit: isAnchor });
+    if (!ref) {
+      el.dataset.pl = '1';
+      continue;
+    }
+    const abs = resolvePath(ref.path, base, home);
+    // Relative path before chat cwd is known: leave unmarked so it resolves once cwd loads.
+    if (!abs) continue;
     el.dataset.pl = '1';
-    const ref = parsePathRef(el.tagName === 'A' ? el.dataset.path || '' : el.textContent || '');
-    const abs = ref && resolvePath(ref.path, base, home);
-    if (!ref || !abs) continue;
-    void pathKind(abs).then((kind) => {
-      if (!kind || !el.isConnected) return;
-      el.classList.add('path-link');
+    const isFileUri = isAnchor && el.dataset.fileUri === '1';
+    if (isFileUri) {
+      setPathMeta(el, abs, ref, 'file');
+    } else if (isAnchor) {
+      // Allow immediate clicks while the existence check is in flight.
       el.dataset.abs = abs;
       if (ref.line) el.dataset.line = String(ref.line);
-      el.title = kind === 'dir' ? 'Открыть папку' : ref.line ? `Открыть файл на строке ${ref.line}` : 'Открыть файл';
+      if (ref.endLine) el.dataset.endLine = String(ref.endLine);
+      if (ref.hash) el.dataset.hash = ref.hash;
+    }
+    void pathKind(abs).then((kind) => {
+      if (!el.isConnected) return;
+      if (kind) {
+        setPathMeta(el, abs, ref, kind);
+      } else if (!isFileUri && isAnchor) {
+        delete el.dataset.abs;
+      }
     });
   }
 }
@@ -257,7 +279,7 @@ export function useFileLinks(root: HTMLElement | null, base: string | null | und
     };
     const run = () => {
       t = 0;
-      if (base) linkifyPaths(root, base, home);
+      linkifyPaths(root, base, home);
     };
     images();
     run();
@@ -274,12 +296,30 @@ export function useFileLinks(root: HTMLElement | null, base: string | null | und
 }
 
 /** Click on a linked path (from handleMarkdownClick). */
-export function followPathLink(target: HTMLElement): boolean {
-  const link = target.closest<HTMLElement>('.path-link');
-  if (!link?.dataset.abs) return false;
-  if (getSelection()?.toString()) return true; // selecting the text, not following
-  openFile(link.dataset.abs, { line: Number(link.dataset.line) || undefined });
-  return true;
+export function followPathLink(target: HTMLElement, opts: { fullPage?: boolean } = {}): boolean {
+  const link = target.closest<HTMLElement>('.path-link') || target.closest<HTMLElement>('a[data-path][data-abs]');
+  if (link?.dataset.abs) {
+    if (getSelection()?.toString()) return true; // selecting the text, not following
+    openFile(link.dataset.abs, {
+      line: Number(link.dataset.line) || undefined,
+      endLine: Number(link.dataset.endLine) || undefined,
+      hash: link.dataset.hash || undefined,
+      fullPage: opts.fullPage,
+    });
+    return true;
+  }
+  // Fallback if an explicit file:// link is clicked before the debounced MutationObserver pass runs.
+  const rawLink = target.closest<HTMLElement>('a[data-path][data-file-uri="1"]');
+  if (rawLink?.dataset.path) {
+    if (getSelection()?.toString()) return true;
+    const ref = parsePathRef(rawLink.dataset.path, { explicit: true });
+    const abs = ref && resolvePath(ref.path, null, undefined);
+    if (abs) {
+      openFile(abs, { line: ref.line, endLine: ref.endLine, hash: ref.hash, fullPage: opts.fullPage });
+      return true;
+    }
+  }
+  return false;
 }
 
 // ---------- uploads ----------

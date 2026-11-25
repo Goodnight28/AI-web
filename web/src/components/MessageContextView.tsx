@@ -1,21 +1,33 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { displayItems } from '../lib/chatDisplay';
 import { buildRows } from '../lib/chatRows';
 import { EngineContext } from '../lib/engine';
+import { useFileLinks } from '../lib/files';
 import { navigate } from '../lib/router';
 import { useStore } from '../lib/store';
+import { useChatFilePreview } from '../lib/useFilePreview';
 import type { Engine, WindowResult } from '../lib/types';
 import { ActivityGroup } from './ActivityGroup';
 import { ChatPageHeader } from './ChatHeader';
 import { MessageRow } from './MessageRow';
+
+const FilePreviewPanel = lazy(() =>
+  import('./FilePreviewPanel').catch((err) => {
+    location.reload();
+    throw err;
+  }),
+);
 
 export function MessageContextView({ id, message, engine, onMenu }: { id: string; message: string; engine?: Engine; onMenu: () => void }) {
   const session = useStore((s) => s.sessions.get(id));
   const [history, setHistory] = useState<WindowResult & { matchMissing?: boolean }>();
   const [error, setError] = useState('');
   const [open, setOpen] = useState<Set<string>>(() => new Set());
+  const [bodyEl, setBodyEl] = useState<HTMLDivElement | null>(null);
   const target = useRef<HTMLDivElement>(null);
+  useFileLinks(bodyEl, session?.cwd);
+  const preview = useChatFilePreview(`${id}:${message}`);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -35,13 +47,14 @@ export function MessageContextView({ id, message, engine, onMenu }: { id: string
   }, [rows]);
 
   return (
+    <div className={`chat-layout${preview.active ? ' has-file-preview' : ''}`}>
     <div className="page">
       <ChatPageHeader id={id} onMenu={onMenu} label="Результат поиска" />
       <div className="message-context-bar">
         <span>Результат поиска</span>
         <button className="btn btn-small" onClick={() => navigate(`/s/${id}`)}>К последним сообщениям</button>
       </div>
-      <div className="page-body message-context-body">
+      <div className="page-body message-context-body" ref={setBodyEl}>
         {error && <p className="git-note" role="alert">{error}</p>}
         {!history && !error && <p className="git-note" role="status"><span className="spinner" /> Загружаем сообщения…</p>}
         {history?.matchMissing && <p className="git-note">Совпадение не найдено в открытой истории. Показаны последние сообщения.</p>}
@@ -67,6 +80,26 @@ export function MessageContextView({ id, message, engine, onMenu }: { id: string
           })}
         </EngineContext.Provider>
       </div>
+    </div>
+    {preview.active && (
+      <Suspense
+        fallback={
+          <aside className="file-preview-panel" aria-label="Загрузка предпросмотра">
+            <div className="file-preview-state" role="status"><span className="spinner" /> Загрузка…</div>
+          </aside>
+        }
+      >
+        <FilePreviewPanel
+          tabs={preview.tabs}
+          active={preview.active}
+          cwd={session?.cwd}
+          onSelect={preview.select}
+          onCloseTab={preview.closeTab}
+          onClose={preview.close}
+          onOpenPath={preview.open}
+        />
+      </Suspense>
+    )}
     </div>
   );
 }
