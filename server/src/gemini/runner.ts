@@ -1,14 +1,16 @@
 import { randomUUID } from 'node:crypto';
-import type { ContentBlock, NewSessionResponse, PermissionOption, PromptResponse, RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption, SessionNotification, ToolCallUpdate } from '@agentclientprotocol/sdk';
+import type { ContentBlock, NewSessionResponse, PermissionOption, PromptResponse, RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption, SessionNotification, ToolCall, ToolCallUpdate } from '@agentclientprotocol/sdk';
 import { splitChatFiles } from '../chat-attachments.ts';
 import type { ChatRunner, UserContent } from '../engine.ts';
-import type { InflightMessage, PendingRequest, PermissionDecision, RunnerOptions, RunnerState } from '../runner.ts';
+import type { InflightMessage, PendingRequest, PermissionDecision, RunnerOptions, RunnerState, StreamBlock } from '../runner.ts';
 import type { PermissionMode } from '../state.ts';
 import { geminiHistory } from './history.ts';
+import { extractGeminiToolOutput, mergeToolCall, normalizeGeminiTool, type GeminiTool } from './tools.ts';
 import { acpTimeout, connectGemini, geminiError } from './transport.ts';
 
 export const GEMINI_MODES = ['default', 'acceptEdits', 'plan', 'auto'] as const satisfies readonly PermissionMode[];
 const acpMode = (mode: PermissionMode) => mode === 'acceptEdits' ? 'accept-edits' : mode;
+const MAX_LIVE_TOOL_OUTPUT = 64_000;
 
 export function geminiModels(options: SessionConfigOption[]) {
   const model = options.find((option) => option.category === 'model' && option.type === 'select');
@@ -30,8 +32,8 @@ function toContent(content: UserContent): ContentBlock[] {
   return content.map((entry) => entry.type === 'text' ? entry : { type: 'image', mimeType: entry.source.media_type, data: entry.source.data });
 }
 
-function toolName(tool: ToolCallUpdate) {
-  return tool.kind === 'execute' ? 'Bash' : tool.title || tool.kind || 'Инструмент Gemini';
+function capTail(text: string): string {
+  return text.length > MAX_LIVE_TOOL_OUTPUT ? text.slice(-MAX_LIVE_TOOL_OUTPUT) : text;
 }
 
 export class GeminiRunner implements ChatRunner {
@@ -49,9 +51,14 @@ export class GeminiRunner implements ChatRunner {
   private pending = new Map<string, Permission>();
   private interrupted = false;
   private turnId?: string;
-  private tools = new Map<string, ToolCallUpdate>();
+  private tools = new Map<string, GeminiTool>();
+  private toolBlocks = new Map<string, number>();
+  private toolOutputs = new Map<string, string>();
+  private persistedBlocks = new Set<number>();
+  private historyError = false;
   private commands: { name: string; description: string }[] = [];
-  private streamTimer?: NodeJS.Timeout;
+  private streamQueue: Record<string, unknown>[] = [];
+  private flushTimer?: NodeJS.Timeout;
   private readonly opts: RunnerOptions;
 
   constructor(opts: RunnerOptions) {
@@ -60,6 +67,7 @@ export class GeminiRunner implements ChatRunner {
     this.cwd = opts.cwd;
     this.state = {
       sessionId: this.sessionId, cwd: this.cwd, status: 'idle', stream: null, settings: { ...opts.settings, engine: this.engine },
+      model: opts.settings.model,
       pending: [], inflight: [], queued: [], compacting: false,
       context: geminiHistory.find(this.sessionId)?.context,
     };
@@ -67,7 +75,19 @@ export class GeminiRunner implements ChatRunner {
 
   get busy() { return Boolean(this.turnId); }
   get hasQueue() { return this.waiting.length > 0; }
-  snapshot() { return this.state; }
+  snapshot() {
+    this.flushStream();
+    return this.state;
+  }
+
+  private syncConfigState() {
+    const model = this.configOptions.find((option) => option.category === 'model' && option.type === 'select');
+    if (model?.type === 'select' && model.currentValue) this.state.model = model.currentValue;
+    const effort = this.configOptions.find((option) => option.category === 'thought_level' && option.type === 'select');
+    if (effort?.type === 'select' && effort.currentValue && !this.state.settings.effort) {
+      this.state.settings.effort = effort.currentValue;
+    }
+  }
 
   open() {
     if (this.state.status === 'closed') return Promise.reject(new Error('Чат Gemini закрыт'));
@@ -102,10 +122,12 @@ export class GeminiRunner implements ChatRunner {
           this.configOptions = created.configOptions ?? [];
           geminiHistory.bind(this.sessionId, created.sessionId);
         }
+        this.syncConfigState();
         const { permissionMode, model, effort } = this.state.settings;
         if (model) await this.selectOption('model', model);
         if (effort) await this.selectOption('thought_level', effort);
         await this.selectMode(permissionMode ?? 'default');
+        this.syncConfigState();
         return this.nativeId!;
       } catch (error) {
         onClose();
@@ -159,8 +181,12 @@ export class GeminiRunner implements ChatRunner {
     this.turnId = turnId;
     this.interrupted = false;
     this.tools.clear();
+    this.toolBlocks.clear();
+    this.toolOutputs.clear();
+    this.persistedBlocks.clear();
+    this.historyError = false;
     this.state.inflight = [message.info];
-    this.state.stream = { msgId: turnId, blocks: [] };
+    this.state.stream = { msgId: turnId, model: this.state.model ?? this.state.settings.model, effort: this.state.settings.effort, blocks: [] };
     this.state.status = 'running';
     this.state.busySince = start;
     delete this.state.error;
@@ -170,6 +196,15 @@ export class GeminiRunner implements ChatRunner {
     try {
       const sessionId = await this.open();
       if (this.interrupted) return;
+      if (this.state.stream && this.state.stream.msgId === turnId) {
+        const model = this.state.model ?? this.state.settings.model;
+        const effort = this.state.settings.effort;
+        if (this.state.stream.model !== model || this.state.stream.effort !== effort) {
+          this.state.stream.model = model;
+          this.state.stream.effort = effort;
+          this.emit();
+        }
+      }
       geminiHistory.append(this.sessionId, {
         type: 'user', uuid: message.info.uuid, cwd: this.cwd,
         message: { role: 'user', content: message.content },
@@ -183,22 +218,104 @@ export class GeminiRunner implements ChatRunner {
     }
   }
 
+  private persistBlock(index: number, finishing = false) {
+    if (this.persistedBlocks.has(index) || !this.turnId || !this.state.stream) return;
+    const block = this.state.stream.blocks[index];
+    if (!block) return;
+    const model = this.state.model || this.state.settings.model || 'gemini';
+    const effort = this.state.settings.effort;
+    const uuid = block.itemId || `${this.turnId}:b${block.i}`;
+    const baseEntry = {
+      type: 'assistant',
+      uuid,
+      itemId: block.itemId,
+      apiBlockIndex: block.i,
+      ...(effort ? { effort } : {}),
+    };
+    try {
+      if (block.type === 'thinking') {
+        this.persistedBlocks.add(index);
+        if (!block.text.trim()) return;
+        geminiHistory.append(this.sessionId, {
+          ...baseEntry,
+          message: { id: this.turnId, role: 'assistant', model, content: [{ type: 'thinking', thinking: block.text }] },
+        });
+        return;
+      }
+      if (block.type === 'text') {
+        this.persistedBlocks.add(index);
+        if (!block.text) return;
+        geminiHistory.append(this.sessionId, {
+          ...baseEntry,
+          message: { id: this.turnId, role: 'assistant', model, content: [{ type: 'text', text: block.text }] },
+        });
+        return;
+      }
+      if (block.type === 'tool_use') {
+        const tool = block.itemId ? this.tools.get(block.itemId) : undefined;
+        if (!tool) {
+          if (!finishing) return;
+          this.persistedBlocks.add(index);
+          geminiHistory.append(this.sessionId, {
+            ...baseEntry,
+            message: { id: this.turnId, role: 'assistant', model, content: [{ type: 'tool_use', id: uuid, name: block.name || 'TodoWrite', input: block.input ?? {} }] },
+          });
+          geminiHistory.append(this.sessionId, {
+            type: 'user',
+            uuid: randomUUID(),
+            message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: uuid, is_error: false, content: '' }] },
+          });
+          return;
+        }
+        this.persistedBlocks.add(index);
+        const { name, input } = normalizeGeminiTool(tool);
+        geminiHistory.append(this.sessionId, {
+          ...baseEntry,
+          message: { id: this.turnId, role: 'assistant', model, content: [{ type: 'tool_use', id: tool.toolCallId, name, input }] },
+        });
+        const output = extractGeminiToolOutput(tool);
+        const done = tool.status === 'completed' || tool.status === 'failed';
+        if (done || output) {
+          geminiHistory.append(this.sessionId, {
+            type: 'user',
+            uuid: randomUUID(),
+            message: {
+              role: 'user',
+              content: [{
+                type: 'tool_result',
+                tool_use_id: tool.toolCallId,
+                is_error: tool.status === 'failed' || (!done && finishing),
+                content: output.slice(0, 200_000),
+              }],
+            },
+          });
+        }
+      }
+    } catch {
+      this.historyError = true;
+    }
+  }
+
+  private flushOpenTextBlock() {
+    const blocks = this.state.stream?.blocks;
+    if (!blocks?.length) return;
+    const last = blocks.at(-1)!;
+    if ((last.type === 'thinking' || last.type === 'text') && !this.persistedBlocks.has(last.i)) {
+      this.persistBlock(last.i);
+    }
+  }
+
   private finish(turnId: string, start: number, stop: string, error?: string) {
     const blocks = this.state.stream?.blocks ?? [];
     const text = blocks.filter((block) => block.type === 'text').map((block) => block.text).join('\n');
-    const content: Record<string, unknown>[] = blocks.map((block) => block.type === 'thinking' ? { type: 'thinking', thinking: block.text } : { type: 'text', text: block.text });
-    for (const tool of this.tools.values()) content.push({ type: 'tool_use', id: tool.toolCallId, name: toolName(tool), input: tool.rawInput ?? { description: tool.title } });
+    for (let i = 0; i < blocks.length; i++) this.persistBlock(i, true);
     try {
-      if (content.length) geminiHistory.append(this.sessionId, { type: 'assistant', uuid: turnId, message: { id: turnId, role: 'assistant', model: this.state.model || 'gemini', content } });
-      const results = [...this.tools.values()].filter((tool) => tool.status === 'completed' || tool.status === 'failed').map((tool) => ({
-        type: 'tool_result', tool_use_id: tool.toolCallId, is_error: tool.status === 'failed',
-        content: (typeof tool.rawOutput === 'string' ? tool.rawOutput : JSON.stringify(tool.rawOutput ?? tool.content ?? '')).slice(0, 200_000),
-      }));
-      if (results.length) geminiHistory.append(this.sessionId, { type: 'user', uuid: randomUUID(), message: { role: 'user', content: results } });
       if (error) geminiHistory.append(this.sessionId, { type: 'system', uuid: randomUUID(), subtype: 'api_error', level: 'error', content: error });
-    } catch { error = 'Не удалось сохранить историю Gemini.'; }
-    clearTimeout(this.streamTimer);
-    this.streamTimer = undefined;
+    } catch {
+      this.historyError = true;
+    }
+    if (this.historyError && !error) error = 'Не удалось сохранить историю Gemini.';
+    this.flushStream();
     this.clearPermissions();
     this.turnId = undefined;
     this.state.stream = null;
@@ -213,12 +330,86 @@ export class GeminiRunner implements ChatRunner {
     if (!error && !interrupted && this.waiting.length) void this.run(this.waiting.shift()!);
   }
 
+  private upsertToolCall(update: ToolCall | ToolCallUpdate) {
+    if (!this.turnId || !this.state.stream) return;
+    this.flushOpenTextBlock();
+    const merged = mergeToolCall(this.tools.get(update.toolCallId), update);
+    this.tools.set(update.toolCallId, merged);
+    const { name, input } = normalizeGeminiTool(merged);
+    const output = extractGeminiToolOutput(merged);
+    const status = merged.status ?? 'in_progress';
+    const blocks = this.state.stream.blocks;
+    let index = this.toolBlocks.get(merged.toolCallId);
+    if (index === undefined) {
+      index = blocks.length;
+      this.toolBlocks.set(merged.toolCallId, index);
+      const initialText = capTail(output);
+      const block: StreamBlock = {
+        i: index,
+        itemId: merged.toolCallId,
+        type: 'tool_use',
+        name,
+        input,
+        status,
+        text: initialText,
+      };
+      blocks.push(block);
+      this.queue({ k: 'block', i: index, itemId: merged.toolCallId, type: 'tool_use', name, input, status });
+      if (initialText) this.queueDelta(index, initialText);
+      this.toolOutputs.set(merged.toolCallId, output);
+    } else {
+      const blk = blocks[index];
+      const patch: Record<string, unknown> = {};
+      if (blk.name !== name) { blk.name = name; patch.name = name; }
+      if (blk.status !== status) { blk.status = status; patch.status = status; }
+      if (JSON.stringify(blk.input) !== JSON.stringify(input)) { blk.input = input; patch.input = input; }
+      if (Object.keys(patch).length) this.queuePatch(index, patch);
+      const prevOutput = this.toolOutputs.get(merged.toolCallId) ?? '';
+      if (output !== prevOutput) {
+        this.toolOutputs.set(merged.toolCallId, output);
+        if (output.startsWith(prevOutput)) {
+          const delta = output.slice(prevOutput.length);
+          blk.text = capTail(blk.text + delta);
+          this.queueDelta(index, delta);
+        } else {
+          const nextText = capTail(output);
+          blk.text = nextText;
+          this.queuePatch(index, { text: nextText });
+        }
+      }
+    }
+    if (status === 'completed' || status === 'failed') {
+      this.persistBlock(index);
+    }
+  }
+
+  private upsertPlan(entries: { content: string; status: string }[]) {
+    if (!this.turnId || !this.state.stream || !entries.length) return;
+    this.flushOpenTextBlock();
+    const planId = `${this.turnId}:plan`;
+    const input = { todos: entries.map((entry) => ({ content: entry.content, status: entry.status })) };
+    const blocks = this.state.stream.blocks;
+    let index = this.toolBlocks.get(planId);
+    if (index === undefined) {
+      index = blocks.length;
+      this.toolBlocks.set(planId, index);
+      blocks.push({ i: index, itemId: planId, type: 'tool_use', name: 'TodoWrite', input, status: 'in_progress', text: '' });
+      this.queue({ k: 'block', i: index, itemId: planId, type: 'tool_use', name: 'TodoWrite', input, status: 'in_progress' });
+    } else {
+      const blk = blocks[index];
+      blk.input = input;
+      this.queuePatch(index, { input });
+    }
+  }
+
   private update({ sessionId, update }: SessionNotification) {
     if (this.nativeId && this.nativeId !== sessionId) return;
+    this.lastActivity = Date.now();
     if (update.sessionUpdate === 'available_commands_update') {
       this.commands = update.availableCommands.map(({ name, description }) => ({ name, description }));
     } else if (update.sessionUpdate === 'config_option_update') {
       this.configOptions = update.configOptions;
+      this.syncConfigState();
     } else if (update.sessionUpdate === 'usage_update') {
       const { used, size } = update;
       if (!Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(size) || size <= 0) return;
@@ -227,22 +418,64 @@ export class GeminiRunner implements ChatRunner {
       geminiHistory.setContext(this.sessionId, this.state.context);
       this.emit();
     } else if (this.turnId && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')) {
-      this.tools.set(update.toolCallId, { ...this.tools.get(update.toolCallId), ...update });
-    } else if (this.state.stream && (update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') && update.content.type === 'text') {
+      this.upsertToolCall(update);
+    } else if (this.turnId && update.sessionUpdate === 'plan') {
+      this.upsertPlan(update.entries);
+    } else if (this.turnId && this.state.stream && (update.sessionUpdate === 'agent_message_chunk' || update.sessionUpdate === 'agent_thought_chunk') && update.content.type === 'text' && update.content.text) {
       const type = update.sessionUpdate === 'agent_thought_chunk' ? 'thinking' : 'text';
       const blocks = this.state.stream.blocks;
       const last = blocks.at(-1);
-      if (last?.type === type) last.text += update.content.text;
-      else blocks.push({ i: blocks.length, type, text: update.content.text });
-      this.streamTimer ??= setTimeout(() => { this.streamTimer = undefined; this.emit(); }, 40);
+      if (last && last.type === type && !this.persistedBlocks.has(last.i)) {
+        last.text += update.content.text;
+        this.queueDelta(last.i, update.content.text);
+      } else {
+        this.flushOpenTextBlock();
+        const i = blocks.length;
+        const itemId = `${this.turnId}:b${i}`;
+        blocks.push({ i, itemId, type, text: update.content.text });
+        this.queue({ k: 'block', i, itemId, type });
+        this.queueDelta(i, update.content.text);
+      }
     }
+  }
+
+  private queueDelta(i: number, t: string) {
+    if (!t) return;
+    const last = this.streamQueue.at(-1);
+    if (last && last.k === 'd' && last.i === i) last.t = (last.t as string) + t;
+    else this.queue({ k: 'd', i, t });
+  }
+
+  private queuePatch(i: number, patch: Record<string, unknown>) {
+    const last = this.streamQueue.at(-1);
+    if (last && last.k === 'patch' && last.i === i) Object.assign(last, patch);
+    else this.queue({ k: 'patch', i, ...patch });
+  }
+
+  private queue(event: Record<string, unknown>) {
+    this.streamQueue.push(event);
+    this.flushTimer ??= setTimeout(() => this.flushStream(), 40);
+  }
+
+  private flushStream() {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = undefined;
+    }
+    if (!this.streamQueue.length) return;
+    const events = this.streamQueue;
+    this.streamQueue = [];
+    this.opts.emit(this.sessionId, { type: 'stream', events });
   }
 
   private permission({ sessionId, toolCall, options }: RequestPermissionRequest): Promise<RequestPermissionResponse> {
     if (sessionId !== this.nativeId || !this.turnId || this.interrupted) return Promise.resolve(cancelled);
+    const merged = mergeToolCall(this.tools.get(toolCall.toolCallId), toolCall);
+    if (this.tools.has(toolCall.toolCallId)) this.upsertToolCall(toolCall);
+    const { name, input } = normalizeGeminiTool(merged);
     const request: PendingRequest = {
-      id: randomUUID(), toolUseId: toolCall.toolCallId, toolName: toolName(toolCall), title: toolCall.title ?? undefined,
-      input: toolCall.rawInput ?? { description: toolCall.title }, canAlwaysAllow: options.some((option) => option.kind === 'allow_always'),
+      id: randomUUID(), toolUseId: toolCall.toolCallId, toolName: name, title: merged.title ?? undefined,
+      input, canAlwaysAllow: options.some((option) => option.kind === 'allow_always'),
       createdAt: Date.now(), subagent: false,
     };
     return new Promise((resolve) => {
@@ -302,7 +535,7 @@ export class GeminiRunner implements ChatRunner {
     this.interrupted = true;
     this.turnId = undefined;
     this.clearPermissions();
-    clearTimeout(this.streamTimer);
+    this.flushStream();
     this.connection?.close();
     this.state.status = 'closed';
     this.emit();
@@ -310,6 +543,7 @@ export class GeminiRunner implements ChatRunner {
   }
 
   private emit() {
+    this.flushStream();
     this.lastActivity = Date.now();
     this.state.pending = [...this.pending.values()].map(({ request }) => request);
     this.state.queued = this.waiting.map(({ info }) => info);
