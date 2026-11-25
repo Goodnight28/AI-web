@@ -14,7 +14,7 @@ import {
 import type { Config } from './config.ts';
 import type { ChatRunner, Engine, RunnerFactory, UserContent } from './engine.ts';
 import { splitChatFiles, type ChatFile } from './chat-attachments.ts';
-import type { EffortLevel, PermissionMode, SessionSettings } from './state.ts';
+import type { EffortLevel, GeminiContext, PermissionMode, SessionSettings } from './state.ts';
 import { claudeAgentEvent, type SubagentInfo } from './subagent-state.ts';
 import { VISUALIZATION_INSTRUCTIONS } from './visualization.ts';
 import { AGENT_BROWSER_INSTRUCTIONS } from './agent-browser.ts';
@@ -77,6 +77,7 @@ export interface RunnerState {
   queued: InflightMessage[];
   settings: SessionSettings;
   model?: string;
+  context?: GeminiContext;
   subagents?: SubagentInfo[];
   pending: PendingRequest[];
   compacting: boolean;

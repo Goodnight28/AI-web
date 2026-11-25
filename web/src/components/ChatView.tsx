@@ -728,7 +728,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   }, [pending, runner?.inflight, data.items]);
 
   // What a (re)started process will actually use: explicit choice, else Claude Code's own defaults.
-  const engine = chatEngine(runner) === 'codex' ? 'codex' : chatEngine(session);
+  const engine = chatEngine(session ?? runner);
   const goal = useGoal(engine === 'codex' ? id : undefined, runner?.goal, runner?.goalError);
   const effective = useMemo(() => {
     // Claude Code's settings.json says nothing about Codex chats.
@@ -748,7 +748,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
 
   // Prompt cache: alive for its TTL after the last API call (counted from the call's first entry).
   const cache = useMemo((): { ttl?: number; expiresAt?: number } => {
-    if (engine === 'codex') return {};
+    if (engine !== 'claude') return {};
     let lastCall: number | undefined;
     for (let k = data.items.length - 1; k >= 0 && k >= data.items.length - 300; k--) {
       const it = data.items[k];
@@ -769,6 +769,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   // Context as of the latest API call. Right after a compaction there is no call yet:
   // estimate it as the kept messages plus the system prompt + tools part.
   const context = useMemo((): { tokens?: number; estimate: boolean } => {
+    if (engine === 'gemini') return { tokens: runner?.context?.used ?? session?.contextTokens, estimate: false };
     for (let k = data.items.length - 1; k >= 0; k--) {
       const it = data.items[k];
       if (it.kind === 'system' && it.subtype === 'compact_boundary') {
@@ -779,7 +780,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
       }
     }
     return { tokens: session?.contextTokens, estimate: Boolean(session?.contextEstimate) };
-  }, [data.items, session?.contextTokens, session?.contextEstimate, session?.baseTokens]);
+  }, [data.items, engine, runner?.context?.used, session?.contextTokens, session?.contextEstimate, session?.baseTokens]);
 
   async function updateSettings(patch: SessionSettings) {
     const prev = settings;
@@ -802,7 +803,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     if (commands.length) return;
     const cwd = session?.cwd || runner?.cwd;
     api
-      .get<{ commands: SlashCommand[] }>(`/api/commands?engine=${engine}&cwd=${encodeURIComponent(cwd || '')}`)
+      .get<{ commands: SlashCommand[] }>(`/api/commands?engine=${engine}&cwd=${encodeURIComponent(cwd || '')}&session=${id}`)
       .then((r) => setCommands(r.commands))
       .catch(() => {});
   }, [commands.length, session?.cwd, runner?.cwd, engine]);
@@ -1091,7 +1092,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
             cacheTtl={cache.ttl}
             running={running}
             engine={engine}
-            window={engine === 'codex' ? session?.contextWindow : undefined}
+            window={engine === 'gemini' ? runner?.context?.size ?? session?.contextWindow : session?.contextWindow}
             hasHistory={data.items.some(item => item.kind === 'user' || item.kind === 'assistant')}
             compacting={runner?.compacting}
             onCompact={() => send('/compact', [])}

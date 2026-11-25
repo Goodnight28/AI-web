@@ -4,7 +4,7 @@ import { rememberNewChat, useStore } from '../lib/store';
 import { navigate, onSamePage, useRoute } from '../lib/router';
 import { pickModel, settingsForModel } from '../lib/engine';
 import { handoff, toast } from '../lib/toast';
-import { engineData, shortPath, uuid as makeUuid } from '../lib/format';
+import { ENGINE_NAMES, engineData, shortPath, uuid as makeUuid } from '../lib/format';
 import type { Bootstrap, EffortLevel, Engine, PermissionMode, SlashCommand } from '../lib/types';
 import { Composer } from './Composer';
 import { encodeAttachments } from '../lib/attachments';
@@ -50,6 +50,8 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
   const [branchName, setBranchName] = useState('');
   const cwdInput = useRef<HTMLInputElement>(null);
   const codex = boot?.codex;
+  const gemini = boot?.gemini;
+  const engines = (['claude', 'codex', 'gemini'] as const).filter((name) => name === 'claude' || boot?.[name]?.configured);
   const models = engineData(boot, engine).models;
   const resolved = models.find((m) => m.value === model)?.resolvedModel || model;
   // Codex keeps no per-model default effort of its own: the server picks it.
@@ -77,6 +79,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
     const last = boot.lastUsed || {};
     setCwd((c) => c || last.cwd || boot.home);
     if (last.engine === 'codex' && boot.codex?.configured) pickEngine('codex');
+    else if (last.engine === 'gemini' && boot.gemini?.configured) pickEngine('gemini');
     else pickEngine('claude');
   }, [boot]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -93,9 +96,8 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
       setMode(c.mode);
       setFast(c.fast);
     } else {
-      const modes = boot.codex?.modes || [];
-      const last = boot.codexLastUsed || {};
-      const available = engineData(boot, 'codex').models;
+      const { models: available, modes } = engineData(boot, e);
+      const last = (e === 'gemini' ? boot.geminiLastUsed : boot.codexLastUsed) || {};
       const m = available.find((m) => m.value === last.model) || available.find((m) => m.isDefault) || available[0];
       setModel(m?.value);
       setEffort(last.effort && m?.supportedEffortLevels?.includes(last.effort) ? last.effort : undefined);
@@ -107,7 +109,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
   // A model of Codex has its own effort levels and fast mode: what the new one lacks would make creation fail with 400.
   function pickModelValue(value: string) {
     setModel(value);
-    if (engine !== 'codex') return;
+    if (engine === 'claude') return;
     const m = models.find((x) => x.value === value);
     if (!m) return;
     const settings = settingsForModel(models, value, { effort, fast });
@@ -188,21 +190,22 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
               <p>С чего начнём?</p>
             </div>
           )}
-          {codex?.configured && (
+          {engines.length > 1 && (
             <div className="field engine-field">
               <span>Движок</span>
               <div className="seg" role="group" aria-label="Движок">
-                {(['claude', 'codex'] as const).map((e) => (
+                {engines.map((e) => (
                   <button key={e} className={engine === e ? 'on' : ''} aria-pressed={engine === e} onClick={() => engine !== e && pickEngine(e)}>
-                    {e === 'claude' ? 'Claude' : 'Codex'}
+                    {ENGINE_NAMES[e]}
                   </button>
                 ))}
               </div>
-              {engine === 'codex' && !codex.loggedIn && !codex.pending && (
+              {engine === 'codex' && !codex?.loggedIn && !codex?.pending && (
                 <p className="engine-hint">
                   Вход в Codex не выполнен. <button className="link-btn" onClick={() => navigate('/settings')}>Войти в Codex</button>
                 </p>
               )}
+              {engine === 'gemini' && !gemini?.loggedIn && <p className="engine-hint">Войдите через Google. <button className="link-btn" onClick={() => navigate('/settings')}>Настройки Gemini</button></p>}
             </div>
           )}
           <div className="field">

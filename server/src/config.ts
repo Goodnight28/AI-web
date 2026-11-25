@@ -42,6 +42,7 @@ export interface Config {
   claudePath: string;
   /** Codex CLI pinned by deploy/install-codex.sh. */
   codexPath: string;
+  geminiPath: string;
   maxRunners: number;
   runnerIdleMinutes: number;
   /** Directories offered as working directories for new chats. */
@@ -69,6 +70,7 @@ export const DEFAULT_CONFIG: Config = {
   chatBot: { botToken: '', chatId: '' },
   claudePath: path.join(HOME, '.local', 'bin', 'claude'),
   codexPath: path.join(DATA_DIR, 'codex', 'bin', 'codex'),
+  geminiPath: path.join(HOME, '.local', 'bin', 'agy'),
   maxRunners: 8,
   runnerIdleMinutes: 30,
   projectRoots: [path.join(HOME, 'Projects')],

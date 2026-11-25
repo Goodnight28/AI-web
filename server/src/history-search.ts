@@ -88,7 +88,7 @@ function codexMessage(row: any): Message | undefined {
 
 function findMatch(line: Buffer, engine: Engine, query: string): Pick<Match, 'snippet' | 'messageId'> | undefined {
   const raw = line.toString('utf8');
-  if (!(engine === 'claude' ? CLAUDE_ROW : CODEX_ROW).test(raw)) return;
+  if (!(engine === 'codex' ? CODEX_ROW : CLAUDE_ROW).test(raw)) return;
   let row: any;
   try { row = JSON.parse(raw); } catch { return; }
   const message = engine === 'codex' ? codexMessage(row) : { text: claudeSearchText(row), id: row?.uuid };

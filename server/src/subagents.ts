@@ -16,8 +16,10 @@ export function registerSubagentRoutes(app: FastifyInstance, deps: { engineOf(id
   const run = (handler: (req: FastifyRequest, reply: FastifyReply, p: Record<string, string>, provider: Provider) => Promise<unknown>) => async (req: FastifyRequest, reply: FastifyReply) => {
     const p = req.params as Record<string, string>;
     if (!PARENT.test(p.id) || (p.agentId !== undefined && !CHILD.test(p.agentId))) return reply.code(400).send({ error: 'Недопустимый идентификатор' });
+    const engine = deps.engineOf(p.id);
+    if (engine === 'gemini') return p.agentId === undefined ? { agents: [] } : reply.code(404).send({ error: 'Сабагент не найден' });
     try {
-      return await withinMs(handler(req, reply, p, deps[deps.engineOf(p.id)]), 10_000, 'Чтение сабагентов заняло слишком много времени');
+      return await withinMs(handler(req, reply, p, deps[engine]), 10_000, 'Чтение сабагентов заняло слишком много времени');
     } catch {
       return reply.code(503).send({ error: 'Не удалось прочитать данные сабагента' });
     }

@@ -6,7 +6,7 @@ export interface UsageBucket {
   cacheWrite: number;
 }
 
-export type Engine = 'claude' | 'codex';
+export type Engine = 'claude' | 'codex' | 'gemini';
 
 export interface SessionItem {
   id: string;
@@ -191,6 +191,7 @@ export interface RunnerState {
   queued?: InflightMessage[];
   settings: SessionSettings;
   model?: string;
+  context?: { used: number; size: number };
   subagents?: SubagentInfo[];
   pending: PendingRequest[];
   compacting: boolean;
@@ -310,6 +311,7 @@ export interface Bootstrap {
   };
   lastUsed: SessionSettings & { cwd?: string; engine?: Engine };
   codexLastUsed?: SessionSettings;
+  geminiLastUsed?: SessionSettings;
   models: ModelInfo[];
   efforts: EffortLevel[];
   modes: PermissionMode[];
@@ -325,6 +327,7 @@ export interface Bootstrap {
   voice?: boolean;
   /** absent while an older server is still running */
   codex?: { configured: boolean; loggedIn: boolean; pending?: true; limits: CodexLimits | null; models: ModelInfo[]; modes: PermissionMode[] };
+  gemini?: { configured: boolean; loggedIn: boolean; plan?: string; models: ModelInfo[]; modes: PermissionMode[] };
 }
 
 /** A site on this host or Tailscale, switched with claude-web-access (see server/src/access.ts). */
