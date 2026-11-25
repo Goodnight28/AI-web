@@ -5,6 +5,7 @@ import { loadBootstrap, useStore } from '../lib/store';
 import { toast } from '../lib/toast';
 import { IconClaude, IconOpenAI, IconLogout, IconMenu, IconMoon, IconSun, IconChevron } from './icons';
 import { LoginBrowser, type LoginProvider } from './LoginBrowser';
+import { GeminiAccount } from './GeminiAccount';
 import { CodexInstallButton } from './CodexInstallButton';
 interface WebSession { id: string; ip: string; device: string; createdAt: number; lastSeenAt: number; current: boolean }
 interface Account { installed: boolean; loggedIn: boolean; plan?: string }
@@ -108,7 +109,7 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
             {error && <div className="settings-account-error"><span>{error}</span><button className="link-btn" onClick={() => void refreshAccounts()}>Повторить</button></div>}
             {confirmOut === provider && <div className="settings-account-confirm"><span>Выйти из {name}?</span><button className="btn btn-small btn-danger" disabled={busy} onClick={() => void disconnect(provider)}>Выйти</button><button className="btn btn-small" onClick={() => setConfirmOut(null)}>Отмена</button></div>}
           </div>;
-        })}</div>
+        })}<GeminiAccount /></div>
         {browserReason && <p className="footnote settings-browser-note">{browserReason}</p>}
       </section>
       <section className="settings-section" aria-labelledby="settings-appearance"><h3 id="settings-appearance">Оформление</h3><div className="settings-themes" role="group" aria-label="Тема оформления">{(['system', 'light', 'dark'] as const).map((t) => <button key={t} className={`settings-theme ${theme === t ? 'selected' : ''}`} aria-pressed={theme === t} onClick={() => { setTheme(t); applyTheme(t); }}><span className={`settings-theme-preview preview-${t}`} aria-hidden="true"><span className="theme-window"><span className="theme-dots"><i /><i /><i /></span><span className="theme-sidebar"><i /><i /><i /></span><span className="theme-content"><i /><i /><i /></span></span></span><span className="settings-theme-label">{t === 'system' ? 'Системная' : t === 'light' ? <><IconSun size={14} /> Светлая</> : <><IconMoon size={14} /> Тёмная</>}</span>{theme === t && <span className="settings-theme-check" aria-hidden="true">✓</span>}</button>)}</div></section>

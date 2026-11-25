@@ -51,6 +51,18 @@ export interface SidebarOrder {
   chats: Record<string, string[]>;
 }
 
+export interface GeminiChat {
+  cwd: string;
+  createdAt: number;
+  updatedAt: number;
+  prompts: number;
+  title?: string;
+  firstPrompt?: string;
+  lastPrompt?: string;
+  nativeId?: string;
+  lastEntry?: string;
+}
+
 export interface AppState {
   archived: Record<string, number>;
   sessionSettings: Record<string, SessionSettings>;
@@ -61,6 +73,8 @@ export interface AppState {
   defaults: SessionSettings & { cwd?: string };
   /** Last Codex choices, kept separate from Claude's defaults. */
   codexDefaults?: SessionSettings;
+  geminiDefaults?: SessionSettings;
+  geminiChats?: Record<string, GeminiChat>;
   /** custom names for project groups in the sidebar, by working directory */
   projectNames: Record<string, string>;
   /** the user's sidebar order: groups by working directory ('' = no folder), chat ids per group. Anything missing goes on top. */

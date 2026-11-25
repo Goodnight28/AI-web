@@ -83,7 +83,7 @@ const FAST_REASONS: Record<string, string> = {
 function modelName(models: ModelInfo[], value?: string, engine: Engine = 'claude') {
   const m = findModel(models, value);
   if (!m) return modelLabel(value) || value || 'Модель';
-  if (engine === 'codex') return m.displayName || m.value;
+  if (engine !== 'claude') return m.displayName || m.value;
   if (m.value === 'default') return modelLabel(m.resolvedModel) || 'По умолчанию';
   return modelLabel(m.resolvedModel) || m.displayName;
 }
@@ -127,7 +127,7 @@ export function ModelEffortPicker({
   // `resolved` is the model of the last answer, so right after a model switch it is still the old one: the choice wins.
   const info = pickModel(models, model, resolved);
   // Codex without a chosen model: the levels of its default model.
-  const dflt = engine === 'codex' ? models.find((m) => m.isDefault) || models[0] : undefined;
+  const dflt = engine !== 'claude' ? models.find((m) => m.isDefault) || models[0] : undefined;
   const levelsOf = info || dflt;
   const levels = levelsOf?.supportedEffortLevels?.length ? levelsOf.supportedEffortLevels : engine === 'codex' ? CODEX_EFFORTS : ALL_EFFORTS;
   // Models that support effort say so explicitly (older Haiku models leave the field out).
