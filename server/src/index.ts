@@ -15,6 +15,11 @@ import { ClaudeLogin, codexLoginAdapter } from './login-providers.ts';
 import { claudeExecutable } from './claude-cli.ts';
 import { registerLoginBrowserRoutes } from './login-browser-routes.ts';
 import { WorkBrowser, registerWorkBrowserRoutes } from './work-browser.ts';
+import { geminiAccount } from './gemini/account.ts';
+import { geminiHistory } from './gemini/history.ts';
+import { registerGeminiAccount } from './gemini/login.ts';
+import { GEMINI_MODES, GeminiRunner } from './gemini/runner.ts';
+import { geminiError } from './gemini/transport.ts';
 import { AgentBrowser, agentBrowserConfig, registerAgentBrowserControl, registerAgentBrowserRoutes } from './agent-browser.ts';
 import { GitChangesError, gitWorkspaceChanges, gitWorkspaceFileDiff } from './git-changes.ts';
 import { chatWorktreeBranch, createChatWorktree, type ChatWorktree } from './git-worktree.ts';
@@ -158,7 +163,7 @@ function emit(sessionId: string, event: Record<string, unknown>) {
     }
     return;
   }
-  chatbot.onEvent(sessionId, event);
+  if (engineOf(sessionId) !== 'gemini') chatbot.onEvent(sessionId, event);
   const msg: Record<string, unknown> = { ...event, sessionId };
   // the turn's final text is for the Telegram bot; tabs read it from the transcript
   delete msg.text;
@@ -243,7 +248,7 @@ function scheduleActivity() {
   }, 150);
 }
 
-const runners = new RunnerManager(getConfig, emit, scheduleActivity, { codex: codexRunnerFactory(codexHost, codexAccount) });
+const runners = new RunnerManager(getConfig, emit, scheduleActivity, { codex: codexRunnerFactory(codexHost, codexAccount), gemini: (opts) => new GeminiRunner(opts) });
 const archiveCleanup = new ArchiveCleanup({
   archived: (id) => Boolean(state.data.archived[id]),
   runner: (id) => runners.get(id),
@@ -354,7 +359,7 @@ async function feedCheck(feed: Feed) {
         if (r === 'adopted') continue;
       }
       if (!feed.idx) {
-        const file = await catalog.locate(feed.sessionId);
+        const file = geminiHistory.file(feed.sessionId) ?? await catalog.locate(feed.sessionId);
         if (!file || feed.closed) return;
         const idx = await indexes.acquire(file);
         if (feed.closed) {
@@ -459,10 +464,12 @@ function unsubscribe(c: Client, sessionId: string) {
 
 function listItems(): ListItem[] {
   const live = liveProcesses();
-  return buildListItems(catalog.list(), codexCatalog.list(), state.data.archived, (id) => {
+  const existing = buildListItems(catalog.list(), codexCatalog.list(), state.data.archived, (id) => {
     const p = live.get(id);
     return p && !runners.get(id) ? { pid: p.pid, entrypoint: p.entrypoint } : null;
   });
+  const gemini = geminiHistory.list().map((chat): ListItem => ({ ...chat, engine: 'gemini', archived: Boolean(state.data.archived[chat.id]), live: null }));
+  return [...existing, ...gemini].sort((a, b) => b.updatedAt - a.updatedAt);
 }
 
 // Зависший Codex не должен задерживать список Claude: ждём его недолго, дальше отдаём прежний список
@@ -748,6 +755,7 @@ function projectSuggestions(): string[] {
 
 app.get('/api/bootstrap', async (req) => {
   await catalog.ready;
+  const gemini = geminiAccount(config.geminiPath);
   const tz = (req.query as Record<string, string>).tz;
   if (validZone(tz) && tz !== state.data.browserZone) {
     state.data.browserZone = tz;
@@ -762,6 +770,7 @@ app.get('/api/bootstrap', async (req) => {
     defaults: claudeDefaults(),
     lastUsed: { ...state.data.defaults, engine: state.data.defaults.engine ?? 'claude' },
     codexLastUsed: state.data.codexDefaults,
+    geminiLastUsed: state.data.geminiDefaults,
     models,
     efforts: EFFORTS,
     modes: MODES,
@@ -775,6 +784,7 @@ app.get('/api/bootstrap', async (req) => {
     access: listAccess(config.access),
     voice: transcriber.available(),
     codex: await codexBootstrap(),
+    gemini: await gemini,
   };
 });
 
@@ -813,6 +823,11 @@ registerLoginBrowserRoutes(app, {
 });
 const workBrowser = new WorkBrowser((size) => createBrowserRuntime(size, { workspace: true }), browserAccess.isAlive);
 registerWorkBrowserRoutes(app, { ...browserAccess, manager: workBrowser });
+const stopGeminiLogin = registerGeminiAccount(app, {
+  ...browserAccess,
+  binary: () => config.geminiPath,
+  closeRunners: () => { for (const runner of runners.all()) if (runner.engine === 'gemini') runner.close(); },
+});
 const agentBrowser = new AgentBrowser(() => createBrowserRuntime({ width: 1200, height: 800 }, { agent: true }));
 registerAgentBrowserRoutes(app, { ...browserAccess, manager: agentBrowser });
 
@@ -900,6 +915,10 @@ app.get('/api/commands', async (req, reply) => {
     cwd = os.homedir();
   }
   try {
+    if ((req.query as any).engine === 'gemini') {
+      const runner = runners.get(String((req.query as any).session || ''));
+      return { commands: runner instanceof GeminiRunner ? await runner.supportedCommands() : [] };
+    }
     return { commands: (req.query as any).engine === 'codex' ? await getCodexCommands(cwd) : await getCommands(cwd) };
   } catch (err) {
     return fail(reply, 500, (err as Error).message);
@@ -955,6 +974,12 @@ async function historySearchSources(signal: AbortSignal) {
     if (!file || seen.has(session.id)) continue;
     seen.add(session.id);
     sources.push({ sessionId: session.id, engine: 'codex', title: session.title, file, updatedAt: session.updatedAt });
+  }
+  for (const session of geminiHistory.list()) {
+    const file = geminiHistory.file(session.id);
+    if (!file || seen.has(session.id)) continue;
+    seen.add(session.id);
+    sources.push({ sessionId: session.id, engine: 'gemini', title: session.title, file, updatedAt: session.updatedAt });
   }
   for (const rollout of primary ?? []) {
     if (seen.has(rollout.id)) continue;
@@ -1038,7 +1063,7 @@ async function sessionIndex(id: string): Promise<HistoryIndex | null> {
     if (idx) await idx.update();
     return idx;
   }
-  const file = await catalog.locate(id);
+  const file = geminiHistory.file(id) ?? await catalog.locate(id);
   return file ? indexes.get(file) : null;
 }
 
@@ -1055,7 +1080,7 @@ app.get('/api/sessions/:id', async (req, reply) => {
 app.get('/api/sessions/:id/changes', async (req, reply) => {
   const id = sessionId(req, reply);
   if (!id) return;
-  let cwd = runners.get(id)?.cwd || catalog.get(id)?.cwd || codexCatalog.get(id)?.cwd;
+  let cwd = runners.get(id)?.cwd || geminiHistory.find(id)?.cwd || catalog.get(id)?.cwd || codexCatalog.get(id)?.cwd;
   if (!cwd) {
     await refreshCatalogs();
     cwd = runners.get(id)?.cwd || catalog.get(id)?.cwd || codexCatalog.get(id)?.cwd;
@@ -1157,6 +1182,16 @@ const codexDeps = { host: codexHost, account: codexAccount, catalog: codexCatalo
 
 const sendError = (reply: FastifyReply, err: unknown) => fail(reply, err instanceof ChatError || err instanceof GoalError || err instanceof AttachmentError ? err.status : 409, (err as Error).message);
 
+function geminiSettings(body: unknown): SessionSettings {
+  const { model, effort, permissionMode } = cleanSettings(body);
+  if (permissionMode && !GEMINI_MODES.some((mode) => mode === permissionMode)) throw new ChatError(400, 'Режим подтверждения недоступен в Gemini');
+  return Object.fromEntries(Object.entries({ model, effort, permissionMode }).filter(([, value]) => value !== undefined));
+}
+
+function startGemini(id: string, cwd: string, settings: SessionSettings) {
+  return runners.start({ engine: 'gemini', sessionId: id, cwd, settings }) as GeminiRunner;
+}
+
 app.get('/api/sessions/:id/file/:batch/:slot', { compress: false }, async (req, reply) => {
   const id = sessionId(req, reply);
   if (!id) return;
@@ -1223,7 +1258,7 @@ app.post('/api/sessions', async (req, reply) => {
   const cwd = typeof b.cwd === 'string' ? path.resolve(b.cwd) : '';
   if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return fail(reply, 400, 'Папка не существует');
   const message = buildContent(b.text, b.images);
-  const engine: Engine = b.engine === 'claude' || b.engine === 'codex' ? b.engine : (state.data.defaults.engine ?? 'claude');
+  const engine: Engine = b.engine === 'claude' || b.engine === 'codex' || b.engine === 'gemini' ? b.engine : (state.data.defaults.engine ?? 'claude');
   const uuid = typeof b.uuid === 'string' && UUID_RE.test(b.uuid) ? b.uuid : undefined;
   let worktree: ChatWorktree | undefined;
   let discard: (() => Promise<void>) | undefined;
@@ -1246,6 +1281,33 @@ app.post('/api/sessions', async (req, reply) => {
       // модель и усилие Codex не кладём в общие «последние»: они не подходят Claude
       state.data.defaults = { ...state.data.defaults, cwd, engine };
       state.save();
+      return newChatResponse(id, worktree);
+    }
+    if (engine === 'gemini') {
+      if (!fs.existsSync(config.geminiPath)) return fail(reply, 503, 'Antigravity CLI не установлен на сервере');
+      if (!runners.hasRoom()) return fail(reply, 409, runners.fullMessage());
+      const settings = geminiSettings(b);
+      const saved = await saveChatUploads(message, files);
+      discard = saved.discard;
+      if (branch) worktree = await createChatWorktree(cwd, branch);
+      const id = randomUUID();
+      const dir = worktree?.cwd ?? cwd;
+      geminiHistory.create(id, dir);
+      state.data.sessionSettings[id] = settings;
+      try {
+        const runner = startGemini(id, dir, settings);
+        await runner.open();
+        runner.send(saved.content!, uuid);
+        discard = undefined;
+      } catch (error) {
+        runners.get(id)?.close();
+        geminiHistory.discard(id);
+        throw new ChatError(409, geminiError(error));
+      }
+      state.data.geminiDefaults = settings;
+      state.data.defaults = { ...state.data.defaults, cwd, engine };
+      state.save();
+      void pushSessionDiffs();
       return newChatResponse(id, worktree);
     }
     const settings = cleanSettings(b);
@@ -1314,7 +1376,16 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
       savedTurnId = await savedCapacityTurnId(await codexHost.ensure(), id);
       if (savedTurnId !== b.turnId) return fail(reply, 409, 'Этот ход уже завершён или продолжен');
     }
-    if (!runner && (await resolveEngine(id)) === 'codex') {
+    const engine = runner?.engine ?? await resolveEngine(id);
+    if (engine === 'gemini' && b.fork) return fail(reply, 400, 'Копирование чатов Gemini недоступно');
+    if (!runner && engine === 'gemini') {
+      const chat = geminiHistory.find(id);
+      if (!chat) return fail(reply, 404, 'Чат Gemini не найден');
+      if (!fs.existsSync(config.geminiPath)) return fail(reply, 503, 'Antigravity CLI не установлен на сервере');
+      const gemini = startGemini(id, chat.cwd, state.data.sessionSettings[id] || {});
+      try { await gemini.open(); } catch (error) { throw new ChatError(409, geminiError(error)); }
+      runner = gemini;
+    } else if (!runner && engine === 'codex') {
       const settings = state.data.sessionSettings[id] || {};
       // после падения app-server каталог пуст, пока он не поднялся: поднимаем и перечитываем
       let server: AppServer;
@@ -1396,6 +1467,22 @@ app.post('/api/sessions/:id/settings', async (req, reply) => {
       return fail(reply, err instanceof ChatError ? err.status : 500, (err as Error).message);
     }
   }
+  if (engineOf(id) === 'gemini') {
+    try {
+      const next = geminiSettings(req.body);
+      const runner = runners.get(id);
+      if (runner) {
+        if (next.model) await runner.setModel(next.model);
+        if (next.effort) await runner.setEffort(next.effort);
+        if (next.permissionMode) await runner.setPermissionMode(next.permissionMode);
+      }
+      const settings = { ...state.data.sessionSettings[id], ...next };
+      state.data.sessionSettings[id] = settings;
+      state.data.geminiDefaults = { ...state.data.geminiDefaults, ...next };
+      state.save();
+      return { settings };
+    } catch (error) { return sendError(reply, error); }
+  }
   const next = cleanSettings(req.body);
   state.data.sessionSettings[id] = { ...state.data.sessionSettings[id], ...next };
   state.data.defaults = { ...state.data.defaults, ...next };
@@ -1465,12 +1552,13 @@ app.post('/api/sessions/:id/rename', async (req, reply) => {
 
 async function renameChat(id: string, title: string) {
   if (engineOf(id) === 'codex') await codexCatalog.rename(id, title);
+  else if (engineOf(id) === 'gemini') geminiHistory.rename(id, title);
   else {
     const s = catalog.get(id);
     await renameSession(id, title, s?.cwd ? { dir: s.cwd } : undefined);
   }
   void pushSessionDiffs();
-  chatbot.onRename(id, title);
+  if (engineOf(id) !== 'gemini') chatbot.onRename(id, title);
 }
 
 // ---------- Telegram chat bot: writing into a topic, starting a chat from a new topic ----------
@@ -1691,7 +1779,7 @@ registerAgentBrowserControl(control, {
   manager: agentBrowser,
   available: browserAccess.available,
   chatExists: async (id) => {
-    if (runners.get(id) || catalog.get(id) || codexCatalog.get(id)) return true;
+    if (runners.get(id) || geminiHistory.find(id) || catalog.get(id) || codexCatalog.get(id)) return true;
     await refreshCatalogs();
     return Boolean(catalog.get(id) || codexCatalog.get(id));
   },
@@ -1939,6 +2027,7 @@ console.log(`claude-web listening on http://${config.host}:${config.port}`);
 
 function shutdown() {
   stopCodexInstall();
+  stopGeminiLogin();
   const browsersClosed = [loginBrowser.stop(), workBrowser.stop(), agentBrowser.stop()];
   codexTitles.stop();
   runners.closeAll();

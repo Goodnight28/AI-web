@@ -98,6 +98,7 @@ export function rememberNewChat(engine: Engine, cwd: string, settings: SessionSe
   set({ bootstrap: { ...boot,
     lastUsed: { ...boot.lastUsed, ...(engine === 'claude' ? settings : {}), engine, cwd },
     ...(engine === 'codex' ? { codexLastUsed: { ...settings, engine } } : {}),
+    ...(engine === 'gemini' ? { geminiLastUsed: { ...settings, engine } } : {}),
   } });
 }
 

@@ -728,7 +728,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   }, [pending, runner?.inflight, data.items]);
 
   // What a (re)started process will actually use: explicit choice, else Claude Code's own defaults.
-  const engine = chatEngine(runner) === 'codex' ? 'codex' : chatEngine(session);
+  const engine = chatEngine(session ?? runner);
   const goal = useGoal(engine === 'codex' ? id : undefined, runner?.goal, runner?.goalError);
   const effective = useMemo(() => {
     // Claude Code's settings.json says nothing about Codex chats.
@@ -748,7 +748,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
 
   // Prompt cache: alive for its TTL after the last API call (counted from the call's first entry).
   const cache = useMemo((): { ttl?: number; expiresAt?: number } => {
-    if (engine === 'codex') return {};
+    if (engine !== 'claude') return {};
     let lastCall: number | undefined;
     for (let k = data.items.length - 1; k >= 0 && k >= data.items.length - 300; k--) {
       const it = data.items[k];
@@ -802,7 +802,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     if (commands.length) return;
     const cwd = session?.cwd || runner?.cwd;
     api
-      .get<{ commands: SlashCommand[] }>(`/api/commands?engine=${engine}&cwd=${encodeURIComponent(cwd || '')}`)
+      .get<{ commands: SlashCommand[] }>(`/api/commands?engine=${engine}&cwd=${encodeURIComponent(cwd || '')}&session=${id}`)
       .then((r) => setCommands(r.commands))
       .catch(() => {});
   }, [commands.length, session?.cwd, runner?.cwd, engine]);

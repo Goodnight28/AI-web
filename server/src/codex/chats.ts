@@ -272,7 +272,8 @@ export interface EngineProbe {
  * app-server не поднимает.
  */
 export async function resolveEngine(p: EngineProbe, id: string): Promise<Engine> {
-  if (p.engineOf(id) === 'codex') return 'codex';
+  const known = p.engineOf(id);
+  if (known !== 'claude') return known;
   if (!p.claudeHas(id)) await p.refreshClaude();
   if (p.claudeHas(id) || !p.codexInstalled()) return 'claude';
   try {

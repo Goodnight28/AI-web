@@ -7,7 +7,7 @@ import { getState, patchSession, saveSidebarOrder, useStore } from '../lib/store
 import { closeTerminal, openTerminal, renameTerminal, terminalTitle } from '../lib/terminals';
 import { navigate, useRoute } from '../lib/router';
 import { handoff, toast } from '../lib/toast';
-import { baseName, money, relTime, shortPath } from '../lib/format';
+import { ENGINE_NAMES, baseName, chatEngine, money, relTime, shortPath } from '../lib/format';
 import type { Activity, Engine, SessionItem, TerminalItem } from '../lib/types';
 import {
   IconArchive,
@@ -23,6 +23,7 @@ import {
   IconReset,
   IconSearch,
   IconSettings,
+  IconSparkle,
   IconTerminal,
   IconUnarchive,
   IconX,
@@ -337,8 +338,8 @@ const SessionRow = memo(function SessionRow({
         <div className="session-title">
           {waiting && <span className="dot dot-warn" title="Ждёт вашего ответа" />}
           {s.live && <IconTerminal size={13} className="live-icon" aria-label="Открыт в терминале" />}
-          <span className={`session-engine ${s.engine === 'codex' ? 'codex' : 'claude'}`} role="img" aria-label={s.engine === 'codex' ? 'Codex' : 'Claude'} title={s.engine === 'codex' ? 'Чат Codex' : 'Чат Claude'}>
-            {s.engine === 'codex' ? <IconOpenAI size={14} /> : <IconClaude size={14} />}
+          <span className={`session-engine ${chatEngine(s)}`} role="img" aria-label={ENGINE_NAMES[chatEngine(s)]} title={`Чат ${ENGINE_NAMES[chatEngine(s)]}`}>
+            {s.engine === 'gemini' ? <IconSparkle size={14} /> : s.engine === 'codex' ? <IconOpenAI size={14} /> : <IconClaude size={14} />}
           </span>
           {markArchived && <IconArchive size={13} className="archived-icon" aria-label="В архиве" />}
           {editing ? (
@@ -912,7 +913,7 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
                     const params = match.messageId ? `?${new URLSearchParams({ message: match.messageId, ...(match.engine ? { engine: match.engine } : {}) })}` : '';
                     navigate(`/s/${match.sessionId}${params}`);
                   }}>
-                    <span className="search-message-title ellipsis">{chat?.title || match.title || (match.engine === 'codex' ? 'Чат Codex' : 'Чат Claude')}</span>
+                    <span className="search-message-title ellipsis">{chat?.title || match.title || `Чат ${ENGINE_NAMES[chatEngine(match)]}`}</span>
                     <span className="search-message-snippet"><SearchSnippet snippet={match.snippet} query={searchText} /></span>
                   </button>
                 );
