@@ -1,7 +1,7 @@
 import type { PermissionDecision, RunnerOptions, RunnerState } from './runner.ts';
 import type { EffortLevel, PermissionMode } from './state.ts';
 
-export type Engine = 'claude' | 'codex';
+export type Engine = 'claude' | 'codex' | 'gemini';
 
 export type UserContent =
   | string

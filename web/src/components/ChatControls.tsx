@@ -83,7 +83,7 @@ const FAST_REASONS: Record<string, string> = {
 function modelName(models: ModelInfo[], value?: string, engine: Engine = 'claude') {
   const m = findModel(models, value);
   if (!m) return modelLabel(value) || value || 'Модель';
-  if (engine === 'codex') return m.displayName || m.value;
+  if (engine !== 'claude') return m.displayName || m.value;
   if (m.value === 'default') return modelLabel(m.resolvedModel) || 'По умолчанию';
   return modelLabel(m.resolvedModel) || m.displayName;
 }
@@ -127,7 +127,7 @@ export function ModelEffortPicker({
   // `resolved` is the model of the last answer, so right after a model switch it is still the old one: the choice wins.
   const info = pickModel(models, model, resolved);
   // Codex without a chosen model: the levels of its default model.
-  const dflt = engine === 'codex' ? models.find((m) => m.isDefault) || models[0] : undefined;
+  const dflt = engine !== 'claude' ? models.find((m) => m.isDefault) || models[0] : undefined;
   const levelsOf = info || dflt;
   const levels = levelsOf?.supportedEffortLevels?.length ? levelsOf.supportedEffortLevels : engine === 'codex' ? CODEX_EFFORTS : ALL_EFFORTS;
   // Models that support effort say so explicitly (older Haiku models leave the field out).
@@ -387,15 +387,16 @@ export function ContextMeter({
       setContextSaving(false);
     }
   }
-  // Codex without a window from the server: no share to show, only the token count
-  const unknownMax = engine === 'codex' && !window;
+  // Codex and Gemini report the effective window for the session.
+  const unknownMax = engine !== 'claude' && !window;
   const max = window || contextWindow(model);
   const pct = tokens && !unknownMax ? Math.min(1, tokens / max) : 0;
   const level = contextLevel(tokens, unknownMax ? undefined : max, engine === 'codex' ? modelInfo?.defaultContextWindow : undefined);
   const R = 9;
   const C = 2 * Math.PI * R;
   const left = cacheExpiresAt ? cacheExpiresAt - now : 0;
-  const cacheState = engine === 'codex' ? 'none' : running ? 'active' : !cacheExpiresAt ? 'none' : left > 0 ? 'alive' : 'expired';
+  const cacheState = engine !== 'claude' ? 'none' : running ? 'active' : !cacheExpiresAt ? 'none' : left > 0 ? 'alive' : 'expired';
+  const meterLabel = engine === 'gemini' ? 'Контекст' : 'Контекст и кеш';
   const compactReason = compactDisabledReason({ hasHistory: hasHistory && Boolean(onCompact), running, compacting: compacting || compressing });
 
   async function compress() {
@@ -408,7 +409,7 @@ export function ContextMeter({
 
   return (
     <div className="picker context-picker" ref={ref}>
-      <button className={`ctx-meter ${level}`} onClick={() => setOpen(!open)} aria-expanded={open} aria-label="Контекст и кеш">
+      <button className={`ctx-meter ${level}`} onClick={() => setOpen(!open)} aria-expanded={open} aria-label={meterLabel}>
         {cacheState === 'alive' && <span className="cache-left">{fmtLeft(left)}</span>}
         {cacheState === 'expired' && <IconSnowflake size={14} className="ctx-snowflake" />}
         <span className="ctx-indicator">
@@ -419,7 +420,7 @@ export function ContextMeter({
         </span>
       </button>
       {open && (
-        <div className="popover popover-right ctx-pop" ref={popRef} role="dialog" aria-label="Контекст и кеш">
+        <div className="popover popover-right ctx-pop" ref={popRef} role="dialog" aria-label={meterLabel}>
             <div className="ctx-pop-row">
               <div className={engine === 'codex' ? 'ctx-pop-head' : undefined}>
                 <div className="ctx-pop-label">Контекст{estimate ? ' (оценка после сжатия)' : ''}</div>
@@ -436,6 +437,7 @@ export function ContextMeter({
               </div>
               <div className="ctx-pop-value">{tokens !== undefined ? <>{estimate ? '≈ ' : ''}{unknownMax ? `${compact(tokens)} токенов` : `${compact(tokens)} из ${compact(max)} · ${Math.round(pct * 100)}%`}</> : 'Ещё нет данных'}</div>
               {tokens !== undefined && !unknownMax && <div className="ctx-bar"><div className={level} style={{ width: `${pct * 100}%` }} /></div>}
+              {engine === 'gemini' && tokens !== undefined && !unknownMax && <div className="popover-note">Осталось {compact(Math.max(0, max - tokens))} токенов</div>}
               {engine === 'codex' && contextError && <div className="popover-note" role="alert">{contextError}</div>}
             </div>
           {engine === 'claude' && (cacheState === 'expired' ? <div className="ctx-cache-expired">

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useStore } from '../lib/store';
-import { chatEngine, compact, money, shortPath } from '../lib/format';
+import { ENGINE_NAMES, chatEngine, compact, money, shortPath } from '../lib/format';
 import { copyWithToast } from '../lib/markdown';
 import { toast } from '../lib/toast';
 import { filesUrl } from '../lib/files';
@@ -8,7 +8,7 @@ import { navigate } from '../lib/router';
 import { openTerminal } from '../lib/terminals';
 import { ScrollingTitle } from './ScrollingTitle';
 import type { RunnerState, SessionItem } from '../lib/types';
-import { IconArchive, IconClaude, IconCopy, IconEdit, IconFolder, IconMenu, IconMore, IconOpenAI, IconTerminal, IconUnarchive } from './icons';
+import { IconArchive, IconClaude, IconCopy, IconEdit, IconFolder, IconMenu, IconMore, IconOpenAI, IconSparkle, IconTerminal, IconUnarchive } from './icons';
 
 export function ChatTabs({ id, tab }: { id: string; tab?: 'changes' | 'browser' }) {
   return (
@@ -65,8 +65,9 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
     return () => document.removeEventListener('mousedown', close);
   }, [menu]);
 
-  const codex = chatEngine(runner) === 'codex' || chatEngine(session) === 'codex';
-  const cost = session?.cost ?? runner?.lastResult?.costUsd ?? null;
+  const engine = chatEngine(session ?? runner);
+  const Mark = engine === 'gemini' ? IconSparkle : engine === 'codex' ? IconOpenAI : IconClaude;
+  const cost = engine === 'gemini' ? null : session?.cost ?? runner?.lastResult?.costUsd ?? null;
 
   async function saveTitle() {
     const t = title.trim();
@@ -86,8 +87,8 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
         <button className="icon-btn only-mobile" onClick={onMenu} aria-label="Меню">
           <IconMenu />
         </button>
-        <span className={`session-engine ${codex ? 'codex' : 'claude'}`} role="img" aria-label={codex ? 'Codex' : 'Claude'} title={codex ? 'Чат Codex' : 'Чат Claude'}>
-          {codex ? <IconOpenAI size={32} /> : <IconClaude size={32} />}
+        <span className={`session-engine ${engine}`} role="img" aria-label={ENGINE_NAMES[engine]} title={`Чат ${ENGINE_NAMES[engine]}`}>
+          <Mark size={32} />
         </span>
         <div className="chat-title-wrap">
           {editing ? (
@@ -153,7 +154,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
                 {session?.archived ? <IconUnarchive size={14} /> : <IconArchive size={14} />}
                 {session?.archived ? 'Вернуть из архива' : 'В архив'}
               </button>
-              {!codex && (
+              {engine === 'claude' && (
                 <button
                   role="menuitem"
                   onClick={() => {
