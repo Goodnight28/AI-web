@@ -1251,6 +1251,7 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 .settings-account-error { flex-basis: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 8px; font-size: 12px; color: var(--danger); overflow-wrap: anywhere; }
 .settings-account-confirm { flex-basis: 100%; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; font-size: 13px; }
 .settings-account-confirm > span { margin-right: auto; }
+.settings-device-code { user-select: all; font-size: 16px; white-space: nowrap; }
 .settings-browser-note { line-height: 1.5; }
 .settings-themes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .settings-theme { position: relative; min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 11px; background: var(--surface); }
