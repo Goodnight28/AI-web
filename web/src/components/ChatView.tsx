@@ -1,4 +1,5 @@
 import { Suspense, forwardRef, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 import { api, ApiError } from '../lib/api';
 import { encodeAttachments } from '../lib/attachments';
@@ -910,8 +911,9 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   }
 
   const draftKey = `draft:${id}`;
-  const { quotes, add: addQuote, remove: removeQuote, clear: clearQuotes } = useDraftQuotes(draftKey);
+  const { quotes, add: addQuote, updateComment: updateQuoteComment, remove: removeQuote, clear: clearQuotes } = useDraftQuotes(draftKey);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const quoteInputRefs = useRef(new Map<string, HTMLTextAreaElement>());
 
   async function send(text: string, attachments: File[], queue = false, includeQuotes = true): Promise<boolean> {
     const attachedQuotes = includeQuotes ? quotes : [];
@@ -968,7 +970,11 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     const selected = selectionQuote.active?.text;
     selectionQuote.dismiss(true);
     if (!selected) return;
-    const res = addQuote(selected);
+    let res: ReturnType<typeof addQuote> = { status: 'empty' };
+    // Flush synchronously so the new quote's comment input exists in the DOM within the click gesture (iOS Safari keyboard).
+    flushSync(() => {
+      res = addQuote(selected);
+    });
     if (res.status === 'limit') {
       toast('К сообщению можно добавить до 8 цитат', 'error');
       return;
@@ -976,12 +982,12 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     if (res.status === 'duplicate') {
       toast('Этот фрагмент уже добавлен в цитаты', 'info', 2000);
     }
-    // Focusing synchronously inside the click handler opens the virtual keyboard on iOS Safari.
-    const el = composerInputRef.current;
-    if (el) {
-      el.focus();
-      const end = el.value.length;
-      el.setSelectionRange(end, end);
+    const target = (res.quote ? quoteInputRefs.current.get(res.quote.id) : undefined) ?? composerInputRef.current;
+    if (target) {
+      target.scrollIntoView({ block: 'nearest' });
+      target.focus();
+      const end = target.value.length;
+      target.setSelectionRange(end, end);
     }
   }
   const lastItem = visibleItems[visibleItems.length - 1];
@@ -1150,8 +1156,10 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         running={running}
         goal={engine === 'codex' ? goal : undefined}
         quotes={quotes}
+        onChangeQuoteComment={updateQuoteComment}
         onRemoveQuote={removeQuote}
         inputRef={composerInputRef}
+        quoteInputRefs={quoteInputRefs}
         commands={commands}
         onNeedCommands={loadCommands}
         controls={

@@ -1553,28 +1553,45 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 .composer-quotes {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
   padding: 10px 12px 0;
-  max-height: 152px;
+  max-height: min(260px, 34vh);
   overflow-y: auto;
   overscroll-behavior: contain;
 }
+.composer-quotes + textarea { padding-top: 10px; }
 .composer-quote {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 6px 6px 10px;
-  border-radius: 9px;
+  flex-direction: column;
+  border-radius: 10px;
   background: var(--surface-2);
+  border: 1px solid transparent;
   border-left: 2.5px solid var(--accent);
   min-width: 0;
+  transition: background 0.12s, border-color 0.12s;
+}
+.composer-quote:focus-within {
+  background: var(--bg);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  border-left-color: var(--accent);
+}
+.composer-quote-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 6px 5px 10px;
+  border-bottom: 1px solid color-mix(in srgb, var(--border) 75%, transparent);
+  min-width: 0;
+}
+.composer-quote:focus-within .composer-quote-head {
+  border-bottom-color: color-mix(in srgb, var(--accent) 25%, var(--border));
 }
 .composer-quote-icon { color: var(--accent); display: inline-flex; flex-shrink: 0; }
 .composer-quote-text {
   flex: 1;
   min-width: 0;
-  font-size: 13px;
-  line-height: 1.45;
+  font-size: 12.5px;
+  line-height: 1.4;
   color: var(--text-2);
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -1585,10 +1602,39 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 }
 .composer-quote-remove { flex-shrink: 0; width: 24px; height: 24px; border-radius: 6px; color: var(--muted); }
 .composer-quote-remove:hover { background: var(--surface-3); color: var(--text); }
+.composer-quote-input {
+  display: block;
+  width: 100%;
+  border: 0;
+  border-radius: 0 0 9px 0;
+  background: transparent;
+  resize: none;
+  overflow-y: hidden;
+  padding: 6px 10px 7px;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text);
+  max-height: 120px;
+  box-shadow: none;
+}
+.composer-quote-input::placeholder { color: var(--muted); }
+.composer-quote-input:focus { border: 0; box-shadow: none; }
+.composer-quote-input:focus-visible { outline: none; }
 
 /* Sent / pending user bubble quote blocks */
 .user-quotes { display: flex; flex-direction: column; gap: 6px; margin-bottom: 7px; }
+.user-quotes.paired { gap: 10px; }
 .user-quotes:last-child { margin-bottom: 0; }
+.user-quote-item { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.user-quotes.paired > .user-quote-item + .user-quote-item {
+  padding-top: 10px;
+  border-top: 1px solid color-mix(in srgb, var(--border-strong) 55%, transparent);
+}
+.user-quote-general {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid color-mix(in srgb, var(--border-strong) 55%, transparent);
+}
 .user-quote {
   margin: 0;
   padding: 6px 10px;
@@ -1626,10 +1672,14 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 .queue-quote > svg { color: var(--accent); flex-shrink: 0; }
 .queue-quote > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 
+@media (max-width: 860px) {
+  .composer-quote-input { font-size: 16px; }
+}
 @media (pointer: coarse) {
   .composer-quote-remove { width: 32px; height: 32px; }
 }
 @media (hover: none) {
+  .composer-quote-input { font-size: 16px; }
   .quote-popover-btn:hover { background: transparent; color: var(--text); }
   .composer-quote-remove:hover { background: transparent; color: var(--muted); }
 }
