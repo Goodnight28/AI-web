@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type RFB from '@novnc/novnc';
 import { api } from './api';
+import { bindBrowserCommandKey } from './browserKeyboard';
 
 export function useRemoteBrowser(endpoint?: string, viewOnly = false) {
   const screen = useRef<HTMLDivElement>(null);
@@ -16,6 +17,7 @@ export function useRemoteBrowser(endpoint?: string, viewOnly = false) {
     const host = screen.current;
     let active = true;
     let client: RFB | undefined;
+    let releaseCommandKey: (() => void) | undefined;
     let reconnect: ReturnType<typeof setTimeout>;
     const connect = async () => {
       try {
@@ -34,6 +36,9 @@ export function useRemoteBrowser(endpoint?: string, viewOnly = false) {
         client.background = '#f7f6f3';
         client.qualityLevel = 7;
         client.compressionLevel = 2;
+        if (!viewOnly && /Mac|iPhone|iPad/.test(navigator.platform)) {
+          releaseCommandKey = bindBrowserCommandKey(host, (down) => client?.sendKey(0xffe3, 'ControlLeft', down));
+        }
         client.addEventListener('connect', () => { if (active) { setConnected(true); setError(''); } });
         client.addEventListener('disconnect', () => {
           if (!active) return;
@@ -48,6 +53,7 @@ export function useRemoteBrowser(endpoint?: string, viewOnly = false) {
     return () => {
       active = false;
       clearTimeout(reconnect);
+      releaseCommandKey?.();
       client?.disconnect();
       if (rfb.current === client) rfb.current = null;
     };
