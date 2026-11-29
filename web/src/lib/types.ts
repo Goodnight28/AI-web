@@ -1,3 +1,5 @@
+import type { ComputerInfo, ComputerBinding } from '../../../server/src/computer/protocol.ts';
+
 export interface UsageBucket {
   cost: number;
   input: number;
@@ -12,6 +14,7 @@ export interface SessionItem {
   id: string;
   /** absent means 'claude' */
   engine?: Engine;
+  computer?: ComputerBinding & { name: string };
   cwd: string | null;
   projectDir: string;
   title: string;
@@ -308,6 +311,7 @@ export interface ProcInfo {
 }
 
 export interface Bootstrap {
+  computers?: ComputerInfo[];
   home: string;
   defaults: {
     model?: string;

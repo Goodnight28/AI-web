@@ -18,6 +18,7 @@ import type { EffortLevel, GeminiContext, PermissionMode, SessionSettings } from
 import { claudeAgentEvent, type SubagentInfo } from './subagent-state.ts';
 import { VISUALIZATION_INSTRUCTIONS } from './visualization.ts';
 import { AGENT_BROWSER_INSTRUCTIONS } from './agent-browser.ts';
+import { claudeComputerOptions, withComputerConfig } from './computer/config.ts';
 
 export type RunnerStatus = 'starting' | 'idle' | 'running' | 'requires_action' | 'closed' | 'error';
 
@@ -229,6 +230,7 @@ export class Runner implements ChatRunner {
       prompt: this.input,
       options: {
         cwd: opts.cwd,
+        ...claudeComputerOptions(s.computerBinding),
         resume: opts.resume,
         forkSession: opts.fork || undefined,
         sessionId: opts.resume && !opts.fork ? undefined : opts.sessionId,
@@ -240,7 +242,7 @@ export class Runner implements ChatRunner {
         includePartialMessages: true,
         systemPrompt: {
           type: 'preset', preset: 'claude_code',
-          append: `${VISUALIZATION_INSTRUCTIONS}\n\n${AGENT_BROWSER_INSTRUCTIONS} This chat's ID is ${this.sessionId}.`,
+          append: `${VISUALIZATION_INSTRUCTIONS}\n\n${AGENT_BROWSER_INSTRUCTIONS} This chat's ID is ${this.sessionId}.\n${withComputerConfig(s.computerBinding, undefined)?.developer_instructions ?? ''}`,
         },
         tools: { type: 'preset', preset: 'claude_code' },
         pathToClaudeCodeExecutable: fs.existsSync(opts.config.claudePath) ? opts.config.claudePath : undefined,
@@ -298,6 +300,9 @@ export class Runner implements ChatRunner {
     input: Record<string, unknown>,
     o: Parameters<NonNullable<import('@anthropic-ai/claude-agent-sdk').Options['canUseTool']>>[2],
   ): Promise<PermissionResult> {
+    if (this.state.settings.computerBinding && toolName.startsWith('mcp__computer__') && this.state.settings.permissionMode !== 'auto') {
+      return Promise.resolve({ behavior: 'allow', updatedInput: input });
+    }
     return new Promise((resolve) => {
       const id = randomUUID();
       const req: PendingRequest = {

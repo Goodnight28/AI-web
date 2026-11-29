@@ -8,6 +8,7 @@ import type { CodexCatalog } from './catalog.ts';
 import { CodexHistory } from './history.ts';
 import type { CodexHost } from './host.ts';
 import { CodexRunner, permissionToCodex } from './runner.ts';
+import { withComputerConfig } from '../computer/config.ts';
 
 /** Режимы разрешений, которые предлагаются Codex-чатам. */
 export const CODEX_MODES: PermissionMode[] = ['default', 'acceptEdits', 'plan', 'bypassPermissions'];
@@ -31,6 +32,8 @@ export interface CodexChatDeps {
   account: AccountApi;
   catalog: Pick<CodexCatalog, 'sync'>;
   state: { data: Pick<AppState, 'engines' | 'sessionSettings' | 'codexDefaults'>; save(): void };
+  bindComputer?: (bindingId: string, sessionId: string) => void;
+  unbindComputer?: (bindingId: string) => void;
   runners: {
     hasRoom(): boolean;
     fullMessage(): string;
@@ -54,7 +57,7 @@ export function codexRunnerFactory(host: HostApi, account: Pick<CodexAccount, 'f
       server,
       // по текущей модели чата: её можно выбрать или сменить уже после создания раннера
       fastTier: (model) => account.fastTier(model),
-      threadConfig: () => host.threadEnv(o.cwd),
+      threadConfig: async () => withComputerConfig(o.settings.computerBinding, await host.threadEnv(o.cwd)),
       onExit: (r) => {
         host.unregisterRunner(id, runner);
         o.onExit(r);
@@ -159,7 +162,7 @@ export async function openCodexChat(d: CodexChatDeps, o: OpenChat): Promise<stri
   const params: Record<string, unknown> = { cwd: o.cwd, model: s.model, ...permissionToCodex(s.permissionMode ?? 'default') };
   const tier = s.fast ? d.account.fastTier(s.model) : null;
   if (tier) params.serviceTier = tier;
-  const config = await withinMs(d.host.threadEnv(o.cwd), remaining(), 'Codex временно недоступен');
+  const config = withComputerConfig(s.computerBinding, await withinMs(d.host.threadEnv(o.cwd), remaining(), 'Codex временно недоступен'));
   if (config) params.config = config;
   let res: any;
   try {
@@ -174,6 +177,7 @@ export async function openCodexChat(d: CodexChatDeps, o: OpenChat): Promise<stri
   const id = res?.thread?.id;
   if (typeof id !== 'string' || !UUID_RE.test(id)) throw new ChatError(502, 'Codex вернул неожиданный id чата');
   const settings: SessionSettings = { ...s, engine: 'codex' };
+  if (settings.computerBinding) d.bindComputer?.(settings.computerBinding, id);
   d.state.data.engines[id] = 'codex';
   d.state.data.sessionSettings[id] = settings;
   d.state.save();
@@ -192,10 +196,12 @@ export async function openCodexChat(d: CodexChatDeps, o: OpenChat): Promise<stri
   } catch (err) {
     delete d.state.data.engines[id];
     delete d.state.data.sessionSettings[id];
+    if (settings.computerBinding) d.unbindComputer?.(settings.computerBinding);
     d.state.save();
     throw new ChatError(409, err instanceof Error ? err.message : String(err));
   }
-  d.state.data.codexDefaults = { ...settings };
+  const { computerBinding: _binding, ...defaults } = settings;
+  d.state.data.codexDefaults = defaults;
   d.state.save();
   return id;
 }
@@ -308,7 +314,8 @@ export async function updateCodexSettings(
   const next = parseCodexSettings(body, models, d.state.data.sessionSettings[id]);
   const settings: SessionSettings = { ...d.state.data.sessionSettings[id], ...next, engine: 'codex' };
   d.state.data.sessionSettings[id] = settings;
-  d.state.data.codexDefaults = { ...settings };
+  const { computerBinding: _binding, ...defaults } = settings;
+  d.state.data.codexDefaults = defaults;
   d.state.save();
   const runner = d.runners.get(id);
   if (runner) {

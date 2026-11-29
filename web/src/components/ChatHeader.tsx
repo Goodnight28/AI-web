@@ -11,11 +11,13 @@ import type { RunnerState, SessionItem } from '../lib/types';
 import { IconArchive, IconClaude, IconCopy, IconEdit, IconFolder, IconMenu, IconMore, IconOpenAI, IconSparkle, IconTerminal, IconUnarchive } from './icons';
 
 export function ChatTabs({ id, tab }: { id: string; tab?: 'changes' | 'browser' }) {
+  const remote = useStore((s) => Boolean(s.sessions.get(id)?.computer));
+  if (remote && !tab) return null;
   return (
     <nav className="chat-tabs" aria-label="Разделы чата">
       <button type="button" aria-current={!tab ? 'page' : undefined} onClick={() => navigate(`/s/${id}`)}>Чат</button>
-      <button type="button" aria-current={tab === 'changes' ? 'page' : undefined} onClick={() => navigate(`/s/${id}/changes`)}>Изменения</button>
-      <button type="button" aria-current={tab === 'browser' ? 'page' : undefined} onClick={() => navigate(`/s/${id}/browser`)}>Браузер</button>
+      {!remote && <button type="button" aria-current={tab === 'changes' ? 'page' : undefined} onClick={() => navigate(`/s/${id}/changes`)}>Изменения</button>}
+      {!remote && <button type="button" aria-current={tab === 'browser' ? 'page' : undefined} onClick={() => navigate(`/s/${id}/browser`)}>Браузер</button>}
     </nav>
   );
 }
@@ -68,6 +70,8 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
   const engine = chatEngine(session ?? runner);
   const Mark = engine === 'gemini' ? IconSparkle : engine === 'codex' ? IconOpenAI : IconClaude;
   const cost = engine === 'gemini' ? null : session?.cost ?? runner?.lastResult?.costUsd ?? null;
+  const computer = session?.computer;
+  const online = useStore((s) => computer ? s.computers.find((item) => item.id === computer.computerId)?.online : false);
 
   async function saveTitle() {
     const t = title.trim();
@@ -116,6 +120,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
             </h2>
           )}
           <div className="chat-sub">
+            {computer && <span className="badge" title={online ? 'Компьютер подключён' : 'Компьютер отключён'}>{computer.name}{online ? '' : ' · не в сети'}</span>}
             <span className="ellipsis" title={session?.cwd || runner?.cwd || ''}>{names[session?.cwd || runner?.cwd || ''] || shortPath(session?.cwd || runner?.cwd, home)}</span>
             {session?.live && (
               <span className="badge" title="Открыт в терминале">
@@ -154,7 +159,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
                 {session?.archived ? <IconUnarchive size={14} /> : <IconArchive size={14} />}
                 {session?.archived ? 'Вернуть из архива' : 'В архив'}
               </button>
-              {engine === 'claude' && (
+              {engine === 'claude' && !computer && (
                 <button
                   role="menuitem"
                   onClick={() => {
@@ -165,7 +170,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
                   <IconTerminal size={14} /> Продолжить в терминале
                 </button>
               )}
-              <button
+              {!computer && <button
                 role="menuitem"
                 onClick={() => {
                   setMenu(false);
@@ -173,8 +178,8 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
                 }}
               >
                 <IconTerminal size={14} /> Терминал в папке чата
-              </button>
-              {(session?.cwd || runner?.cwd) && (
+              </button>}
+              {!computer && (session?.cwd || runner?.cwd) && (
                 <button
                   role="menuitem"
                   onClick={() => {
