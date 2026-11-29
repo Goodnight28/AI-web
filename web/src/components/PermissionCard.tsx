@@ -79,6 +79,7 @@ function AskCard({ sessionId, req, engine = 'claude' }: Props) {
   return (
     <div className="perm-card ask">
       <div className="perm-title">{ENGINE_NAMES[engine]} спрашивает</div>
+      {req.description && <div className="perm-desc">{req.description}</div>}
       {questions.map((q) => (
         <Question key={q.question} q={q} value={answers[q.question] || []} onChange={(v) => setAnswers({ ...answers, [q.question]: v })} />
       ))}
@@ -182,6 +183,7 @@ function GenericCard({ sessionId, req, cwd, engine = 'claude' }: Props) {
     <div className="perm-card">
       <div className="perm-title">{title}</div>
       {description && <div className="perm-desc">{description}</div>}
+      {req.toolName === 'MCP' && typeof i.url === 'string' && /^https?:\/\//.test(i.url) && <p><a href={i.url} target="_blank" rel="noopener noreferrer">Открыть страницу подтверждения ↗</a></p>}
       {req.decisionReason && <div className="perm-desc muted">{req.decisionReason}</div>}
       <div className="perm-preview">
         {req.toolName === 'Bash' ? (

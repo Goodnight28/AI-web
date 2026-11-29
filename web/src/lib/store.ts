@@ -1,3 +1,5 @@
+import type { ComputerInfo } from '../../../server/src/computer/protocol';
+import type { PendingRequest } from './types';
 import { useSyncExternalStore } from 'react';
 import { api } from './api';
 import { socket } from './ws';
@@ -6,6 +8,8 @@ import { toast } from './toast';
 import type { AccessToggle, Activity, Bootstrap, CodexLimits, Engine, RateLimits, ScheduledTask, SessionItem, SessionSettings, SystemNow, TerminalItem } from './types';
 
 interface GlobalState {
+  computers: ComputerInfo[];
+  computerPending: Record<string, PendingRequest[]>;
   bootstrap: Bootstrap | null;
   sessions: Map<string, SessionItem>;
   sessionsLoaded: boolean;
@@ -28,6 +32,8 @@ interface GlobalState {
 }
 
 let state: GlobalState = {
+  computers: [],
+  computerPending: {},
   bootstrap: null,
   sessions: new Map(),
   sessionsLoaded: false,
@@ -106,7 +112,7 @@ export async function loadBootstrap() {
   // the zone tells the server what "12:00" means for scheduled tasks set up from the command line
   const b = await api.get<Bootstrap>(`/api/bootstrap?tz=${encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone)}`);
   if (b.serverTime) clockOffset = b.serverTime - Date.now();
-  set({ bootstrap: b, activity: b.activity, rateLimits: b.rateLimits, projectNames: b.projectNames || {}, access: b.access || [] });
+  set({ computers: b.computers ?? [], bootstrap: b, activity: b.activity, rateLimits: b.rateLimits, projectNames: b.projectNames || {}, access: b.access || [] });
   // The server could not list models (probe failed): the picker would be empty, so ask again.
   if (!b.models.length) setTimeout(() => void loadBootstrap().catch(() => {}), 30_000);
   return b;
@@ -198,6 +204,12 @@ export function startGlobalFeed() {
       case 'access':
         set({ access: msg.toggles || [] });
         break;
+      case 'computers':
+        setComputers(msg.computers);
+        break;
+      case 'computer_pending':
+        setComputerPending(msg.sessionId, msg.pending);
+        break;
       case 'activity':
         set({ activity: msg.activity });
         break;
@@ -223,3 +235,6 @@ export function startGlobalFeed() {
   });
   socket.start();
 }
+
+export function setComputers(computers: ComputerInfo[]) { set({ computers }); }
+export function setComputerPending(id: string, pending: PendingRequest[]) { set({ computerPending: { ...state.computerPending, [id]: pending } }); }

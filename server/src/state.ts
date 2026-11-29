@@ -1,11 +1,13 @@
 import { STATE_FILE, readJson, writeJsonSync } from './config.ts';
 import type { Engine } from './engine.ts';
+import type { ComputerInfo, ComputerBinding } from './computer/protocol.ts';
 
 /** Valid values depend on the model and engine; routes check them against the model's list. */
 export type EffortLevel = string;
 export type PermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan' | 'dontAsk' | 'auto';
 
 export interface SessionSettings {
+  computerBinding?: string;
   model?: string;
   effort?: EffortLevel;
   permissionMode?: PermissionMode;
@@ -70,6 +72,8 @@ export interface GeminiChat {
 }
 
 export interface AppState {
+  computers: Record<string, ComputerInfo>;
+  computerBindings: Record<string, ComputerBinding>;
   archived: Record<string, number>;
   sessionSettings: Record<string, SessionSettings>;
   /** keyed by sha256(cookie token) */
@@ -95,6 +99,8 @@ export interface AppState {
 }
 
 const EMPTY: AppState = {
+  computers: {},
+  computerBindings: {},
   archived: {},
   sessionSettings: {},
   webSessions: {},

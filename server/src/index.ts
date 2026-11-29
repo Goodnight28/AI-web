@@ -34,6 +34,8 @@ import { CAPACITY_CONTINUE, savedCapacityTurnId } from './codex/capacity.ts';
 import { CodexCatalog } from './codex/catalog.ts';
 import { CodexHost } from './codex/host.ts';
 import { registerProviderInstallRoutes } from './provider-install.ts';
+import { ComputerManager } from './computer/manager.ts';
+import { registerComputerControl, registerComputerRoutes } from './computer/routes.ts';
 import { CODEX_VERSION } from './codex/version.ts';
 import { codexConfigArgs, codexThreadConfig, projectSkillRoot, syncCodexEnv } from './codex/env-sync.ts';
 import { CodexAccount } from './codex/account.ts';
@@ -158,6 +160,7 @@ function send(c: Client, msg: unknown) {
 }
 
 function emit(sessionId: string, event: Record<string, unknown>) {
+  if (event.type === 'runner' && ['closed', 'error'].includes((event.state as any)?.status)) computers.cancel(sessionId);
   if (sessionId === '*') {
     if (event.type === 'rate_limit') {
       // An API call just happened: the plan usage moved. Refresh through a running process.
@@ -250,6 +253,12 @@ function scheduleActivity() {
     for (const c of clients) send(c, msg);
   }, 150);
 }
+
+const computers = new ComputerManager(state.data, () => state.saveNow(),
+  (id) => runners.get(id)?.state.settings.permissionMode ?? state.data.sessionSettings[id]?.permissionMode ?? 'default',
+  () => { for (const client of clients) send(client, { type: 'computers', computers: computers.list() }); },
+  (id, pending) => emit(id, { type: 'computer_pending', pending }),
+);
 
 const runners = new RunnerManager(getConfig, emit, scheduleActivity, { codex: codexRunnerFactory(codexHost, codexAccount), gemini: (opts) => new GeminiRunner(opts) });
 const archiveCleanup = new ArchiveCleanup({
@@ -435,6 +444,7 @@ async function subscribe(c: Client, sessionId: string, total: number, epoch: num
   feed.clients.add(c);
   const runner = runners.get(sessionId);
   send(c, { type: 'runner', sessionId, state: runner ? runner.snapshot() : null });
+  send(c, { type: 'computer_pending', sessionId, pending: computers.pending(sessionId) });
   await feedCheck(feed);
   const idx = feed.idx;
   if (!idx) {
@@ -472,7 +482,10 @@ function listItems(): ListItem[] {
     return p && !runners.get(id) ? { pid: p.pid, entrypoint: p.entrypoint } : null;
   });
   const gemini = geminiHistory.list().map((chat): ListItem => ({ ...chat, engine: 'gemini', archived: Boolean(state.data.archived[chat.id]), live: null }));
-  return [...existing, ...gemini].sort((a, b) => b.updatedAt - a.updatedAt);
+  return [...existing, ...gemini].sort((a, b) => b.updatedAt - a.updatedAt).map((session) => {
+    const binding = computers.forSession(session.id);
+    return binding ? { ...session, cwd: binding.cwd, computer: { ...binding, name: state.data.computers[binding.computerId]?.name ?? 'Компьютер' } } : session;
+  });
 }
 
 // Зависший Codex не должен задерживать список Claude: ждём его недолго, дальше отдаём прежний список
@@ -770,6 +783,7 @@ app.get('/api/bootstrap', async (req) => {
   });
   return {
     home: os.homedir(),
+    computers: computers.list(),
     defaults: claudeDefaults(),
     lastUsed: { ...state.data.defaults, engine: state.data.defaults.engine ?? 'claude' },
     codexLastUsed: state.data.codexDefaults,
@@ -1090,6 +1104,7 @@ app.get('/api/sessions/:id', async (req, reply) => {
 app.get('/api/sessions/:id/changes', async (req, reply) => {
   const id = sessionId(req, reply);
   if (!id) return;
+  if (computers.forSession(id)) return fail(reply, 409, 'Попросите git diff через инструменты компьютера в чате');
   let cwd = runners.get(id)?.cwd || geminiHistory.find(id)?.cwd || catalog.get(id)?.cwd || codexCatalog.get(id)?.cwd;
   if (!cwd) {
     await refreshCatalogs();
@@ -1188,7 +1203,7 @@ function cleanSettings(b: any): SessionSettings {
 }
 
 /** Что нужно маршрутам, чтобы создать или продолжить Codex-чат. */
-const codexDeps = { host: codexHost, account: codexAccount, catalog: codexCatalog, state, runners };
+const codexDeps = { host: codexHost, account: codexAccount, catalog: codexCatalog, state, runners, bindComputer: (bindingId: string, sessionId: string) => computers.attach(bindingId, sessionId), unbindComputer: (bindingId: string) => computers.detach(bindingId) };
 
 const sendError = (reply: FastifyReply, err: unknown) => fail(reply, err instanceof ChatError || err instanceof GoalError || err instanceof AttachmentError ? err.status : 409, (err as Error).message);
 
@@ -1265,8 +1280,9 @@ registerGoalRoutes(app, {
 
 app.post('/api/sessions', async (req, reply) => {
   const b = (req.body || {}) as any;
-  const cwd = typeof b.cwd === 'string' ? path.resolve(b.cwd) : '';
-  if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return fail(reply, 400, 'Папка не существует');
+  let cwd = typeof b.cwd === 'string' ? path.resolve(b.cwd) : '';
+  let computerBinding: string | undefined;
+  if (b.computer === undefined && (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory())) return fail(reply, 400, 'Папка не существует');
   const message = buildContent(b.text, b.images);
   const engine: Engine = b.engine === 'claude' || b.engine === 'codex' || b.engine === 'gemini' ? b.engine : (state.data.defaults.engine ?? 'claude');
   const uuid = typeof b.uuid === 'string' && UUID_RE.test(b.uuid) ? b.uuid : undefined;
@@ -1275,12 +1291,18 @@ app.post('/api/sessions', async (req, reply) => {
   try {
     const files = parseChatUploads(b.files, message);
     if (!message && !files.length) return fail(reply, 400, 'Пустое сообщение');
+    if (b.computer !== undefined) {
+      if (engine === 'gemini') return fail(reply, 400, 'Connect пока поддерживает Claude и Codex');
+      if (b.worktree !== undefined) return fail(reply, 400, 'Для чата на компьютере выберите папку готовой рабочей копии');
+      const created = await computers.create(b.computer);
+      cwd = created.cwd; computerBinding = created.binding.id;
+    }
     const branch = b.worktree === undefined ? undefined : chatWorktreeBranch(b.worktree);
     if (branch && !runners.hasRoom()) return fail(reply, 409, runners.fullMessage());
     if (engine === 'codex') {
       // зависший app-server не держит создание чата дольше 10 с
       const models = await withinMs(prepareCodex(codexDeps), 10_000, 'Codex временно недоступен');
-      const settings = parseCodexSettings(b, models);
+      const settings = { ...parseCodexSettings(b, models), ...(computerBinding ? { computerBinding } : {}) };
       const goal = b.goal === undefined ? undefined : parseGoalUpdate(b.goal);
       if (goal && !goal.objective) return fail(reply, 400, 'Введите цель');
       const saved = await saveChatUploads(message, files);
@@ -1289,7 +1311,7 @@ app.post('/api/sessions', async (req, reply) => {
       const id = await openCodexChat(codexDeps, { cwd: worktree?.cwd ?? cwd, settings, content: saved.content!, uuid, goal });
       discard = undefined;
       // модель и усилие Codex не кладём в общие «последние»: они не подходят Claude
-      state.data.defaults = { ...state.data.defaults, cwd, engine };
+      state.data.defaults = { ...state.data.defaults, ...(!computerBinding ? { cwd } : {}), engine };
       state.save();
       return newChatResponse(id, worktree);
     }
@@ -1320,20 +1342,23 @@ app.post('/api/sessions', async (req, reply) => {
       void pushSessionDiffs();
       return newChatResponse(id, worktree);
     }
-    const settings = cleanSettings(b);
+    const settings = { ...cleanSettings(b), ...(computerBinding ? { computerBinding } : {}) };
     const saved = await saveChatUploads(message, files);
     discard = saved.discard;
     if (branch) worktree = await createChatWorktree(cwd, branch);
     const id = randomUUID();
+    if (computerBinding) computers.attach(computerBinding, id);
     state.data.sessionSettings[id] = settings;
-    state.data.defaults = { ...state.data.defaults, ...settings, cwd, engine };
+    const { computerBinding: _binding, ...defaults } = settings;
+    state.data.defaults = { ...state.data.defaults, ...defaults, ...(!computerBinding ? { cwd } : {}), engine };
     state.save();
     try {
       const runner = runners.start({ sessionId: id, cwd: worktree?.cwd ?? cwd, settings });
       runner.send(saved.content!, uuid);
       discard = undefined;
     } catch (err) {
-      if (worktree) {
+      if (computerBinding) computers.detach(computerBinding);
+      if (worktree || computerBinding) {
         runners.get(id)?.close();
         delete state.data.sessionSettings[id];
         state.save();
@@ -1346,6 +1371,7 @@ app.post('/api/sessions', async (req, reply) => {
     if (err instanceof GitChangesError) return reply.code(err.status).send({ error: err.message, scope: 'worktree' });
     return sendError(reply, err);
   } finally {
+    if (computerBinding && !computers.binding(computerBinding).sessionId) computers.release(computerBinding);
     await discard?.().catch(() => {});
   }
 });
@@ -1360,6 +1386,7 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
   await archiveCleanup.wait(id).catch(() => {});
   archiveCleanup.forget(id);
   const b = (req.body || {}) as any;
+  computers.begin(id);
   const capacityRetry = b.capacityRetry === true;
   if (capacityRetry && (typeof b.turnId !== 'string' || !b.turnId || b.turnId.length > 256)) return fail(reply, 400, 'Не указан прерванный ход');
   if (capacityRetry && (b.fork || b.queue)) return fail(reply, 400, 'Продолжение выполняется в текущем чате');
@@ -1368,6 +1395,7 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
   let runner = runners.get(id);
   if (capacityRetry && (runner?.engine ?? await resolveEngine(id)) !== 'codex') return fail(reply, 400, 'Продолжение доступно только в Codex');
   let discard: (() => Promise<void>) | undefined;
+  let forkBinding: string | undefined;
   try {
     const files = capacityRetry ? [] : parseChatUploads(b.files, message);
     if (!message && !files.length) return fail(reply, 400, 'Пустое сообщение');
@@ -1410,7 +1438,11 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
       const s = { cwd };
       if (settings.fast) await codexModels(codexDeps); // быстрый режим без списка моделей не знает своего уровня
       if (b.fork) {
-        const newId = await openCodexChat(codexDeps, { cwd: s.cwd, settings, content, uuid, fromId: id });
+        const cloned = settings.computerBinding ? await computers.clone(settings.computerBinding) : undefined;
+        forkBinding = cloned?.binding.id;
+        const forkSettings = forkBinding ? { ...settings, computerBinding: forkBinding } : settings;
+        const newId = await openCodexChat(codexDeps, { cwd: cloned?.cwd ?? s.cwd, settings: forkSettings, content, uuid, fromId: id });
+        forkBinding = undefined;
         discard = undefined;
         return { id: newId, forked: true };
       }
@@ -1426,10 +1458,15 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
       if (live || b.fork) {
         if (!b.fork) return fail(reply, 409, 'live');
         const newId = randomUUID();
-        state.data.sessionSettings[newId] = { ...settings };
+        const cloned = settings.computerBinding ? await computers.clone(settings.computerBinding) : undefined;
+        forkBinding = cloned?.binding.id;
+        const forkSettings = { ...settings, ...(forkBinding ? { computerBinding: forkBinding } : {}) };
+        if (forkBinding) computers.attach(forkBinding, newId);
+        state.data.sessionSettings[newId] = forkSettings;
         state.save();
-        const forked = runners.start({ sessionId: newId, cwd: s.cwd, resume: id, fork: true, settings });
+        const forked = runners.start({ sessionId: newId, cwd: cloned?.cwd ?? s.cwd, resume: id, fork: true, settings: forkSettings });
         forked.send(content, uuid);
+        forkBinding = undefined;
         discard = undefined;
         return { id: newId, forked: true };
       }
@@ -1443,6 +1480,11 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
   } catch (err) {
     return sendError(reply, err);
   } finally {
+    if (forkBinding) {
+      const forkId = computers.binding(forkBinding).sessionId;
+      if (forkId) { runners.get(forkId)?.close(); delete state.data.sessionSettings[forkId]; }
+      computers.release(forkBinding);
+    }
     await discard?.().catch(() => {});
   }
   return { id };
@@ -1463,6 +1505,7 @@ app.post('/api/sessions/:id/queue/:uuid/:action', async (req, reply) => {
 app.post('/api/sessions/:id/interrupt', async (req, reply) => {
   const id = sessionId(req, reply);
   if (!id) return;
+  computers.cancel(id);
   await runners.get(id)?.interrupt();
   return { ok: true };
 });
@@ -1516,7 +1559,7 @@ app.post('/api/sessions/:id/permission', async (req, reply) => {
   if (!id) return;
   const b = (req.body || {}) as any;
   const runner = runners.get(id);
-  if (!runner || typeof b.requestId !== 'string') return fail(reply, 404, 'Запрос не найден');
+  if (typeof b.requestId !== 'string') return fail(reply, 404, 'Запрос не найден');
   const d: PermissionDecision = {
     decision: ['allow', 'allow_always', 'deny'].includes(b.decision) ? b.decision : 'deny',
     message: typeof b.message === 'string' ? b.message.slice(0, 5000) : undefined,
@@ -1526,7 +1569,7 @@ app.post('/api/sessions/:id/permission', async (req, reply) => {
         : undefined,
     nextMode: MODES.includes(b.nextMode) ? b.nextMode : undefined,
   };
-  const ok = await runner.respond(b.requestId, d);
+  const ok = computers.respond(id, b.requestId, d) || await runner?.respond(b.requestId, d);
   return ok ? { ok } : fail(reply, 404, 'Запрос уже обработан');
 });
 
@@ -1731,6 +1774,7 @@ app.post('/api/dirs', async (req, reply) => {
 // ---------- file manager ----------
 
 registerFileRoutes(app);
+registerComputerRoutes(app, computers);
 registerVoiceRoutes(app);
 registerVisualizationRoutes(app);
 registerAccessRoutes(app, () => config.access, broadcastAccess);
@@ -1785,6 +1829,7 @@ registerScheduleRoutes(app, scheduler);
 // (the dir is 0700), and never through Caddy, so it needs no login.
 const control = Fastify({ bodyLimit: 1024 * 1024 });
 registerScheduleRoutes(control, scheduler);
+registerComputerControl(control, computers);
 registerAgentBrowserControl(control, {
   manager: agentBrowser,
   available: browserAccess.available,
@@ -2036,6 +2081,7 @@ await app.listen({ host: config.host, port: config.port });
 console.log(`claude-web listening on http://${config.host}:${config.port}`);
 
 function shutdown() {
+  computers.stop();
   stopCodexInstall();
   stopGeminiInstall();
   stopGeminiLogin();

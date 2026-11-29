@@ -25,6 +25,11 @@ function langFromPath(p: string) {
 
 export function toolSummary(name: string, input: any, cwd?: string | null): { icon: React.ReactNode; label: string; detail: string } {
   const i = input || {};
+  const computerTool = /^mcp__computer__(.+)$/.exec(name)?.[1];
+  if (computerTool) {
+    const titles: Record<string, string> = { read_file: 'Чтение файла · Mac', write_file: 'Запись файла · Mac', edit_file: 'Правка файла · Mac', create_directory: 'Новая папка · Mac', list_directory: 'Файлы · Mac', search_files: 'Поиск · Mac', run_command: 'Команда · Mac', list_commands: 'Команды · Mac', read_command_output: 'Вывод команды · Mac', write_command_input: 'Ввод команды · Mac', stop_command: 'Остановка команды · Mac' };
+    return { icon: computerTool.includes('command') ? <IconTerminal size={14} /> : <IconFile size={14} />, label: titles[computerTool] ?? `MCP · ${computerTool}`, detail: firstLine(str(i.command || i.query || (i.path ? relPath(str(i.path), cwd) : i.commandId))) };
+  }
   switch (name) {
     case 'Bash':
       return { icon: <IconTerminal size={14} />, label: 'Bash', detail: firstLine(str(i.command)) };
@@ -122,6 +127,19 @@ function FileLink({ path, cwd, line, find, note }: { path: string; cwd?: string 
 
 function InputDetails({ name, input, cwd }: { name: string; input: any; cwd?: string | null }) {
   const i = input || {};
+  const computerTool = /^mcp__computer__(.+)$/.exec(name)?.[1];
+  if (computerTool) {
+    if (computerTool === 'run_command') return <Code text={str(i.command)} lang="bash" />;
+    if (['read_file', 'write_file', 'edit_file'].includes(computerTool)) {
+      const file = str(i.path);
+      const absolute = file.startsWith('/') ? file : cwd ? cwd + '/' + file : file;
+      return <>
+        <FileLink path={absolute} cwd={cwd} />
+        {computerTool === 'write_file' && <Code text={str(i.content)} lang={langFromPath(file)} />}
+        {computerTool === 'edit_file' && <Diff oldText={str(i.oldText)} newText={str(i.newText)} />}
+      </>;
+    }
+  }
   switch (name) {
     case 'Bash':
       return (

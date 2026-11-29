@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { ComputerSettings } from './ComputerSettings';
 import { api } from '../lib/api';
 import { fmtDateTime, relTime } from '../lib/format';
 import { loadBootstrap, useStore } from '../lib/store';
@@ -97,6 +98,7 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
   return <div className="page">
     <header className="chat-header"><div className="chat-header-main"><button className="icon-btn only-mobile" onClick={onMenu} aria-label="Меню"><IconMenu /></button><h2 className="chat-title">Настройки</h2></div></header>
     <div className="page-body narrow settings-page">
+      <ComputerSettings />
       <section className="settings-section" aria-labelledby="settings-accounts">
         <h3 id="settings-accounts">Аккаунты</h3><p className="settings-description">Подключения для работы с чатами</p>
         <div className="settings-accounts card">{(['claude', 'codex'] as const).map((provider) => {
