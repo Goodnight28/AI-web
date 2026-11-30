@@ -1572,3 +1572,15 @@ dialog summary { cursor: pointer; }
   .folder-access { display: none; }
   .device-copy { max-width: 120px; }
 }
+
+.desktop-settings .settings-row { align-items: center; }
+.desktop-permissions { padding: 4px 18px 18px; border-top: 1px solid var(--line); }
+.permission-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 12px 0; }
+.permission-row > div { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.permission-row strong { font-size: 12px; font-weight: 550; }
+.permission-row span { font-size: 11px; color: var(--muted); }
+.permission-row .button { flex: none; }
+.desktop-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 12px; }
+.stop-control { color: var(--danger); }
+.desktop-instruction { margin-bottom: 24px; }
+.external-mcps-title { margin-top: 24px; }

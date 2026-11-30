@@ -5,6 +5,8 @@ contextBridge.exposeInMainWorld('computer', {
   profiles: () => ipcRenderer.invoke('computer:profiles'),
   save: (value: unknown) => ipcRenderer.invoke('computer:save', value),
   preferences: (patch: unknown) => ipcRenderer.invoke('computer:preferences', patch),
+  desktopControl: (patch: unknown) => ipcRenderer.invoke('computer:desktop-control', patch),
+  desktopPermission: (kind: string) => ipcRenderer.invoke('computer:desktop-permission', kind),
   addRoot: () => ipcRenderer.invoke('computer:add-root'),
   openRoot: (id: string) => ipcRenderer.invoke('computer:open-root', id),
   discover: () => ipcRenderer.invoke('computer:discover'),

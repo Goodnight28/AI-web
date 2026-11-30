@@ -2,12 +2,13 @@ import React, { useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAtt
 import { createRoot } from 'react-dom/client';
 import type { Appearance, Section, Settings, Snapshot, Theme } from '../src/types.ts';
 import type { LocalMcpConfig } from '../../server/src/computer/mcp.ts';
+import { DESKTOP_MCP_ID } from '../src/desktop-config.ts';
 import { Icon } from './Icon';
 import './style.css';
 
 const bridge = window.computer;
 const plural = (n: number, words: string[]) => words[n % 10 === 1 && n % 100 !== 11 ? 0 : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? 1 : 2];
-function comparable(settings: Settings) { const { appearance: _appearance, ...value } = settings; return JSON.stringify(value); }
+function comparable(settings: Settings) { const { appearance: _appearance, desktopControl: _control, mcps, ...value } = settings; return JSON.stringify({ ...value, mcps: mcps.filter((mcp) => mcp.id !== DESKTOP_MCP_ID) }); }
 function Button({ icon, className = '', children, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { icon?: string }) {
   return <button type="button" className={'button ' + className} {...props}>{icon && <Icon name={icon} />}{children}</button>;
 }
@@ -49,7 +50,7 @@ function App() {
     document.documentElement.dataset.view = value.settings.appearance.compact ? 'compact' : 'full';
     setSnapshot(value);
     const keepDraft = !reset && dirtyRef.current;
-    setDraft((current) => current && keepDraft ? { ...current, appearance: value.settings.appearance } : value.settings);
+    setDraft((current) => current && keepDraft ? { ...current, appearance: value.settings.appearance, desktopControl: value.settings.desktopControl, mcps: [...current.mcps.filter((mcp) => mcp.id !== DESKTOP_MCP_ID), ...value.settings.mcps.filter((mcp) => mcp.id === DESKTOP_MCP_ID)] } : value.settings);
   }
   useEffect(() => {
     let active = true;
@@ -92,6 +93,13 @@ function App() {
   }
   const connected = snapshot.state === 'Подключён';
   const connecting = snapshot.state === 'Подключаемся…';
+  const externalMcps = draft.mcps.filter((item) => item.id !== DESKTOP_MCP_ID);
+  const desktopEnabled = Boolean(snapshot.settings.mcps.find((item) => item.id === DESKTOP_MCP_ID)?.enabled);
+  const inputEnabled = snapshot.settings.desktopControl.input;
+  const screenGranted = snapshot.desktop.screen === 'granted';
+  const inputGranted = snapshot.desktop.accessibility && snapshot.desktop.postEvents;
+  const control = (patch: { enabled?: boolean; input?: boolean }) => safely(run('desktop', () => bridge.desktopControl(patch)));
+  const permission = (kind: 'screen' | 'input' | 'refresh') => safely(run('permission', () => bridge.desktopPermission(kind)));
   const readyMcps = draft.mcps.filter((item) => item.enabled);
   const toolCount = readyMcps.reduce((sum, item) => {
     const status = snapshot.manifest.mcps.find((server) => server.id === item.id);
@@ -133,14 +141,27 @@ function App() {
           <p className="helper section-helper">Папки ограничивают файловые инструменты. Команды и сторонние MCP работают с правами пользователя Mac.</p>
         </section>}
         {section === 'mcps' && <section className="page active" aria-label="Локальные MCP"><div className="page-heading"><div><h1>Локальные MCP</h1><p>Инструменты вашего Mac — прямо в чате.</p></div></div>
-          <div className="group">{draft.mcps.length ? draft.mcps.map((mcp) => {
+          <div className="group desktop-settings" aria-label="Управление Mac">
+            <SettingsRow title="Управление Mac" description="Встроенный MCP: экран, мышь и клавиатура этого компьютера."><Toggle label="Разрешить управление Mac" checked={desktopEnabled} disabled={busy === 'desktop'} onChange={(enabled) => control({ enabled })} /></SettingsRow>
+            <SettingsRow title="Мышь и клавиатура" description="Выключите, чтобы оставить только просмотр экрана. Изменение действует сразу."><Toggle label="Разрешить мышь и клавиатуру" checked={inputEnabled} disabled={!desktopEnabled || busy === 'desktop'} onChange={(input) => control({ input })} /></SettingsRow>
+            <div className="desktop-permissions">
+              <div className="permission-row"><div><strong>Запись экрана</strong><span>{screenGranted ? 'Разрешено в macOS' : 'Нужно разрешение macOS'}</span></div><Button className="quiet" disabled={busy === 'permission'} onClick={() => permission('screen')}>{screenGranted ? 'Разрешено' : 'Разрешить экран'}</Button></div>
+              <div className="permission-row"><div><strong>Универсальный доступ</strong><span>{inputGranted ? 'Разрешено в macOS' : 'Нужен для мыши и клавиатуры'}</span></div><Button className="quiet" disabled={busy === 'permission'} onClick={() => permission('input')}>{inputGranted ? 'Разрешено' : 'Разрешить ввод'}</Button></div>
+              <div className="desktop-actions"><Button className="quiet" icon="refresh" disabled={busy === 'permission'} onClick={() => permission('refresh')}>Проверить разрешения</Button>{desktopEnabled && <Button className="quiet stop-control" onClick={() => control({ enabled: false, input: false })}>Остановить управление</Button>}</div>
+              {snapshot.desktop.error && <p className="form-error" role="alert">{snapshot.desktop.error}</p>}
+              <p className="helper">В системных настройках разрешите AI-web Connect. После выдачи доступа macOS может попросить перезапустить приложение.</p>
+            </div>
+          </div>
+          <p className="helper section-helper desktop-instruction">В чате выберите нужный Mac и включите его MCP «Управление Mac». Для быстрой остановки используйте значок Connect в строке меню.</p>
+          <h2 className="appearance-section-title external-mcps-title">Другие MCP</h2>
+          <div className="group">{externalMcps.length ? externalMcps.map((mcp) => {
             const status = snapshot.manifest.mcps.find((item) => item.id === mcp.id);
             const saved = snapshot.settings.mcps.find((item) => item.id === mcp.id);
             const pending = mcp.enabled && (!saved?.enabled || !status);
             const name = mcp.name.toLowerCase();
             return <div className="mcp-item" key={mcp.id}><div className="resource-row"><span className={'resource-icon ' + (name.includes('blender') ? 'blender' : name.includes('pencil') ? 'pencil' : '')}><Icon name={name.includes('pencil') ? 'pen' : 'cube'} /></span><div className="resource-copy"><strong>{mcp.name}</strong><span title={mcp.source}>{mcp.source}</span></div><span className="row-meta">{!mcp.enabled ? 'Выключен' : pending ? 'После сохранения' : busy === 'save' ? 'Проверяем…' : status?.error ? 'Не отвечает' : `${status?.tools.length ?? 0} ${plural(status?.tools.length ?? 0, ['инструмент', 'инструмента', 'инструментов'])}`}</span><Toggle label={'Разрешить ' + mcp.name} checked={mcp.enabled} disabled={enabled} onChange={(value) => patch({ mcps: draft.mcps.map((item) => item.id === mcp.id ? { ...item, enabled: value } : item) })} /><Button className="quiet icon-button" icon="close" disabled={enabled} aria-label={'Убрать MCP ' + mcp.name} onClick={() => patch({ mcps: draft.mcps.filter((item) => item.id !== mcp.id) })} /></div>{mcp.enabled && status?.error && <p className="mcp-error">{status.error}</p>}</div>;
           }) : <Empty icon="cube" title="Подключите ваши инструменты" action={<Button icon="refresh" disabled={enabled} onClick={() => safely(discover())}>Найти настройки</Button>}>Connect найдёт MCP в Claude Code, Claude Desktop, Codex и выбранных проектах.</Empty>}</div>
-          <div className="section-heading">{draft.mcps.length > 0 && <Button icon="refresh" disabled={enabled} onClick={() => safely(discover())}>{busy === 'discover' ? 'Ищем настройки…' : 'Найти настройки'}</Button>}<Button icon="plus" className="quiet" disabled={enabled} onClick={() => setModal('mcp')}>Добавить вручную</Button></div>
+          <div className="section-heading">{externalMcps.length > 0 && <Button icon="refresh" disabled={enabled} onClick={() => safely(discover())}>{busy === 'discover' ? 'Ищем настройки…' : 'Найти настройки'}</Button>}<Button icon="plus" className="quiet" disabled={enabled} onClick={() => setModal('mcp')}>Добавить вручную</Button></div>
           <p className="helper">Ключи и настройки запуска остаются на Mac. Для настольных MCP откройте соответствующее приложение.</p>
         </section>}
         {section === 'preferences' && <section className="page active" aria-label="Настройки"><div className="page-heading"><div><h1>Настройки</h1><p>Как Connect выглядит и работает на этом Mac.</p></div></div>

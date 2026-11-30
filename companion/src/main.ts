@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Tray, Menu, nativeImage, nativeTheme, screen, shell, dialog, ipcMain, powerMonitor } from 'electron';
+import { app, BrowserWindow, Tray, Menu, nativeImage, nativeTheme, screen, shell, dialog, ipcMain, powerMonitor, systemPreferences } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -9,6 +9,8 @@ import { ComputerPeer, PROTOCOL_VERSION, MAX_FRAME_BYTES, type ComputerManifest,
 import { LocalComputer } from '../../server/src/computer/local.ts';
 import { LocalMcps, discoverMcps } from '../../server/src/computer/mcp.ts';
 import { readAppearance, type Settings, type Section, type Snapshot } from './types.ts';
+import { createDesktop } from './desktop.ts';
+import { DESKTOP_MCP_ID, withDesktop } from './desktop-config.ts';
 
 app.setName('AI-web Connect');
 // Enables isolated development/smoke-test profiles without touching the user's settings.
@@ -25,6 +27,7 @@ let connection: ChildProcessWithoutNullStreams | undefined;
 let peer: ComputerPeer | undefined;
 let local: LocalComputer;
 let mcps: LocalMcps;
+let desktop: ReturnType<typeof createDesktop>;
 let environment = process.env;
 let state = 'Отключён';
 let error = '';
@@ -46,7 +49,8 @@ let dockHideTimer: ReturnType<typeof setTimeout> | undefined;
 const directory = () => app.getPath('userData');
 const settingsFile = () => path.join(directory(), 'settings.json');
 const resolvedTheme = () => nativeTheme.shouldUseDarkColors ? 'dark' as const : 'light' as const;
-const snapshot = (): Snapshot => ({ settings: config, manifest, state, error, resolvedTheme: resolvedTheme(), connectionWanted: wanted, version: app.getVersion() });
+const snapshot = (): Snapshot => ({ settings: config, manifest, state, error, resolvedTheme: resolvedTheme(), connectionWanted: wanted, version: app.getVersion(), desktop: desktop?.permissions() ?? { screen: 'not-determined', accessibility: false, postEvents: false } });
+const desktopEnabled = () => Boolean(config?.mcps.some((item) => item.id === DESKTOP_MCP_ID && item.enabled));
 const asset = (file: string) => path.join(import.meta.dirname, 'assets', file);
 const background = () => nativeTheme.shouldUseDarkColors ? '#242522' : '#f7f6f3';
 
@@ -57,6 +61,7 @@ function contextMenu() {
     { label: 'Настройки…', click: () => showWindow('preferences') },
     { type: 'separator' },
     { id: 'connection-toggle', label: wanted ? 'Приостановить подключение' : 'Подключить', enabled: Boolean(config?.host), click: () => { if (wanted) disconnect(); else void connect().catch(showError); } },
+    { id: 'desktop-stop', label: 'Остановить управление Mac', enabled: desktopEnabled(), click: () => { void setDesktopControl({ enabled: false, input: false }).catch(showError); } },
     { type: 'separator' },
     { label: 'Выйти из Connect', click: () => app.quit() },
   ]);
@@ -71,6 +76,7 @@ function publish() {
     const toggle = menu.getMenuItemById('connection-toggle')!;
     toggle.label = wanted ? 'Приостановить подключение' : 'Подключить';
     toggle.enabled = Boolean(config?.host);
+    menu.getMenuItemById('desktop-stop')!.enabled = desktopEnabled();
   }
 }
 function showError(value: unknown) { error = value instanceof Error ? value.message : String(value); publish(); }
@@ -125,6 +131,7 @@ function showWindow(section?: Section) {
     window.on('close', (event) => { if (!quitting) { event.preventDefault(); hideWindow(); } });
     window.on('hide', () => { if (hiddenToMenu) hideDock(); });
     window.on('closed', () => { window = null; });
+    window.on('focus', () => publish());
   } else {
     if (window.isMinimized()) window.restore();
     window.show(); window.focus();
@@ -139,6 +146,21 @@ async function saveSettings() {
     await fs.rename(temporary, settingsFile());
   });
   await saving;
+}
+async function setDesktopControl(patch: { enabled?: boolean; input?: boolean }) {
+  if (!patch || typeof patch !== 'object' || Object.keys(patch).some((key) => !['enabled', 'input'].includes(key)) || Object.values(patch).some((value) => typeof value !== 'boolean')) throw new Error('Некорректные настройки управления Mac');
+  const wasEnabled = desktopEnabled();
+  const enabled = patch.enabled ?? wasEnabled;
+  config.mcps = withDesktop(config.mcps, enabled);
+  config.desktopControl = { input: enabled && (patch.input ?? config.desktopControl.input) };
+  desktop.controller.invalidate();
+  // Local stop takes effect before any disk, SSH or MCP work.
+  if (!enabled) manifest.mcps = manifest.mcps.filter((item) => item.id !== DESKTOP_MCP_ID);
+  publish();
+  await saveSettings();
+  if (!enabled) await mcps.closeServer(DESKTOP_MCP_ID);
+  if (wasEnabled !== enabled) await refreshManifest();
+  publish(); return snapshot();
 }
 async function refreshManifest() {
   const task = refresh.catch(() => {}).then(async () => {
@@ -204,6 +226,7 @@ async function connect() {
   child.once('close', () => {
     current.close();
     if (connection !== child) return;
+    desktop.controller.invalidate();
     connection = undefined; peer = undefined; clearInterval(heartbeat);
     state = wanted ? 'Соединение потеряно' : 'Отключён';
     if (wanted) {
@@ -221,6 +244,7 @@ async function connect() {
   } catch (problem) { showError(problem); child.kill(); }
 }
 function disconnect() {
+  desktop?.controller.invalidate();
   wanted = false; clearTimeout(retry); clearInterval(heartbeat);
   const child = connection, current = peer;
   connection = undefined; peer = undefined;
@@ -231,7 +255,8 @@ async function main() {
   await fs.mkdir(directory(), { recursive: true, mode: 0o700 });
   let saved: Partial<Settings> = {};
   try { saved = JSON.parse(await fs.readFile(settingsFile(), 'utf8')); } catch {}
-  config = { id: randomUUID(), name: os.hostname(), host: '', sshUser: 'dev', cliPath: '~/.local/bin/claude-web', roots: [], commands: false, login: false, mcps: [], ...saved, appearance: readAppearance(saved.appearance) };
+  config = { id: randomUUID(), name: os.hostname(), host: '', sshUser: 'dev', cliPath: '~/.local/bin/claude-web', roots: [], commands: false, login: false, ...saved, mcps: withDesktop(saved.mcps ?? []), appearance: readAppearance(saved.appearance), desktopControl: { input: saved.desktopControl?.input === true } };
+  desktop = createDesktop(() => ({ enabled: desktopEnabled(), input: config.desktopControl.input }));
   manifest = { id: config.id, name: config.name, platform: 'macos', roots: config.roots, commands: config.commands, mcps: [] };
   applyAppearance();
   nativeTheme.on('updated', () => { window?.setBackgroundColor(background()); publish(); });
@@ -248,7 +273,7 @@ async function main() {
   } catch {}
   const askpass = '#!/bin/sh\ncase "$1" in\n*"Are you sure"*) exec /usr/bin/osascript -e \'on run argv\' -e \'display dialog (item 1 of argv) with title "AI-web · SSH" buttons {"Отмена", "Доверять"} default button "Отмена"\' -e \'if button returned of result is "Доверять" then return "yes"\' -e \'return "no"\' -e \'end run\' "$1" ;;\n*) exec /usr/bin/osascript -e \'on run argv\' -e \'display dialog (item 1 of argv) with title "AI-web · SSH" default answer "" with hidden answer\' -e \'return text returned of result\' -e \'end run\' "$1" ;;\nesac\n';
   await fs.writeFile(path.join(directory(), 'ssh-askpass'), askpass, { mode: 0o700 });
-  mcps = new LocalMcps(() => config.mcps, () => environment, async (bindingId, request) => peer ? peer.request('elicit', { bindingId, request }) : { action: 'decline', content: null });
+  mcps = new LocalMcps(() => config.mcps, () => environment, async (bindingId, request) => peer ? peer.request('elicit', { bindingId, request }) : { action: 'decline', content: null }, { [DESKTOP_MCP_ID]: (binding) => desktop.controller.connect(binding) });
   local = new LocalComputer(() => manifest, path.join(directory(), 'operations'), (id, name, args, binding) => mcps.call(id, name, args, binding), () => environment);
   await local.load();
   // Template icon adapts to the macOS menu bar appearance.
@@ -264,6 +289,13 @@ async function main() {
   tray.on('click', () => showWindow());
   tray.on('right-click', () => tray.popUpContextMenu(trayMenu));
   ipcMain.handle('computer:state', () => snapshot());
+  ipcMain.handle('computer:desktop-control', (_event, patch) => setDesktopControl(patch));
+  ipcMain.handle('computer:desktop-permission', async (_event, kind) => {
+    if (!['screen', 'input', 'refresh'].includes(kind)) throw new Error('Неизвестное разрешение');
+    if (kind === 'screen' && !desktop.requestScreen()) await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
+    if (kind === 'input' && !systemPreferences.isTrustedAccessibilityClient(true)) await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility');
+    publish(); return snapshot();
+  });
   ipcMain.on('computer:ready', () => {
     rendererReady = true;
     if (pendingSection) { window?.webContents.send('computer:navigate', pendingSection); pendingSection = undefined; }
@@ -282,9 +314,11 @@ async function main() {
   ipcMain.handle('computer:save', async (_event, value: Settings) => {
     if (!value || !Array.isArray(value.roots) || !Array.isArray(value.mcps) || typeof value.host !== 'string' || typeof value.cliPath !== 'string' || typeof value.name !== 'string') throw new Error('Некорректные настройки');
     const oldHost = config.host, oldPath = config.cliPath, oldUser = config.sshUser, oldLogin = config.login;
-    const resourcesChanged = JSON.stringify([value.mcps, value.roots]) !== JSON.stringify([config.mcps, config.roots]);
+    const nextMcps = withDesktop(value.mcps, desktopEnabled());
+    const resourcesChanged = JSON.stringify([nextMcps, value.roots]) !== JSON.stringify([config.mcps, config.roots]);
     if (!value.commands) local.revokeCommands();
-    config = { ...value, id: config.id, appearance: config.appearance };
+    config = { ...value, id: config.id, appearance: config.appearance, desktopControl: config.desktopControl, mcps: nextMcps };
+    if (resourcesChanged) desktop.controller.invalidate();
     manifest = { ...manifest, name: config.name, roots: config.roots, commands: config.commands,
       mcps: manifest.mcps.filter((item) => config.mcps.some((next) => next.id === item.id && next.enabled)) };
     if (peer) await peer.request('register', { protocolVersion: PROTOCOL_VERSION, manifest }, 10000).catch(showError);
@@ -318,6 +352,8 @@ async function main() {
   ipcMain.handle('computer:connect', async () => { disconnect(); await refreshManifest(); await connect(); return snapshot(); });
   ipcMain.handle('computer:disconnect', () => { disconnect(); return snapshot(); });
   powerMonitor.on('resume', () => { if (wanted && !connection) void connect().catch(showError); });
+  powerMonitor.on('suspend', () => desktop.controller.invalidate());
+  powerMonitor.on('lock-screen', () => desktop.controller.invalidate());
   await refreshManifest();
   publish();
   if (pendingShow || !config.login || !config.host) showWindow(pendingSection);
@@ -333,7 +369,7 @@ else {
     if (quitting) return;
     event.preventDefault(); quitting = true; disconnect();
     clearTimeout(dockHideTimer);
-    void Promise.allSettled([mcps?.close(), local?.close(), saving]).then(() => app.exit());
+    void Promise.allSettled([mcps?.close(), local?.close(), desktop?.controller.idle(), saving]).then(() => app.exit());
   });
   process.on('SIGTERM', () => app.quit());
   void app.whenReady().then(main).catch(showError);

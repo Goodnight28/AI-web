@@ -9,6 +9,7 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { ComputerBinding, ComputerMcp, ComputerTool, ToolResult } from './protocol.ts';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 
 export interface LocalMcpConfig {
   id: string;
@@ -72,8 +73,10 @@ export class LocalMcps {
   private configs: () => LocalMcpConfig[];
   private environment: () => NodeJS.ProcessEnv;
   private ask: (bindingId: string, params: unknown) => Promise<any>;
-  constructor(configs: () => LocalMcpConfig[], environment: () => NodeJS.ProcessEnv, ask: LocalMcps['ask']) {
+  private builtins: Record<string, (binding: ComputerBinding) => Promise<Transport>>;
+  constructor(configs: () => LocalMcpConfig[], environment: () => NodeJS.ProcessEnv, ask: LocalMcps['ask'], builtins: LocalMcps['builtins'] = {}) {
     this.configs = configs; this.environment = environment; this.ask = ask;
+    this.builtins = builtins;
   }
 
   private client(config: LocalMcpConfig, binding: ComputerBinding): Promise<Client> {
@@ -93,7 +96,9 @@ export class LocalMcps {
     const client = new Client({ name: 'ai-web-connect', version: '1.0.0' }, { capabilities: { elicitation: { form: {}, url: {} } } });
     client.setRequestHandler(ElicitRequestSchema, async (request) => this.ask(binding.id, request.params));
     let transport;
-    if (config.command) {
+    if (config.type === 'builtin' && this.builtins[config.id]) {
+      transport = await this.builtins[config.id](binding);
+    } else if (config.command) {
       const env = Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
       transport = new StdioClientTransport({ command: expand(config.command, environment), args: (config.args ?? []).map((arg) => expand(arg, environment)), cwd: config.cwd ? expand(config.cwd, environment) : binding.cwd, env, stderr: 'pipe' });
       transport.stderr?.on('data', () => {});
@@ -141,5 +146,11 @@ export class LocalMcps {
     const clients = [...this.clients.values()];
     this.clients.clear();
     await Promise.allSettled(clients.map(async (client) => (await client).close()));
+  }
+
+  async closeServer(id: string) {
+    const clients = [...this.clients].filter(([key]) => key.endsWith(':' + id));
+    clients.forEach(([key]) => this.clients.delete(key));
+    await Promise.allSettled(clients.map(async ([, client]) => (await client).close()));
   }
 }
