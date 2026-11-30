@@ -14,3 +14,6 @@ export function sessionPartition(site: string) { return 'persist:ai-web-'+create
 export function deepLink(value: string): string | undefined {
   try { const url=new URL(value);if(url.protocol!=='aiweb:'||url.hostname!=='chat'||url.search||url.hash)return;const id=url.pathname.slice(1);return /^[0-9a-f-]{36}$/i.test(id)?'/s/'+id:undefined; } catch { return; }
 }
+export function browserLoginLink(value: string): string | undefined {
+  try { const url=new URL(value);if(url.protocol!=='aiweb:'||url.hostname!=='auth'||url.search||url.hash||url.username||url.password||url.port)return;const match=/^\/complete\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);return match?.[1]; } catch { return; }
+}

@@ -1,13 +1,16 @@
 import { WebContentsView, session, dialog, shell, systemPreferences, type BrowserWindow, type DownloadItem, type WebContents, type Event } from 'electron';
 import { sameSite, sessionPartition } from './site-policy.ts';
-export interface ChatState { state: 'setup'|'loading'|'ready'|'error'; error: string; url: string }
+import { BrowserLogin, type BrowserLoginState } from './browser-login.ts';
+import os from 'node:os';
+export interface ChatState { state: 'setup'|'loading'|'ready'|'error'; error: string; url: string; browserLogin?: BrowserLoginState }
 export class ChatView {
   view?: WebContentsView;
+  login?: BrowserLogin;
   status:ChatState={state:'setup',error:'',url:''};
   private owner:BrowserWindow;private changed:()=>void;private navigateMac:()=>void;private visible=false;private site='';private downloadCleanup?:()=>void;
   constructor(owner:BrowserWindow,changed:()=>void,navigateMac:()=>void){this.owner=owner;this.changed=changed;this.navigateMac=navigateMac;owner.on('resize',()=>this.resize());}
   resize(){const [width,height]=this.owner.getContentSize();this.view?.setBounds({x:0,y:92,width,height:Math.max(0,height-92)});}
-  show(visible:boolean){this.visible=visible;this.view?.setVisible(visible&&this.status.state==='ready');this.resize();if(visible&&this.status.state==='ready')this.view?.webContents.focus();}
+  show(visible:boolean){this.visible=visible;const ready=visible&&this.status.state==='ready'&&!this.login?.state;this.view?.setVisible(ready);this.resize();if(ready)this.view?.webContents.focus();}
   open(site:string,route?:string){
     if(!site){this.dispose();this.status={state:'setup',url:'',error:''};this.changed();return;}
     if(site===this.site&&this.view){if(route)void this.view.webContents.loadURL(site+route).catch(()=>{});else if(this.status.state==='error')this.reload();this.show(this.visible);return;}
@@ -16,6 +19,8 @@ export class ChatView {
     const view=new WebContentsView({webPreferences:{session:partition,contextIsolation:true,nodeIntegration:false,sandbox:true,webSecurity:true,allowRunningInsecureContent:false,spellcheck:true}});
     this.view=view;this.owner.contentView.addChildView(view);this.resize();view.setVisible(false);
     const wc=view.webContents;
+    wc.setUserAgent(wc.getUserAgent()+' AIWebDesktop/1');
+    this.login=new BrowserLogin(site,os.hostname(),(url,init)=>partition.fetch(url,init),url=>shell.openExternal(url),()=>{this.show(this.visible);this.changed();},()=>{wc.reload();this.owner.show();this.owner.focus();});
     partition.setPermissionCheckHandler((contents,permission,origin)=>contents===wc&&sameSite(origin,site)&&['media','clipboard-sanitized-write','notifications'].includes(permission));
     partition.setPermissionRequestHandler(async(contents,permission,callback,details)=>{
       if(contents!==wc||!sameSite(details.requestingUrl,site)||!['media','notifications'].includes(permission)){callback(false);return;}
@@ -26,10 +31,11 @@ export class ChatView {
       const result=await dialog.showMessageBox(this.owner,{type:'question',message:'Разрешить уведомления AI-web?',buttons:['Разрешить','Отмена'],defaultId:1,cancelId:1});callback(result.response===0);
     });
     const external=(url:string)=>{try{const parsed=new URL(url);if(parsed.protocol==='https:'||parsed.protocol==='http:')void shell.openExternal(parsed.href);}catch{}};
-    wc.on('will-navigate',(event,url)=>{if(!sameSite(url,site)){event.preventDefault();external(url);}});
+    const beginLogin=(url:string)=>sameSite(url,site)&&new URL(url).pathname==='/desktop-login/start';
+    wc.on('will-navigate',(event,url)=>{if(beginLogin(url)){event.preventDefault();wc.stop();this.status={state:'ready',error:'',url:wc.getURL()};void this.login?.start();return;}if(!sameSite(url,site)){event.preventDefault();external(url);}});
     wc.on('will-redirect',(event,url)=>{if(!sameSite(url,site))event.preventDefault();});
     wc.on('will-frame-navigate',(event)=>{if(!sameSite(event.url,site))event.preventDefault();});
-    wc.setWindowOpenHandler(({url})=>{if(sameSite(url,site))void wc.loadURL(url);else external(url);return{action:'deny'};});
+    wc.setWindowOpenHandler(({url})=>{if(beginLogin(url))void this.login?.start();else if(sameSite(url,site))void wc.loadURL(url);else external(url);return{action:'deny'};});
     wc.on('did-start-loading',()=>{if(this.view!==view)return;this.status={state:'loading',error:'',url:site};this.changed();});
     wc.on('did-finish-load',()=>{if(this.view!==view||this.status.state==='error')return;this.status={state:'ready',error:'',url:wc.getURL()};this.show(this.visible);this.changed();});
     wc.on('did-stop-loading',()=>{if(this.view===view&&this.status.state==='loading'&&sameSite(wc.getURL(),site)){this.status={state:'ready',error:'',url:wc.getURL()};this.show(this.visible);this.changed();}});
@@ -45,5 +51,5 @@ export class ChatView {
   }
   reload(){this.status={state:'loading',error:'',url:this.site};this.changed();this.view?.webContents.reload();}
   async flush(){const browserSession=this.view?.webContents.session;await browserSession?.cookies.flushStore();browserSession?.flushStorageData();}
-  dispose(){this.downloadCleanup?.();this.downloadCleanup=undefined;if(this.view){this.owner.contentView.removeChildView(this.view);this.view.webContents.close();this.view=undefined;}this.site='';}
+  dispose(){this.login?.cancel();this.login=undefined;this.downloadCleanup?.();this.downloadCleanup=undefined;if(this.view){this.owner.contentView.removeChildView(this.view);this.view.webContents.close();this.view=undefined;}this.site='';}
 }

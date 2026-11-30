@@ -8,12 +8,13 @@ function extractCode(text: string): string {
   return /\d{6}/.exec(joined)?.[0] ?? joined.replace(/\D/g, '').slice(0, 6);
 }
 
-export function Login({ onLogin, notConfigured }: { onLogin: () => void; notConfigured: boolean }) {
+export function Login({ onLogin, notConfigured, desktopApproval = false }: { onLogin: () => void; notConfigured: boolean; desktopApproval?: boolean }) {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const desktop = /\bAIWebDesktop\/1\b/.test(navigator.userAgent);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
@@ -36,17 +37,20 @@ export function Login({ onLogin, notConfigured }: { onLogin: () => void; notConf
       <form className="login-card" onSubmit={submit}>
         <div className="login-brand">
           <span className="brand-mark"><IconSparkle size={18} /></span>
-          <h1>Claude Web</h1>
+          <h1>AI-web</h1>
         </div>
         {notConfigured && (
           <p className="login-warn">
             Авторизация не настроена. Выполните на сервере <code>claude-web setup</code>.
           </p>
         )}
+        {desktopApproval && <p className="login-hint">Войдите, чтобы подтвердить доступ для настольного приложения.</p>}
+        {desktop && <><a className="btn btn-primary btn-block" href="/desktop-login/start" target="_blank" rel="noreferrer">Войти через браузер</a><p className="login-hint">Используйте сохранённый пароль в браузере или введите данные ниже.</p></>}
         <label>
           <span>Логин</span>
           <input
             autoFocus
+            name="username"
             autoComplete="username"
             autoCapitalize="none"
             autoCorrect="off"
@@ -58,12 +62,13 @@ export function Login({ onLogin, notConfigured }: { onLogin: () => void; notConf
         </label>
         <label>
           <span>Пароль</span>
-          <input type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+          <input name="password" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
         </label>
         <label>
           <span>Код из приложения</span>
           <input
             inputMode="numeric"
+            name="code"
             autoComplete="one-time-code"
             pattern="\d{6}"
             placeholder="6 цифр"
@@ -85,7 +90,7 @@ export function Login({ onLogin, notConfigured }: { onLogin: () => void; notConf
           />
         </label>
         {error && <p className="login-error" role="alert">{error}</p>}
-        <button className="btn btn-primary btn-block" disabled={busy || code.length !== 6}>
+        <button className={'btn btn-block' + (desktop ? '' : ' btn-primary')} disabled={busy || code.length !== 6}>
           {busy ? 'Проверяю…' : 'Войти'}
         </button>
       </form>
