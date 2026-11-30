@@ -29,6 +29,7 @@ export type LoginResult =
 
 export function describeUserAgent(ua: string): string {
   const browser =
+    (/\bAIWebDesktop\/1\b/.test(ua) && 'AI-web') ||
     /Edg\/(\d+)/.exec(ua)?.[0].replace('Edg/', 'Edge ') ||
     /OPR\/(\d+)/.exec(ua)?.[0].replace('OPR/', 'Opera ') ||
     /Firefox\/(\d+)/.exec(ua)?.[0].replace('/', ' ') ||
@@ -244,6 +245,16 @@ export class AuthService {
     console.log(`login ok from ${ip} (${describeUserAgent(ua)})`);
     state.data.totpLastStep = step;
     this.ipFails.delete(ip);
+    return { ok: true, ...this.createSession(ip, ua) };
+  }
+
+  /** An explicit browser approval can create one independent desktop session. */
+  desktopSession(source: string, ip: string, ua: string): { token: string; maxAgeSec: number } | null {
+    if (!this.isAlive(source)) return null;
+    return this.createSession(ip, ua);
+  }
+
+  private createSession(ip: string, ua: string): { token: string; maxAgeSec: number } {
     const token = randomToken();
     const now = Date.now();
     state.data.webSessions[sha256(token)] = {
@@ -265,7 +276,7 @@ export class AuthService {
         [{ text: '🔒 Завершить и заблокировать вход', data: 'lock' }],
       ],
     );
-    return { ok: true, token, maxAgeSec: this.getConfig().session.absoluteHours * 3600 };
+    return { token, maxAgeSec: this.getConfig().session.absoluteHours * 3600 };
   }
 
   // ---------- sessions ----------
