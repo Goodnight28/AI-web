@@ -10,6 +10,7 @@ import { Composer } from './Composer';
 import { encodeAttachments } from '../lib/attachments';
 import { FolderPicker } from './FolderPicker';
 import { ComputerPicker, type ComputerChoice } from './ComputerPicker';
+import { defaultTarget } from '../lib/computers';
 import { ContextMeter, ModelEffortPicker, ModePicker } from './ChatControls';
 import { GoalStrip, useGoal } from './GoalControl';
 import { Switch } from './Switch';
@@ -138,7 +139,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
   }
 
   async function send(text: string, attachments: File[], newGoal?: GoalPatch): Promise<boolean> {
-    const dir = computer?.cwd ?? cwd.trim().replace(/^~(?=\/|$)/, boot?.home || '~');
+    const dir = defaultTarget(computer)?.cwd ?? cwd.trim().replace(/^~(?=\/|$)/, boot?.home || '~');
     if (!dir) {
       toast('Укажите рабочую папку', 'error');
       return false;

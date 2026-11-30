@@ -1,4 +1,4 @@
-import type { ComputerInfo, ComputerBinding } from '../../../server/src/computer/protocol.ts';
+import type { ComputerInfo, ComputerBindingView } from '../../../server/src/computer/protocol.ts';
 
 export interface UsageBucket {
   cost: number;
@@ -14,7 +14,7 @@ export interface SessionItem {
   id: string;
   /** absent means 'claude' */
   engine?: Engine;
-  computer?: ComputerBinding & { name: string };
+  computer?: ComputerBindingView;
   cwd: string | null;
   projectDir: string;
   title: string;

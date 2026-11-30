@@ -154,7 +154,8 @@ test('bridge modes, pending approvals, fork bindings, disconnect and local revoc
     assert.notEqual(clone.binding.id, created.binding.id);
     assert.throws(() => manager.attach(created.binding.id, randomUUID()), /другому/);
     manager.setEnabled(r.manifest.id, false);
-    assert.throws(() => manager.tools(created.binding.id), /отключён/);
+    assert.ok(manager.tools(created.binding.id).some((tool) => tool.name === 'list_computers'));
+    await assert.rejects(call('run_command', { command: 'true' }), /отключён/);
   } finally { manager.stop(); remote.close(); await r.local.close(); }
 });
 

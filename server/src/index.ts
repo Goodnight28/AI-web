@@ -256,7 +256,7 @@ function scheduleActivity() {
 
 const computers = new ComputerManager(state.data, () => state.saveNow(),
   (id) => runners.get(id)?.state.settings.permissionMode ?? state.data.sessionSettings[id]?.permissionMode ?? 'default',
-  () => { for (const client of clients) send(client, { type: 'computers', computers: computers.list() }); },
+  () => { for (const client of clients) send(client, { type: 'computers', computers: computers.list() }); void pushSessionDiffs(); },
   (id, pending) => emit(id, { type: 'computer_pending', pending }),
 );
 
@@ -484,7 +484,7 @@ function listItems(): ListItem[] {
   const gemini = geminiHistory.list().map((chat): ListItem => ({ ...chat, engine: 'gemini', archived: Boolean(state.data.archived[chat.id]), live: null }));
   return [...existing, ...gemini].sort((a, b) => b.updatedAt - a.updatedAt).map((session) => {
     const binding = computers.forSession(session.id);
-    return binding ? { ...session, cwd: binding.cwd, computer: { ...binding, name: state.data.computers[binding.computerId]?.name ?? 'Компьютер' } } : session;
+    return binding ? { ...session, cwd: binding.cwd, computer: computers.describe(binding) } : session;
   });
 }
 
