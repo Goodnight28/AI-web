@@ -1,7 +1,7 @@
 {
   "name": "ai-web-connect",
   "productName": "AI-web Connect",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "private": true,
   "type": "module",
   "main": "dist/main.js",
@@ -9,7 +9,7 @@
     "build": "node build.mjs",
     "start": "npm run build && electron .",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/desktop.test.ts",
+    "test": "node --test tests/desktop.test.ts ../server/src/computer-mcp-config.test.ts",
     "dmg": "node scripts/dmg.mjs",
     "release:mac": "npm run package && npm run dmg",
     "package": "npm run build && electron-packager . 'AI-web Connect' --platform=darwin --arch=arm64 --out=release --overwrite --app-bundle-id=com.aiweb.connect --icon=dist/assets/Connect.icns --ignore='^/(src|ui|native|mockups|release[^/]*|node_modules|assets|scripts|tests|build.mjs|tsconfig.json)$'",
