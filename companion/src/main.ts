@@ -12,10 +12,16 @@ import { groupMcps, groupAliases } from '../../server/src/computer/mcp-config.ts
 import { readAppearance, type Settings, type Section, type Snapshot } from './types.ts';
 import { createDesktop } from './desktop.ts';
 import { DESKTOP_MCP_ID, withDesktop } from './desktop-config.ts';
+import { ChatView } from './chat-view.ts';
+import { AppUpdater } from './updater.ts';
+import { DEFAULT_SITE, siteUrl, deepLink } from './site-policy.ts';
+import { pathToFileURL } from 'node:url';
+import type { Workspace } from './types.ts';
 
-app.setName('AI-web Connect');
+app.setName('AI-web');
 // Enables isolated development/smoke-test profiles without touching the user's settings.
 app.setPath('userData', process.env.AI_WEB_CONNECT_DATA_DIR || path.join(app.getPath('appData'), 'AI-web Connect'));
+const isolatedProfile=app.getPath('userData')!==path.join(app.getPath('appData'),'AI-web Connect');
 
 const exec = promisify(execFile);
 let config: Settings;
@@ -29,6 +35,12 @@ let peer: ComputerPeer | undefined;
 let local: LocalComputer;
 let mcps: LocalMcps;
 let desktop: ReturnType<typeof createDesktop>;
+let chat: ChatView | undefined;
+let updater: AppUpdater;
+let workspace: Workspace = 'chat';
+let queuedLink: string | undefined;
+const updateToken=process.argv.find((value)=>value.startsWith('--ai-web-update-token='))?.split('=')[1];
+let updateTimer: ReturnType<typeof setInterval> | undefined;
 let environment = process.env;
 let state = 'Отключён';
 let error = '';
@@ -50,30 +62,32 @@ let dockHideTimer: ReturnType<typeof setTimeout> | undefined;
 const directory = () => app.getPath('userData');
 const settingsFile = () => path.join(directory(), 'settings.json');
 const resolvedTheme = () => nativeTheme.shouldUseDarkColors ? 'dark' as const : 'light' as const;
-const snapshot = (): Snapshot => ({ settings: config, manifest, state, error, resolvedTheme: resolvedTheme(), connectionWanted: wanted, version: app.getVersion(), desktop: desktop?.permissions() ?? { screen: 'not-determined', accessibility: false, postEvents: false } });
+const snapshot = (): Snapshot => ({ settings: config, manifest, state, error, resolvedTheme: resolvedTheme(), connectionWanted: wanted, version: app.getVersion(), desktop: desktop?.permissions() ?? { screen: 'not-determined', accessibility: false, postEvents: false }, workspace, chat: chat?.status ?? {state:'setup',url:config?.webUrl??'',error:''}, update: updater?.state ?? {state:'idle'} });
 const desktopEnabled = () => Boolean(config?.mcps.some((item) => item.id === DESKTOP_MCP_ID && item.enabled));
 const asset = (file: string) => path.join(import.meta.dirname, 'assets', file);
 const background = () => nativeTheme.shouldUseDarkColors ? '#242522' : '#f7f6f3';
 
 function contextMenu() {
   return Menu.buildFromTemplate([
-    { id: 'connection-state', label: 'AI-web Connect · ' + state, enabled: false },
-    { label: 'Показать окно', click: () => showWindow() },
+    { id: 'connection-state', label: 'AI-web · ' + state, enabled: false },
+    { label: 'Открыть чаты', click: () => showWindow() },
+    { label: 'Этот Mac', click: () => showWindow('overview') },
     { label: 'Настройки…', click: () => showWindow('preferences') },
     { type: 'separator' },
     { id: 'connection-toggle', label: wanted ? 'Приостановить подключение' : 'Подключить', enabled: Boolean(config?.host), click: () => { if (wanted) disconnect(); else void connect().catch(showError); } },
     { id: 'desktop-stop', label: 'Остановить управление Mac', enabled: desktopEnabled(), click: () => { void setDesktopControl({ enabled: false, input: false }).catch(showError); } },
     { type: 'separator' },
-    { label: 'Выйти из Connect', click: () => app.quit() },
+    { label: 'Проверить обновления…', click: () => { showWindow('preferences'); void updater.check(); } },
+    { label: 'Выйти из AI-web', click: () => app.quit() },
   ]);
 }
 
 function publish() {
   window?.webContents.send('computer:state', snapshot());
-  tray?.setToolTip('AI-web Connect · ' + state);
+  tray?.setToolTip('AI-web · ' + state);
   for (const menu of [dockMenu, trayMenu]) {
     if (!menu) continue;
-    menu.getMenuItemById('connection-state')!.label = 'AI-web Connect · ' + state;
+    menu.getMenuItemById('connection-state')!.label = 'AI-web · ' + state;
     const toggle = menu.getMenuItemById('connection-toggle')!;
     toggle.label = wanted ? 'Приостановить подключение' : 'Подключить';
     toggle.enabled = Boolean(config?.host);
@@ -93,6 +107,7 @@ function hideDock() {
 function hideWindow() { hiddenToMenu = true; window?.hide(); hideDock(); }
 function resizeWindow(compact: boolean) {
   if (!window) return;
+  if (workspace === 'chat') { window.setMinimumSize(800,600); const bounds=window.getBounds();if(bounds.width<1000)window.setSize(1100,800);return; }
   const previous = window.getBounds();
   if (compact && !regularBounds) regularBounds = previous;
   const restoring = !compact && regularBounds;
@@ -110,6 +125,7 @@ function applyAppearance(previousCompact?: boolean) {
 }
 function showWindow(section?: Section) {
   if (!config) { pendingShow = true; pendingSection = section; return; }
+  workspace=section ? section==='preferences'?'preferences':'mac':'chat';
   if (section) pendingSection = section;
   hiddenToMenu = false;
   clearTimeout(dockHideTimer);
@@ -118,9 +134,9 @@ function showWindow(section?: Section) {
     dockShowing = app.dock.show().finally(() => { dockShowing = undefined; if (hiddenToMenu) hideDock(); });
   }
   if (!window) {
-    const compact = config.appearance.compact;
+    const compact = workspace!=='chat' && config.appearance.compact;
     rendererReady = false;
-    window = new BrowserWindow({ width: compact ? 560 : 900, height: compact ? 700 : 750, minWidth: compact ? 480 : 720, minHeight: compact ? 540 : 600, title: 'AI-web Connect', show: false,
+    window = new BrowserWindow({ width: workspace==='chat'?1200:compact ? 560 : 900, height: workspace==='chat'?820:compact ? 700 : 750, minWidth: compact ? 480 : 720, minHeight: compact ? 540 : 600, title: 'AI-web', show: false,
       backgroundColor: background(), titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 18, y: 17 }, icon: asset('appIcon.png'),
       webPreferences: { preload: path.join(import.meta.dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true,
         additionalArguments: ['--connect-theme=' + resolvedTheme(), '--connect-compact=' + compact] } });
@@ -133,10 +149,15 @@ function showWindow(section?: Section) {
     window.on('hide', () => { if (hiddenToMenu) hideDock(); });
     window.on('closed', () => { window = null; });
     window.on('focus', () => publish());
+    chat = new ChatView(window,publish,()=>showWindow('preferences'));
+    chat.open(config.webUrl,queuedLink);queuedLink=undefined;
   } else {
     if (window.isMinimized()) window.restore();
     window.show(); window.focus();
   }
+  chat?.show(workspace==='chat');
+  resizeWindow(config.appearance.compact);
+  publish();
   if (rendererReady && pendingSection) { window.webContents.send('computer:navigate', pendingSection); pendingSection = undefined; }
 }
 async function saveSettings() {
@@ -258,18 +279,21 @@ async function main() {
   await fs.mkdir(directory(), { recursive: true, mode: 0o700 });
   let saved: Partial<Settings> = {};
   try { saved = JSON.parse(await fs.readFile(settingsFile(), 'utf8')); } catch {}
-  config = { id: randomUUID(), name: os.hostname(), host: '', sshUser: 'dev', cliPath: '~/.local/bin/claude-web', roots: [], commands: false, login: false, ...saved, mcps: withDesktop(saved.mcps ?? []), appearance: readAppearance(saved.appearance), desktopControl: { input: saved.desktopControl?.input === true } };
+  config = { id: randomUUID(), name: os.hostname(), host: '', sshUser: 'dev', cliPath: '~/.local/bin/claude-web', roots: [], commands: false, login: false, webUrl:DEFAULT_SITE,autoCheckUpdates:true, ...saved, mcps: withDesktop(saved.mcps ?? []), appearance: readAppearance(saved.appearance), desktopControl: { input: saved.desktopControl?.input === true } };
+  try { config.webUrl=siteUrl(config.webUrl); } catch { config.webUrl=''; }
+  updater=new AppUpdater(()=>DEFAULT_SITE,directory(),publish,()=>local?.busy()??false,()=>app.quit());
   desktop = createDesktop(() => ({ enabled: desktopEnabled(), input: config.desktopControl.input }));
   manifest = { id: config.id, name: config.name, platform: 'macos', roots: config.roots, commands: config.commands, mcps: [] };
   applyAppearance();
   nativeTheme.on('updated', () => { window?.setBackgroundColor(background()); publish(); });
   if (process.platform === 'darwin') app.dock?.setIcon(nativeImage.createFromPath(asset('appIcon.png')));
-  app.setAboutPanelOptions({ applicationName: 'AI-web Connect', applicationVersion: app.getVersion(), iconPath: asset('appIcon.png') });
+  app.setAboutPanelOptions({ applicationName: 'AI-web', applicationVersion: app.getVersion(), iconPath: asset('appIcon.png') });
   Menu.setApplicationMenu(Menu.buildFromTemplate([
-    { label: 'AI-web Connect', submenu: [{ role: 'about' }, { type: 'separator' }, { label: 'Настройки…', accelerator: 'CmdOrCtrl+,', click: () => showWindow('preferences') }, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }] },
+    { label: 'AI-web', submenu: [{ role: 'about' }, { label:'Чаты',accelerator:'CmdOrCtrl+1',click:()=>showWindow() },{label:'Этот Mac',accelerator:'CmdOrCtrl+2',click:()=>showWindow('overview')}, { type: 'separator' }, { label: 'Настройки…', accelerator: 'CmdOrCtrl+,', click: () => showWindow('preferences') },{label:'Проверить обновления…',click:()=>{showWindow('preferences');void updater.check();}}, { type: 'separator' }, { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' }, { type: 'separator' }, { role: 'quit' }] },
     { role: 'editMenu' }, { role: 'windowMenu' },
   ]));
   await saveSettings();
+  await fs.writeFile(path.join(directory(),'desktop-shell'),'1',{mode:0o600});
   try {
     const { stdout } = await exec(process.env.SHELL || '/bin/zsh', ['-lc', 'env -0'], { timeout: 10000, maxBuffer: 1024 * 1024 });
     for (const line of stdout.split('\0')) { const index = line.indexOf('='); if (index > 0) environment[line.slice(0, index)] = line.slice(index + 1); }
@@ -291,48 +315,56 @@ async function main() {
   if (process.platform === 'darwin') app.dock?.setMenu(dockMenu);
   tray.on('click', () => showWindow());
   tray.on('right-click', () => tray.popUpContextMenu(trayMenu));
-  ipcMain.handle('computer:state', () => snapshot());
-  ipcMain.handle('computer:desktop-control', (_event, patch) => setDesktopControl(patch));
-  ipcMain.handle('computer:desktop-permission', async (_event, kind) => {
+  const trusted=(event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent)=>Boolean(window && event.sender===window.webContents && event.senderFrame===window.webContents.mainFrame && event.senderFrame.url===pathToFileURL(path.join(import.meta.dirname,'index.html')).href);
+  const handle=(channel:string,listener:(event:Electron.IpcMainInvokeEvent,...args:any[])=>any)=>ipcMain.handle(channel,(event,...args)=>{if(!trusted(event))throw new Error('Доступ к локальным настройкам запрещён');return listener(event,...args);});
+  handle('computer:state', () => snapshot());
+  handle('computer:workspace',(_event,value)=>{if(!['chat','mac','preferences'].includes(value))throw new Error('Неизвестный раздел');showWindow(value==='chat'?undefined:value==='preferences'?'preferences':'overview');return snapshot();});
+  handle('computer:site',async(_event,value)=>{const next=siteUrl(value);config.webUrl=next;await saveSettings();chat?.open(config.webUrl);publish();return snapshot();});
+  handle('computer:chat-reload',()=>{chat?.reload();return snapshot();});
+  handle('computer:update',async(_event,action)=>{if(action==='check')await updater.check();else if(action==='download')await updater.download();else if(action==='install'){try{await updater.install();}catch(problem){showWindow('preferences');throw problem;}}else throw new Error('Неизвестное действие обновления');return snapshot();});
+  handle('computer:auto-updates',async(_event,enabled)=>{if(typeof enabled!=='boolean')throw new Error('Некорректная настройка');config.autoCheckUpdates=enabled;await saveSettings();publish();return snapshot();});
+  handle('computer:desktop-control', (_event, patch) => setDesktopControl(patch));
+  handle('computer:desktop-permission', async (_event, kind) => {
     if (!['screen', 'input', 'refresh'].includes(kind)) throw new Error('Неизвестное разрешение');
     if (kind === 'screen' && !desktop.requestScreen()) await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
     if (kind === 'input' && !systemPreferences.isTrustedAccessibilityClient(true)) await shell.openExternal('x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility');
     publish(); return snapshot();
   });
-  ipcMain.on('computer:ready', () => {
+  ipcMain.on('computer:ready', (event) => {
+    if(!trusted(event))return;
     rendererReady = true;
     if (pendingSection) { window?.webContents.send('computer:navigate', pendingSection); pendingSection = undefined; }
   });
-  ipcMain.handle('computer:preferences', async (_event, patch) => {
+  handle('computer:preferences', async (_event, patch) => {
     if (!patch || typeof patch !== 'object' || (patch.theme !== undefined && !['light', 'dark', 'system'].includes(patch.theme)) || (patch.compact !== undefined && typeof patch.compact !== 'boolean') || (patch.minimizeToMenu !== undefined && typeof patch.minimizeToMenu !== 'boolean')) throw new Error('Некорректные настройки внешнего вида');
     const previousCompact = config.appearance.compact;
     config.appearance = readAppearance({ ...config.appearance, ...patch });
     applyAppearance(previousCompact);
     await saveSettings(); publish(); return snapshot();
   });
-  ipcMain.handle('computer:profiles', async () => {
+  handle('computer:profiles', async () => {
     const text = await fs.readFile(path.join(os.homedir(), '.ssh/config'), 'utf8').catch(() => '');
     return [...new Set([...text.matchAll(/^\s*Host\s+(.+)$/gmi)].flatMap((match) => match[1].split(/\s+/)).filter((host) => !/[*!?]/.test(host)))];
   });
-  ipcMain.handle('computer:save', async (_event, value: Settings) => {
+  handle('computer:save', async (_event, value: Settings) => {
     if (!value || !Array.isArray(value.roots) || !Array.isArray(value.mcps) || typeof value.host !== 'string' || typeof value.cliPath !== 'string' || typeof value.name !== 'string') throw new Error('Некорректные настройки');
     const oldHost = config.host, oldPath = config.cliPath, oldUser = config.sshUser, oldLogin = config.login;
     const nextMcps = withDesktop(value.mcps, desktopEnabled());
     const resourcesChanged = JSON.stringify([nextMcps, value.roots]) !== JSON.stringify([config.mcps, config.roots]);
     if (!value.commands) local.revokeCommands();
-    config = { ...value, id: config.id, appearance: config.appearance, desktopControl: config.desktopControl, mcps: nextMcps };
+    config = { ...value, id: config.id, appearance: config.appearance, desktopControl: config.desktopControl, mcps: nextMcps, webUrl:config.webUrl,autoCheckUpdates:config.autoCheckUpdates };
     if (resourcesChanged) desktop.controller.invalidate();
     manifest = { ...manifest, name: config.name, roots: config.roots, commands: config.commands,
       mcps: manifest.mcps.filter((item) => config.mcps.some((next) => next.id === item.id && next.enabled)) };
     if (peer) await peer.request('register', { protocolVersion: PROTOCOL_VERSION, manifest }, 10000).catch(showError);
-    if (config.login !== oldLogin) app.setLoginItemSettings({ openAtLogin: config.login });
+    if (!isolatedProfile && config.login !== oldLogin) app.setLoginItemSettings({ openAtLogin: config.login });
     await saveSettings();
     if (oldHost !== config.host || oldPath !== config.cliPath || oldUser !== config.sshUser) disconnect();
     if (resourcesChanged) { await mcps.close(); await refreshManifest(); }
     publish();
     return snapshot();
   });
-  ipcMain.handle('computer:add-root', async () => {
+  handle('computer:add-root', async () => {
     const choice = window ? await dialog.showOpenDialog(window, { title: 'Папки, доступные из AI-web', properties: ['openDirectory', 'multiSelections'] }) : await dialog.showOpenDialog({ title: 'Папки, доступные из AI-web', properties: ['openDirectory', 'multiSelections'] });
     for (const root of choice.filePaths) {
       const real = await fs.realpath(root);
@@ -340,39 +372,46 @@ async function main() {
     }
     await saveSettings(); await refreshManifest(); return snapshot();
   });
-  ipcMain.handle('computer:open-root', async (_event, id) => {
+  handle('computer:open-root', async (_event, id) => {
     const root = config.roots.find((item) => item.id === id);
     if (!root) throw new Error('Папка не найдена');
     const error = await shell.openPath(root.path);
     if (error) throw new Error(error);
   });
-  ipcMain.handle('computer:discover', async () => {
+  handle('computer:discover', async () => {
     const discovered = await discoverMcps(config.roots.map((item) => item.path));
     const existing = new Map(config.mcps.map((item) => [item.id, item]));
     for (const item of discovered) if (!existing.has(item.id)) config.mcps.push(item);
     await saveSettings(); await refreshManifest(); return snapshot();
   });
-  ipcMain.handle('computer:connect', async () => { disconnect(); await refreshManifest(); await connect(); return snapshot(); });
-  ipcMain.handle('computer:disconnect', () => { disconnect(); return snapshot(); });
+  handle('computer:connect', async () => { disconnect(); await refreshManifest(); await connect(); return snapshot(); });
+  handle('computer:disconnect', () => { disconnect(); return snapshot(); });
   powerMonitor.on('resume', () => { if (wanted && !connection) void connect().catch(showError); });
   powerMonitor.on('suspend', () => desktop.controller.invalidate());
   powerMonitor.on('lock-screen', () => desktop.controller.invalidate());
   await refreshManifest();
   publish();
-  if (pendingShow || !config.login || !config.host) showWindow(pendingSection);
+  if (pendingShow || !config.login || !config.host || updateToken) showWindow(pendingSection);
   else { hiddenToMenu = true; hideDock(); }
   if (config.host) void connect().catch(showError);
+  if(!isolatedProfile){app.setLoginItemSettings({openAtLogin:config.login});if(app.isPackaged)app.setAsDefaultProtocolClient('aiweb');}
+  const check=()=>{if(config.autoCheckUpdates)void updater.check();};
+  setTimeout(check,15000).unref();updateTimer=setInterval(check,6*60*60*1000);updateTimer.unref();
+  const token=updateToken;
+  if(token&&/^[0-9a-f-]{36}$/.test(token)){for(let i=0;i<400&&!rendererReady;i++)await new Promise((resolve)=>setTimeout(resolve,50));if(!rendererReady)throw new Error('Не удалось открыть интерфейс обновлённого приложения');await fs.mkdir(path.join(directory(),'updates'),{recursive:true,mode:0o700});await fs.writeFile(path.join(directory(),'updates','installed-'+token),JSON.stringify({version:app.getVersion(),pid:process.pid}),{mode:0o600});}
 }
-if (!app.requestSingleInstanceLock()) app.quit();
+if (!app.requestSingleInstanceLock()) { void app.whenReady().then(async()=>{const migrated=await fs.access(path.join(directory(),'desktop-shell')).then(()=>true,()=>false);if(!migrated)dialog.showMessageBoxSync({type:'info',message:'AI-web уже работает',detail:'Если сейчас запущен прежний AI-web Connect, выберите «Выйти» в его меню строки меню, затем откройте AI-web снова. Это необходимо только при первом переходе со старого Connect.',buttons:['Понятно']});app.quit();}); }
 else {
-  app.on('second-instance', () => showWindow());
+  const openLink=(value:string)=>{const route=deepLink(value);if(route){queuedLink=route;showWindow();chat?.open(config.webUrl,route);}};
+  app.on('open-url',(event,url)=>{event.preventDefault();openLink(url);});
+  app.on('second-instance', (_event,args) => {const link=args.find((value)=>value.startsWith('aiweb:'));if(link)openLink(link);else showWindow();});
   app.on('activate', () => showWindow());
   app.on('window-all-closed', () => {});
   app.on('before-quit', (event) => {
     if (quitting) return;
     event.preventDefault(); quitting = true; disconnect();
-    clearTimeout(dockHideTimer);
-    void Promise.allSettled([mcps?.close(), local?.close(), desktop?.controller.idle(), saving]).then(() => app.exit());
+    clearTimeout(dockHideTimer);clearInterval(updateTimer);const flush=chat?.flush();chat?.dispose();
+    void Promise.allSettled([mcps?.close(), local?.close(), desktop?.controller.idle(), saving, flush]).then(() => app.exit());
   });
   process.on('SIGTERM', () => app.quit());
   void app.whenReady().then(main).catch(showError);

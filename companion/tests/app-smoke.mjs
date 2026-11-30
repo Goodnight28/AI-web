@@ -11,7 +11,7 @@ const { _electron } = await import(pathToFileURL(playwright).href);
 const project = path.resolve(import.meta.dirname, '..');
 const profile = await fs.mkdtemp('/tmp/aiwc-native-');
 const root = path.join(profile, 'project'); await fs.mkdir(root);
-const initial = { id: randomUUID(), name: 'Тестовый Mac', host: '', sshUser: 'dev', cliPath: '~/.local/bin/claude-web', roots: [], commands: false, login: false, mcps: [], appearance: { theme: 'light', compact: false, minimizeToMenu: true } };
+const initial = { id: randomUUID(), name: 'Тестовый Mac', host: '', sshUser: 'dev', cliPath: '~/.local/bin/claude-web', roots: [], commands: false, login: false, mcps: [], webUrl: '', autoCheckUpdates: false, appearance: { theme: 'light', compact: false, minimizeToMenu: true } };
 await fs.writeFile(path.join(profile, 'settings.json'), JSON.stringify(initial), { mode: 0o600 });
 const starts = path.join(profile, 'mcp-starts');
 const wrapper = path.join(profile, 'mcp-wrapper.mjs');
@@ -32,13 +32,14 @@ try {
   application = await launch();
   const page = await application.firstWindow(); page.setDefaultTimeout(8000);
   const errors = []; page.on('pageerror', (error) => errors.push(error.message));
+  await page.getByRole('button', { name: 'Этот Mac', exact: true }).click();
   await page.getByRole('heading', { name: 'Подключите этот Mac', exact: true }).waitFor();
   const native = async () => application.evaluate(({ BrowserWindow, app, nativeTheme, Menu }) => {
     const window = BrowserWindow.getAllWindows()[0];
     return { visible: window.isVisible(), minimized: window.isMinimized(), bounds: window.getBounds(), dock: app.dock?.isVisible(), theme: nativeTheme.themeSource, menu: Menu.getApplicationMenu().items[0].label };
   });
   const originalBounds = (await native()).bounds;
-  assert.equal((await native()).menu, 'AI-web Connect');
+  assert.equal((await native()).menu, 'AI-web');
   await application.evaluate(({ app }) => { app.dock.getMenu().__smokeMarker = 'persistent'; });
   await page.screenshot({ path: '/tmp/connect-app-light.png' });
   await page.getByRole('button', { name: 'Папки', exact: true }).click();
@@ -137,6 +138,7 @@ try {
   await waitFor(native, (s) => s.minimized && s.dock, 'normal Dock minimize');
   await application.evaluate(({ app }) => app.emit('activate'));
   await waitFor(native, (s) => s.visible && !s.minimized, 'restore Dock window');
+  await page.getByRole('button', { name: 'Настройки', exact: true }).click();
   await page.getByRole('switch', { name: 'Сворачивать в строку меню', exact: true }).check();
   await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].close());
   await waitFor(native, (s) => !s.visible && !s.dock, 'close keeps app in menu bar');
@@ -148,6 +150,7 @@ try {
   });
   assert.equal(image.empty, false); assert.deepEqual(image.size, { width: 18, height: 18 }); assert.ok(image.scales.includes(2));
   assert.deepEqual(errors, []);
+  await page.getByRole('button', { name: 'Этот Mac', exact: true }).click();
   await page.getByRole('button', { name: 'MCP', exact: true }).click();
   await page.getByRole('switch', { name: 'Разрешить Test MCP', exact: true }).uncheck();
   await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
@@ -161,6 +164,7 @@ try {
   assert.equal(saved.appearance.theme, 'dark'); assert.equal(saved.appearance.compact, true); assert.equal(saved.commands, true); assert.equal(saved.id, initial.id);
   application = await launch();
   const relaunched = await application.firstWindow(); relaunched.setDefaultTimeout(8000);
+  await relaunched.getByRole('button', { name: 'Этот Mac', exact: true }).click();
   await relaunched.getByRole('heading', { name: 'Доступ приостановлен', exact: true }).waitFor().catch(async () => { await relaunched.getByRole('heading', { name: 'Подключите этот Mac', exact: true }).waitFor(); });
   assert.equal(await relaunched.locator('html').getAttribute('data-theme'), 'dark');
   assert.equal(await relaunched.locator('html').getAttribute('data-view'), 'compact');

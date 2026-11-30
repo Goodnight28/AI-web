@@ -28,3 +28,6 @@ companion/dist/
 companion/release/
 companion/release-next/
 web/public/downloads/
+
+# Public release verification key (private signing key stays outside the repository).
+!companion/assets/update-public.pem

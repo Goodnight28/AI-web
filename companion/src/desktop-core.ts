@@ -66,7 +66,7 @@ export class DesktopController {
     if (!state.enabled) throw new Error('Управление Mac отключено в Connect');
     if (!state.input) throw new Error('Разрешите мышь и клавиатуру в Connect → MCP → Управление Mac');
     if (!state.screen) throw new Error('Доступ к записи экрана отозван. Разрешите его в macOS и сделайте новый снимок.');
-    if (!state.accessibility || !state.postEvents) throw new Error('Разрешите AI-web Connect в macOS: Конфиденциальность и безопасность → Универсальный доступ');
+    if (!state.accessibility || !state.postEvents) throw new Error('Разрешите AI-web в macOS: Конфиденциальность и безопасность → Универсальный доступ');
   }
   private frame(binding: ComputerBinding, id: unknown) {
     this.inputAllowed();
@@ -91,7 +91,7 @@ export class DesktopController {
     if (name === 'get_status') return textResult({ ...state, foreground: this.platform.foreground(), frameLifetimeMs: FRAME_LIFETIME_MS, inputCoordinates: 'screenshot pixels', oneActionPerFrame: true });
     if (name === 'get_displays') return textResult(this.platform.displays());
     if (name === 'take_screenshot') {
-      if (!state.screen) throw new Error('Разрешите запись экрана для AI-web Connect в macOS → Конфиденциальность и безопасность');
+      if (!state.screen) throw new Error('Разрешите запись экрана для AI-web в macOS → Конфиденциальность и безопасность');
       const displays = this.platform.displays();
       const display = args.displayId === undefined ? displays.find((display) => display.primary) : displays.find((display) => display.id === args.displayId);
       if (!display) throw new Error('Выбранный экран не найден');

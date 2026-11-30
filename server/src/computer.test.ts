@@ -68,6 +68,7 @@ test('commands survive transport loss without replay, support input/output and r
     const args = { command: 'printf marker >> count; read answer; printf "answer=%s" "$answer"' };
     const first = value(await r.op('run_command', args, id));
     assert.equal(first.status, 'running');
+    assert.equal(r.local.busy(), true, 'updating must wait for an active local command');
     const duplicate = value(await r.op('run_command', args, id));
     assert.equal(first.commandId, duplicate.commandId);
     assert.equal(await fs.readFile(path.join(r.root, 'count'), 'utf8'), 'marker');
@@ -77,6 +78,7 @@ test('commands survive transport loss without replay, support input/output and r
     for (let i = 0; i < 100 && output.status === 'running'; i++) { await tick(); output = value(await r.op('read_command_output', { commandId: first.commandId })); }
     assert.match(output.output, /answer=ok/);
     assert.equal(output.exitCode, 0);
+    await until(() => !r.local.busy());
     assert.equal(value(await r.op('list_commands', {})).length, 1);
     const running = value(await r.op('run_command', { command: 'sleep 30' }));
     r.local.revokeCommands();

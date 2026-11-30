@@ -25,6 +25,7 @@ interface Command {
 interface JournalEntry { status: 'running' | 'done'; fingerprint?: string; result?: ToolResult }
 
 export class LocalComputer {
+  busy() { return this.operations.size > 0 || [...this.commands.values()].some((command) => command.status === 'running'); }
   private operations = new Map<string, Promise<ToolResult>>();
   private journal: Record<string, JournalEntry> = {};
   private commands = new Map<string, Command>();
