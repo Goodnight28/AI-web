@@ -39,6 +39,7 @@ export interface Bridge {
   workspace(value: Workspace): Promise<Snapshot>;
   site(url: string): Promise<Snapshot>;
   chatReload(): Promise<Snapshot>;
+  browserLogin(action: 'start' | 'open' | 'cancel'): Promise<Snapshot>;
   update(action: 'check' | 'download' | 'install'): Promise<Snapshot>;
   autoUpdates(enabled: boolean): Promise<Snapshot>;
   addRoot(): Promise<Snapshot>; openRoot(id: string): Promise<void>; discover(): Promise<Snapshot>;

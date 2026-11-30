@@ -1,7 +1,7 @@
 {
   "name": "ai-web-connect",
   "productName": "AI-web",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "private": true,
   "type": "module",
   "main": "dist/main.js",
@@ -9,10 +9,11 @@
     "build": "node build.mjs",
     "start": "npm run build && electron .",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/policy-update.test.ts tests/desktop.test.ts ../server/src/computer-mcp-config.test.ts",
+    "test": "node --test tests/policy-update.test.ts tests/desktop.test.ts ../server/src/computer-mcp-config.test.ts tests/browser-login.test.ts",
     "dmg": "node scripts/dmg.mjs",
     "update:release": "node scripts/update-release.mjs",
     "test:chat": "npm run build && node tests/chat-smoke.mjs",
+    "test:login": "npm run build && node tests/browser-login-smoke.mjs",
     "release:mac": "npm run package && npm run dmg && npm run update:release",
     "package": "npm run build && electron-packager . 'AI-web' --platform=darwin --arch=arm64 --out=release --overwrite --app-bundle-id=com.aiweb.connect --icon=dist/assets/Connect.icns --extend-info=assets/app-info.plist --ignore='^/(src|ui|native|mockups|release[^/]*|node_modules|assets|scripts|tests|build.mjs|tsconfig.json)$'",
     "test:smoke": "npm run build && node tests/app-smoke.mjs"

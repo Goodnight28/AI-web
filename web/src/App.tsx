@@ -6,6 +6,7 @@ import { dismissToast, useToasts } from './lib/toast';
 import { IconAlert, IconCheck, IconInfo } from './components/icons';
 import { socket } from './lib/ws';
 import { Login } from './components/Login';
+import { DesktopLogin } from './components/DesktopLogin';
 import { Sidebar } from './components/Sidebar';
 import { ChatView } from './components/ChatView';
 import { ChangesView } from './components/ChangesView';
@@ -64,12 +65,14 @@ export function App() {
   const [notConfigured, setNotConfigured] = useState(false);
   const [drawer, setDrawer] = useState(false);
   const route = useRoute();
+  const desktopRequest = location.pathname === '/desktop-login' ? new URLSearchParams(location.search).get('request') ?? '' : null;
 
   const enter = useCallback(async () => {
     setAuth('in');
+    if (desktopRequest !== null) return;
     startGlobalFeed();
     await Promise.all([loadSessions(), loadBootstrap()]).catch(() => {});
-  }, []);
+  }, [desktopRequest]);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
@@ -90,7 +93,8 @@ export function App() {
   useEffect(() => onSamePage(() => setDrawer(false)), []);
 
   if (auth === 'checking') return <div className="boot"><span className="spinner" /></div>;
-  if (auth === 'out') return <Login onLogin={() => void enter()} notConfigured={notConfigured} />;
+  if (auth === 'out') return <Login onLogin={() => void enter()} notConfigured={notConfigured} desktopApproval={desktopRequest !== null} />;
+  if (desktopRequest !== null) return <DesktopLogin request={desktopRequest} />;
 
   const openMenu = () => setDrawer(true);
   let main: React.ReactNode;

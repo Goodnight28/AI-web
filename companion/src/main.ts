@@ -14,7 +14,7 @@ import { createDesktop } from './desktop.ts';
 import { DESKTOP_MCP_ID, withDesktop } from './desktop-config.ts';
 import { ChatView } from './chat-view.ts';
 import { AppUpdater } from './updater.ts';
-import { DEFAULT_SITE, siteUrl, deepLink } from './site-policy.ts';
+import { DEFAULT_SITE, siteUrl, deepLink, browserLoginLink } from './site-policy.ts';
 import { pathToFileURL } from 'node:url';
 import type { Workspace } from './types.ts';
 
@@ -62,7 +62,7 @@ let dockHideTimer: ReturnType<typeof setTimeout> | undefined;
 const directory = () => app.getPath('userData');
 const settingsFile = () => path.join(directory(), 'settings.json');
 const resolvedTheme = () => nativeTheme.shouldUseDarkColors ? 'dark' as const : 'light' as const;
-const snapshot = (): Snapshot => ({ settings: config, manifest, state, error, resolvedTheme: resolvedTheme(), connectionWanted: wanted, version: app.getVersion(), desktop: desktop?.permissions() ?? { screen: 'not-determined', accessibility: false, postEvents: false }, workspace, chat: chat?.status ?? {state:'setup',url:config?.webUrl??'',error:''}, update: updater?.state ?? {state:'idle'} });
+const snapshot = (): Snapshot => ({ settings: config, manifest, state, error, resolvedTheme: resolvedTheme(), connectionWanted: wanted, version: app.getVersion(), desktop: desktop?.permissions() ?? { screen: 'not-determined', accessibility: false, postEvents: false }, workspace, chat: chat ? {...chat.status,browserLogin:chat.login?.state} : {state:'setup',url:config?.webUrl??'',error:''}, update: updater?.state ?? {state:'idle'} });
 const desktopEnabled = () => Boolean(config?.mcps.some((item) => item.id === DESKTOP_MCP_ID && item.enabled));
 const asset = (file: string) => path.join(import.meta.dirname, 'assets', file);
 const background = () => nativeTheme.shouldUseDarkColors ? '#242522' : '#f7f6f3';
@@ -321,6 +321,7 @@ async function main() {
   handle('computer:workspace',(_event,value)=>{if(!['chat','mac','preferences'].includes(value))throw new Error('Неизвестный раздел');showWindow(value==='chat'?undefined:value==='preferences'?'preferences':'overview');return snapshot();});
   handle('computer:site',async(_event,value)=>{const next=siteUrl(value);config.webUrl=next;await saveSettings();chat?.open(config.webUrl);publish();return snapshot();});
   handle('computer:chat-reload',()=>{chat?.reload();return snapshot();});
+  handle('computer:browser-login',async(_event,action)=>{if(action==='start')await chat?.login?.start();else if(action==='open')await chat?.login?.reopen();else if(action==='cancel')chat?.login?.cancel();else throw new Error('Неизвестное действие входа');return snapshot();});
   handle('computer:update',async(_event,action)=>{if(action==='check')await updater.check();else if(action==='download')await updater.download();else if(action==='install'){try{await updater.install();}catch(problem){showWindow('preferences');throw problem;}}else throw new Error('Неизвестное действие обновления');return snapshot();});
   handle('computer:auto-updates',async(_event,enabled)=>{if(typeof enabled!=='boolean')throw new Error('Некорректная настройка');config.autoCheckUpdates=enabled;await saveSettings();publish();return snapshot();});
   handle('computer:desktop-control', (_event, patch) => setDesktopControl(patch));
@@ -402,7 +403,7 @@ async function main() {
 }
 if (!app.requestSingleInstanceLock()) { void app.whenReady().then(async()=>{const migrated=await fs.access(path.join(directory(),'desktop-shell')).then(()=>true,()=>false);if(!migrated)dialog.showMessageBoxSync({type:'info',message:'AI-web уже работает',detail:'Если сейчас запущен прежний AI-web Connect, выберите «Выйти» в его меню строки меню, затем откройте AI-web снова. Это необходимо только при первом переходе со старого Connect.',buttons:['Понятно']});app.quit();}); }
 else {
-  const openLink=(value:string)=>{const route=deepLink(value);if(route){queuedLink=route;showWindow();chat?.open(config.webUrl,route);}};
+  const openLink=(value:string)=>{const callback=browserLoginLink(value);if(callback){if(chat?.login?.callback(callback))showWindow();return;}const route=deepLink(value);if(route){queuedLink=route;showWindow();chat?.open(config.webUrl,route);}};
   app.on('open-url',(event,url)=>{event.preventDefault();openLink(url);});
   app.on('second-instance', (_event,args) => {const link=args.find((value)=>value.startsWith('aiweb:'));if(link)openLink(link);else showWindow();});
   app.on('activate', () => showWindow());

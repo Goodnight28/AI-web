@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('computer', {
   workspace: (value: string) => ipcRenderer.invoke('computer:workspace', value),
   site: (value: string) => ipcRenderer.invoke('computer:site', value),
   chatReload: () => ipcRenderer.invoke('computer:chat-reload'),
+  browserLogin: (action: string) => ipcRenderer.invoke('computer:browser-login', action),
   update: (action: string) => ipcRenderer.invoke('computer:update', action),
   autoUpdates: (enabled: boolean) => ipcRenderer.invoke('computer:auto-updates', enabled),
   addRoot: () => ipcRenderer.invoke('computer:add-root'),
