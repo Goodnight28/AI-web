@@ -8,12 +8,11 @@ import type { UpdateState } from './update-core.ts';
 export type Theme = 'light' | 'dark' | 'system';
 export type Section = 'overview' | 'folders' | 'mcps' | 'preferences';
 export type Workspace = 'chat' | 'mac' | 'preferences';
-export interface Appearance { theme: Theme; compact: boolean; minimizeToMenu: boolean }
-export const DEFAULT_APPEARANCE: Appearance = { theme: 'system', compact: false, minimizeToMenu: true };
+export interface Appearance { theme: Theme; minimizeToMenu: boolean }
+export const DEFAULT_APPEARANCE: Appearance = { theme: 'system', minimizeToMenu: true };
 export function readAppearance(value: Partial<Appearance> | undefined): Appearance {
   return {
     theme: value?.theme === 'light' || value?.theme === 'dark' ? value.theme : 'system',
-    compact: value?.compact === true,
     minimizeToMenu: value?.minimizeToMenu !== false,
   };
 }
@@ -31,7 +30,7 @@ export interface Snapshot {
   chat: ChatState; workspace: Workspace; update: UpdateState;
 }
 export interface Bridge {
-  initialAppearance: { theme: 'light' | 'dark'; compact: boolean };
+  initialAppearance: { theme: 'light' | 'dark' };
   state(): Promise<Snapshot>; profiles(): Promise<string[]>; save(settings: Settings): Promise<Snapshot>;
   preferences(patch: Partial<Appearance>): Promise<Snapshot>;
   desktopControl(patch: { enabled?: boolean; input?: boolean }): Promise<Snapshot>;

@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Tray, Menu, nativeImage, nativeTheme, screen, shell, dialog, ipcMain, powerMonitor, systemPreferences } from 'electron';
+import { app, BrowserWindow, Tray, Menu, nativeImage, nativeTheme, shell, dialog, ipcMain, powerMonitor, systemPreferences } from 'electron';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -53,7 +53,6 @@ let quitting = false;
 let pendingShow = false;
 let pendingSection: Section | undefined;
 let rendererReady = false;
-let regularBounds: Electron.Rectangle | undefined;
 let saving: Promise<void> = Promise.resolve();
 let hiddenToMenu = false;
 let lastDockShowAt = performance.now();
@@ -105,23 +104,9 @@ function hideDock() {
   else if (hiddenToMenu) app.dock?.hide();
 }
 function hideWindow() { hiddenToMenu = true; window?.hide(); hideDock(); }
-function resizeWindow(compact: boolean) {
-  if (!window) return;
-  if (workspace === 'chat') { window.setMinimumSize(800,600); const bounds=window.getBounds();if(bounds.width<1000)window.setSize(1100,800);return; }
-  const previous = window.getBounds();
-  if (compact && !regularBounds) regularBounds = previous;
-  const restoring = !compact && regularBounds;
-  window.setMinimumSize(compact ? 480 : 720, compact ? 540 : 600);
-  const desired = !compact && regularBounds ? regularBounds : { x: previous.x, y: previous.y, width: compact ? 560 : 900, height: compact ? 700 : 750 };
-  const work = screen.getDisplayMatching(previous).workArea;
-  const width = Math.min(desired.width, work.width), height = Math.min(desired.height, work.height);
-  window.setBounds({ width, height, x: Math.max(work.x, Math.min(restoring ? desired.x : previous.x + Math.round((previous.width - width) / 2), work.x + work.width - width)), y: Math.max(work.y, Math.min(desired.y, work.y + work.height - height)) });
-  if (!compact) regularBounds = undefined;
-}
-function applyAppearance(previousCompact?: boolean) {
+function applyAppearance() {
   nativeTheme.themeSource = config.appearance.theme;
   window?.setBackgroundColor(background());
-  if (previousCompact !== undefined && previousCompact !== config.appearance.compact) resizeWindow(config.appearance.compact);
 }
 function showWindow(section?: Section) {
   if (!config) { pendingShow = true; pendingSection = section; return; }
@@ -134,12 +119,11 @@ function showWindow(section?: Section) {
     dockShowing = app.dock.show().finally(() => { dockShowing = undefined; if (hiddenToMenu) hideDock(); });
   }
   if (!window) {
-    const compact = workspace!=='chat' && config.appearance.compact;
     rendererReady = false;
-    window = new BrowserWindow({ width: workspace==='chat'?1200:compact ? 560 : 900, height: workspace==='chat'?820:compact ? 700 : 750, minWidth: compact ? 480 : 720, minHeight: compact ? 540 : 600, title: 'AI-web', show: false,
+    window = new BrowserWindow({ width: 1200, height: 820, minWidth: 800, minHeight: 600, title: 'AI-web', show: false,
       backgroundColor: background(), titleBarStyle: 'hiddenInset', trafficLightPosition: { x: 18, y: 17 }, icon: asset('appIcon.png'),
       webPreferences: { preload: path.join(import.meta.dirname, 'preload.cjs'), contextIsolation: true, nodeIntegration: false, sandbox: true,
-        additionalArguments: ['--connect-theme=' + resolvedTheme(), '--connect-compact=' + compact] } });
+        additionalArguments: ['--connect-theme=' + resolvedTheme()] } });
     window.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     window.webContents.on('will-navigate', (event) => event.preventDefault());
     void window.loadFile(path.join(import.meta.dirname, 'index.html'));
@@ -156,7 +140,6 @@ function showWindow(section?: Section) {
     window.show(); window.focus();
   }
   chat?.show(workspace==='chat');
-  resizeWindow(config.appearance.compact);
   publish();
   if (rendererReady && pendingSection) { window.webContents.send('computer:navigate', pendingSection); pendingSection = undefined; }
 }
@@ -337,10 +320,9 @@ async function main() {
     if (pendingSection) { window?.webContents.send('computer:navigate', pendingSection); pendingSection = undefined; }
   });
   handle('computer:preferences', async (_event, patch) => {
-    if (!patch || typeof patch !== 'object' || (patch.theme !== undefined && !['light', 'dark', 'system'].includes(patch.theme)) || (patch.compact !== undefined && typeof patch.compact !== 'boolean') || (patch.minimizeToMenu !== undefined && typeof patch.minimizeToMenu !== 'boolean')) throw new Error('Некорректные настройки внешнего вида');
-    const previousCompact = config.appearance.compact;
+    if (!patch || typeof patch !== 'object' || (patch.theme !== undefined && !['light', 'dark', 'system'].includes(patch.theme)) || (patch.minimizeToMenu !== undefined && typeof patch.minimizeToMenu !== 'boolean')) throw new Error('Некорректные настройки внешнего вида');
     config.appearance = readAppearance({ ...config.appearance, ...patch });
-    applyAppearance(previousCompact);
+    applyAppearance();
     await saveSettings(); publish(); return snapshot();
   });
   handle('computer:profiles', async () => {

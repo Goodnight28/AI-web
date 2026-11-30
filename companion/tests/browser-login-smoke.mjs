@@ -35,7 +35,7 @@ await new Promise(r => proxy.listen(0, '127.0.0.1', r)); const site = 'https://l
 const secret = generateTotpSecret();
 await fs.writeFile(path.join(directory, 'config/config.json'), JSON.stringify({ port, host: '127.0.0.1', disableIpAllowlist: true, publicOrigins: [site] }));
 await fs.writeFile(path.join(directory, 'config/auth.json'), JSON.stringify({ username: 'fixture', passwordHash: await hashPassword('fixture-password'), totpSecret: secret }), { mode: 0o600 });
-const initial = { id: randomUUID(), name: 'Fixture Mac', host: '', sshUser: 'dev', cliPath: '~/.local/bin/claude-web', roots: [], commands: false, login: false, mcps: [], webUrl: '', autoCheckUpdates: false, appearance: { theme: 'light', compact: false, minimizeToMenu: true } };
+const initial = { id: randomUUID(), name: 'Fixture Mac', host: '', sshUser: 'dev', cliPath: '~/.local/bin/claude-web', roots: [], commands: false, login: false, mcps: [], webUrl: '', autoCheckUpdates: false, appearance: { theme: 'light',  minimizeToMenu: true } };
 await fs.writeFile(path.join(profile, 'settings.json'), JSON.stringify(initial));
 let logs = '', application;
 const server = spawn(process.execPath, ['src/index.ts'], { cwd: path.join(fixture, 'server'), env: { ...process.env, HOME: path.join(directory, 'home'), CLAUDE_WEB_CONFIG_DIR: path.join(directory, 'config'), CLAUDE_WEB_DATA_DIR: path.join(directory, 'data'), CLAUDE_CONFIG_DIR: path.join(directory, 'claude'), XDG_DATA_HOME: path.join(directory, 'xdg'), CODEX_HOME: path.join(directory, 'codex') }, stdio: ['ignore', 'pipe', 'pipe'] });
