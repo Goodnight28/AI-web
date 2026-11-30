@@ -17,6 +17,11 @@ static bool numeric(napi_env env, napi_value value, double* out) { return napi_g
 static bool trusted() { return AXIsProcessTrusted() && CGPreflightPostEventAccess(); }
 static napi_value status(napi_env env, napi_callback_info info) {
   @autoreleasepool {
+    // Node's libuv loop does not service AppKit's main run loop. NSWorkspace
+    // caches the frontmost app until its activation notifications are delivered.
+    // Drain ready sources without waiting so frame/input guards see the current
+    // app, including a switch away from the app captured in the last frame.
+    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0, false);
     napi_value out; napi_create_object(env, &out);
     property(env, out, "accessibility", boolean(env, AXIsProcessTrusted()));
     property(env, out, "postEvents", boolean(env, CGPreflightPostEventAccess()));
