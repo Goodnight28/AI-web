@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { MAX_FRAME_BYTES } from './computer/protocol.ts';
 import { desktopAuthRoutes, DESKTOP_PUBLIC_ROUTES } from './desktop-auth-routes.ts';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -1295,7 +1296,6 @@ app.post('/api/sessions', async (req, reply) => {
     const files = parseChatUploads(b.files, message);
     if (!message && !files.length) return fail(reply, 400, 'Пустое сообщение');
     if (b.computer !== undefined) {
-      if (engine === 'gemini') return fail(reply, 400, 'Connect пока поддерживает Claude и Codex');
       if (b.worktree !== undefined) return fail(reply, 400, 'Для чата на компьютере выберите папку готовой рабочей копии');
       const created = await computers.create(b.computer);
       cwd = created.cwd; computerBinding = created.binding.id;
@@ -1321,7 +1321,7 @@ app.post('/api/sessions', async (req, reply) => {
     if (engine === 'gemini') {
       if (!fs.existsSync(config.geminiPath)) return fail(reply, 503, 'Antigravity CLI не установлен на сервере');
       if (!runners.hasRoom()) return fail(reply, 409, runners.fullMessage());
-      const settings = geminiSettings(b);
+      const settings = { ...geminiSettings(b), ...(computerBinding ? { computerBinding } : {}) };
       const saved = await saveChatUploads(message, files);
       discard = saved.discard;
       if (branch) worktree = await createChatWorktree(cwd, branch);
@@ -1330,17 +1330,20 @@ app.post('/api/sessions', async (req, reply) => {
       geminiHistory.create(id, dir);
       state.data.sessionSettings[id] = settings;
       try {
+        if (computerBinding) computers.attach(computerBinding, id);
         const runner = startGemini(id, dir, settings);
         await runner.open();
         runner.send(saved.content!, uuid);
         discard = undefined;
       } catch (error) {
         runners.get(id)?.close();
+        if (computerBinding) computers.detach(computerBinding);
         geminiHistory.discard(id);
         throw new ChatError(409, geminiError(error));
       }
-      state.data.geminiDefaults = settings;
-      state.data.defaults = { ...state.data.defaults, cwd, engine };
+      const { computerBinding: _binding, ...defaults } = settings;
+      state.data.geminiDefaults = defaults;
+      state.data.defaults = { ...state.data.defaults, ...(!computerBinding ? { cwd } : {}), engine };
       state.save();
       void pushSessionDiffs();
       return newChatResponse(id, worktree);
@@ -1831,6 +1834,7 @@ registerScheduleRoutes(app, scheduler);
 // `claude-web schedule`: the same routes on a unix socket in the data dir. Only this user can reach it
 // (the dir is 0700), and never through Caddy, so it needs no login.
 const control = Fastify({ bodyLimit: 1024 * 1024 });
+await control.register(fastifyWebsocket, { options: { maxPayload: MAX_FRAME_BYTES } });
 registerScheduleRoutes(control, scheduler);
 registerComputerControl(control, computers);
 registerAgentBrowserControl(control, {

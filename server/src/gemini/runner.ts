@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import type { ContentBlock, NewSessionResponse, PermissionOption, PromptResponse, RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption, SessionNotification, ToolCall, ToolCallUpdate } from '@agentclientprotocol/sdk';
+import type { ContentBlock, LoadSessionResponse, NewSessionRequest, NewSessionResponse, PermissionOption, PromptResponse, RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption, SessionNotification, ToolCall, ToolCallUpdate } from '@agentclientprotocol/sdk';
 import { splitChatFiles } from '../chat-attachments.ts';
+import { COMPUTER_INSTRUCTIONS, geminiComputerServers } from '../computer/config.ts';
 import type { ChatRunner, UserContent } from '../engine.ts';
 import type { InflightMessage, PendingRequest, PermissionDecision, RunnerOptions, RunnerState, StreamBlock } from '../runner.ts';
 import type { PermissionMode } from '../state.ts';
@@ -47,6 +48,7 @@ export class GeminiRunner implements ChatRunner {
   private opening?: Promise<string>;
   private nativeId?: string;
   private configOptions: SessionConfigOption[] = [];
+  private computerSystemPrompt = false;
   private waiting: Message[] = [];
   private pending = new Map<string, Permission>();
   private interrupted = false;
@@ -108,13 +110,15 @@ export class GeminiRunner implements ChatRunner {
         const init = await connection.initialize();
         if (init.protocolVersion !== 1) throw new Error('Несовместимая версия ACP');
         const existing = geminiHistory.find(this.sessionId)?.nativeId;
-        const options = { cwd: this.cwd, mcpServers: [] };
+        const options: NewSessionRequest = { cwd: this.cwd, mcpServers: geminiComputerServers(this.state.settings.computerBinding) };
+        this.computerSystemPrompt = Boolean(this.state.settings.computerBinding && init.agentCapabilities?.sessionCapabilities?.systemPrompt);
+        if (this.computerSystemPrompt) options.systemPrompt = { mode: 'append', content: [{ type: 'text', text: COMPUTER_INSTRUCTIONS }] };
         const timeout = acpTimeout(15_000);
         if (existing) {
           this.nativeId = existing;
           const loaded = init.agentCapabilities?.sessionCapabilities?.resume
-            ? await connection.agent.request('session/resume', { ...options, sessionId: existing }, timeout)
-            : await connection.agent.request('session/load', { ...options, sessionId: existing }, timeout);
+            ? await connection.agent.request<{ configOptions?: SessionConfigOption[] }>('session/resume', { ...options, sessionId: existing }, timeout)
+            : await connection.agent.request<LoadSessionResponse>('session/load', { ...options, sessionId: existing }, timeout);
           this.configOptions = loaded.configOptions ?? [];
         } else {
           const created = await connection.agent.request<NewSessionResponse>('session/new', options, timeout);
@@ -209,7 +213,9 @@ export class GeminiRunner implements ChatRunner {
         type: 'user', uuid: message.info.uuid, cwd: this.cwd,
         message: { role: 'user', content: message.content },
       }, message.info.text);
-      const reply = await this.connection!.agent.request<PromptResponse>('session/prompt', { sessionId, prompt: toContent(message.content) });
+      const prompt = toContent(message.content);
+      if (this.state.settings.computerBinding && !this.computerSystemPrompt) prompt.unshift({ type: 'text', text: '[AI-web computer context]\n' + COMPUTER_INSTRUCTIONS + '\n[/AI-web computer context]' });
+      const reply = await this.connection!.agent.request<PromptResponse>('session/prompt', { sessionId, prompt });
       stop = reply.stopReason;
     } catch (cause) {
       if (!this.interrupted) error = geminiError(cause);
