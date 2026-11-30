@@ -1,0 +1,50 @@
+import { useEffect, useId } from 'react';
+import { api } from '../lib/api';
+import { setComputers, useStore } from '../lib/store';
+import { navigate } from '../lib/router';
+import { withoutComputer, type ComputerSelection, type ComputerTarget } from '../lib/computers';
+import './ComputerPicker.css';
+
+export type ComputerChoice = ComputerSelection;
+export function ComputerPicker({ value, onChange, allowServer = true }: { value?: ComputerChoice; onChange: (value?: ComputerChoice) => void; allowServer?: boolean }) {
+  const computers = useStore((state) => state.computers);
+  const id = useId();
+  useEffect(() => { api.get<{ computers: typeof computers }>('/api/computers').then((result) => setComputers(result.computers)).catch(() => {}); }, []);
+  const patch = (computerId: string, patch: Partial<ComputerTarget>) => {
+    if (value) onChange({ ...value, targets: value.targets.map((target) => target.computerId === computerId ? { ...target, ...patch } : target) });
+  };
+  return <section className="computer-picker field" aria-label="Компьютеры для чата">
+    <div className="computer-picker-heading"><strong>Компьютеры для чата</strong>{allowServer && value && <button type="button" className="link-btn" onClick={() => onChange(undefined)}>Только сервер AI-web</button>}</div>
+    <p className="computer-picker-hint">{value ? 'У каждого Mac свои папки и MCP. Можно выбрать несколько.' : 'Выберите Mac для локальных файлов и команд. Без выбора работа идёт на сервере AI-web.'}</p>
+    {!computers.length && <span className="field-hint">Добавьте Mac через AI-web Connect. <button type="button" className="link-btn" onClick={() => navigate('/settings')}>Подключение компьютеров</button></span>}
+    {computers.map((computer) => {
+      const selected = value?.targets.find((target) => target.computerId === computer.id);
+      const available = !computer.disabled && computer.online && computer.roots.length > 0;
+      return <div className={`computer-choice${selected ? ' selected' : ''}`} key={computer.id}>
+        <label className="computer-choice-toggle"><input type="checkbox" checked={Boolean(selected)} disabled={selected ? !allowServer && value?.targets.length === 1 : !available} onChange={(event) => {
+          if (!event.target.checked && value) { onChange(withoutComputer(value, computer.id)); return; }
+          const root = computer.roots[0];
+          if (!root) return;
+          const target = { computerId: computer.id, rootId: root.id, cwd: root.path, mcpIds: computer.mcps.filter((mcp) => mcp.enabled && !mcp.error).map((mcp) => mcp.id) };
+          onChange(value ? { ...value, targets: [...value.targets, target] } : { targets: [target], primaryComputerId: computer.id, fileComputerId: computer.id });
+        }} /><span><strong>{computer.name}</strong><small>{computer.disabled ? 'Доступ отключён' : computer.online ? 'Подключён' : 'Не в сети'}{!computer.roots.length ? ' · нет доступных папок' : ''}</small></span></label>
+        {selected && <div className="computer-choice-options">
+          <label htmlFor={`${id}-${computer.id}-root`}>Папка на этом Mac</label>
+          <select id={`${id}-${computer.id}-root`} disabled={!available} value={selected.rootId} onChange={(event) => { const root = computer.roots.find((root) => root.id === event.target.value); if (root) patch(computer.id, { rootId: root.id, cwd: root.path }); }}>
+            {!computer.roots.some((root) => root.id === selected.rootId) && <option value={selected.rootId}>{selected.cwd} · недоступна</option>}
+            {computer.roots.map((root) => <option key={root.id} value={root.id}>{root.path}</option>)}
+          </select>
+          <span className="computer-picker-hint">{computer.commands ? 'Запуск команд разрешён' : 'Команды отключены в Connect'}</span>
+          {computer.mcps.some((mcp) => mcp.enabled) && <details className="computer-choice-mcps"><summary>MCP на {computer.name} · {selected.mcpIds.length}</summary>
+            {computer.mcps.filter((mcp) => mcp.enabled).map((mcp) => <label className="computer-mcp-choice" key={mcp.id}><input type="checkbox" checked={selected.mcpIds.includes(mcp.id)} disabled={!available || Boolean(mcp.error)} onChange={(event) => patch(computer.id, { mcpIds: event.target.checked ? [...selected.mcpIds, mcp.id] : selected.mcpIds.filter((id) => id !== mcp.id) })} /><span>{mcp.name}<small>{mcp.error || mcp.tools.length + ' инструментов'}</small></span></label>)}
+          </details>}
+        </div>}
+      </div>;
+    })}
+    {value && value.targets.length > 1 && <div className="computer-defaults">
+      <label htmlFor={`${id}-commands`}>Команды по умолчанию<select id={`${id}-commands`} value={value.primaryComputerId} onChange={(event) => onChange({ ...value, primaryComputerId: event.target.value })}>{value.targets.map((target) => <option key={target.computerId} value={target.computerId}>{computers.find((computer) => computer.id === target.computerId)?.name ?? target.computerId}</option>)}</select></label>
+      <label htmlFor={`${id}-files`}>Файлы по умолчанию<select id={`${id}-files`} value={value.fileComputerId} onChange={(event) => onChange({ ...value, fileComputerId: event.target.value })}>{value.targets.map((target) => <option key={target.computerId} value={target.computerId}>{computers.find((computer) => computer.id === target.computerId)?.name ?? target.computerId}</option>)}</select></label>
+      <p className="computer-picker-hint">В запросе можно явно назвать другой подключённый Mac.</p>
+    </div>}
+  </section>;
+}

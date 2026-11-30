@@ -2,7 +2,7 @@ import { useLayoutEffect, useSyncExternalStore } from 'react';
 import { api, ApiError } from './api';
 import { plural } from './format';
 import { navigate } from './router';
-import { useStore } from './store';
+import { getState, useStore } from './store';
 import { toast } from './toast';
 import { prepareImagePreviews } from './imagePreviews';
 import { filesUrl, parsePathRef, resolvePath, type OpenFileOptions, type PathRef } from './filePreview';
@@ -76,6 +76,11 @@ export function setFilePreviewHandler(fn: FilePreviewHandler | null): () => void
 
 /** Opens a file; inside a chat opens the side preview panel unless `fullPage` is set. */
 export function openFile(p: string, opts: OpenFileOptions = {}) {
+  const id = /^\/s\/([0-9a-f-]{36})/.exec(location.pathname)?.[1];
+  if (id && getState().sessions.get(id)?.computer) {
+    window.dispatchEvent(new CustomEvent('computer-file', { detail: { sessionId: id, path: p, ...opts } }));
+    return;
+  }
   if (!opts.fullPage && previewHandler) {
     previewHandler(p, opts);
     return;

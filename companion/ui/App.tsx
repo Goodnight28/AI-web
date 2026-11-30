@@ -1,0 +1,186 @@
+import React, { useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import { createRoot } from 'react-dom/client';
+import type { Appearance, Section, Settings, Snapshot, Theme } from '../src/types.ts';
+import type { LocalMcpConfig } from '../../server/src/computer/mcp.ts';
+import { Icon } from './Icon';
+import './style.css';
+
+const bridge = window.computer;
+const plural = (n: number, words: string[]) => words[n % 10 === 1 && n % 100 !== 11 ? 0 : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? 1 : 2];
+function comparable(settings: Settings) { const { appearance: _appearance, ...value } = settings; return JSON.stringify(value); }
+function Button({ icon, className = '', children, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { icon?: string }) {
+  return <button type="button" className={'button ' + className} {...props}>{icon && <Icon name={icon} />}{children}</button>;
+}
+function Toggle({ label, checked, onChange, disabled }: { label: string; checked: boolean; onChange: (value: boolean) => void; disabled?: boolean }) {
+  return <label className="switch" title={label}><input type="checkbox" role="switch" aria-label={label} checked={checked} onChange={(e) => onChange(e.target.checked)} disabled={disabled} /><span /></label>;
+}
+function Modal({ title, description, onClose, children }: { title: string; description: string; onClose: () => void; children: ReactNode }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => { const dialog = ref.current!; dialog.showModal(); return () => dialog.close(); }, []);
+  return <dialog ref={ref} aria-label={title} onCancel={onClose} onClick={(e) => {
+    if (e.target !== e.currentTarget) return;
+    const box = e.currentTarget.getBoundingClientRect();
+    if (e.clientX < box.left || e.clientX > box.right || e.clientY < box.top || e.clientY > box.bottom) onClose();
+  }}><h2>{title}</h2><p>{description}</p>{children}</dialog>;
+}
+function Empty({ icon, title, children, action }: { icon: string; title: string; children: ReactNode; action: ReactNode }) {
+  return <div className="empty-state"><Icon name={icon} /><h2>{title}</h2><p>{children}</p>{action}</div>;
+}
+function SettingsRow({ title, description, children }: { title: string; description: ReactNode; children: ReactNode }) {
+  return <div className="settings-row"><div className="appearance-copy"><h3>{title}</h3><p>{description}</p></div>{children}</div>;
+}
+function App() {
+  const [snapshot, setSnapshot] = useState<Snapshot>();
+  const [draft, setDraft] = useState<Settings>();
+  const [profiles, setProfiles] = useState<string[]>([]);
+  const [section, setSection] = useState<Section>('overview');
+  const [busy, setBusy] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+  const [modal, setModal] = useState<'server' | 'name' | 'mcp' | null>(null);
+  const dirtyRef = useRef(false);
+  const snapshotRef = useRef<Snapshot>();
+  const content = useRef<HTMLElement>(null);
+  const dirty = Boolean(draft && snapshot && comparable(draft) !== comparable(snapshot.settings));
+  dirtyRef.current = dirty;
+  function receive(value: Snapshot, reset = false) {
+    snapshotRef.current = value;
+    document.documentElement.dataset.theme = value.resolvedTheme;
+    document.documentElement.dataset.view = value.settings.appearance.compact ? 'compact' : 'full';
+    setSnapshot(value);
+    const keepDraft = !reset && dirtyRef.current;
+    setDraft((current) => current && keepDraft ? { ...current, appearance: value.settings.appearance } : value.settings);
+  }
+  useEffect(() => {
+    let active = true;
+    bridge.state().then((value) => { if (active) receive(value, true); }).catch((problem: Error) => setError(problem.message));
+    bridge.profiles().then(setProfiles).catch(() => {});
+    const stopState = bridge.onState((value) => { if (active) receive(value); });
+    const stopNavigate = bridge.onNavigate(setSection);
+    return () => { active = false; stopState(); stopNavigate(); };
+  }, []);
+  useLayoutEffect(() => { content.current?.scrollTo(0, 0); }, [section]);
+  useEffect(() => { if (!notice) return; const timer = setTimeout(() => setNotice(''), 3000); return () => clearTimeout(timer); }, [notice]);
+  async function run(kind: string, action: () => Promise<Snapshot>, reset = false) {
+    setBusy(kind); setError('');
+    try { const next = await action(); receive(next, reset); return next; }
+    catch (problem) { setError((problem as Error).message); throw problem; }
+    finally { setBusy(''); }
+  }
+  const safely = (promise: Promise<unknown>) => { void promise.catch(() => {}); };
+  if (!snapshot || !draft) return <div className="boot-screen" role="status"><Icon name="connect" /><p>{error || 'Открываем Connect…'}</p></div>;
+  const patch = (value: Partial<Settings>) => { setNotice(''); setDraft((current) => current ? { ...current, ...value } : current); };
+  const preferences = (value: Partial<Appearance>) => {
+    setSnapshot((current) => current ? { ...current, settings: { ...current.settings, appearance: { ...current.settings.appearance, ...value } } } : current);
+    safely(run('appearance', () => bridge.preferences(value)));
+  };
+  const commit = (patch: Partial<Settings> = {}) => run('save', () => bridge.save({ ...draft, ...patch }), true);
+  async function addRoot() {
+    const oldIds = new Set(snapshotRef.current!.settings.roots.map((item) => item.id));
+    const next = await run('folder', bridge.addRoot);
+    setDraft((current) => current ? { ...current, roots: [...current.roots, ...next.settings.roots.filter((item) => !oldIds.has(item.id) && !current.roots.some((root) => root.id === item.id))] } : next.settings);
+  }
+  async function discover() {
+    const oldIds = new Set(snapshotRef.current!.settings.mcps.map((item) => item.id));
+    const next = await run('discover', bridge.discover);
+    setDraft((current) => current ? { ...current, mcps: [...current.mcps, ...next.settings.mcps.filter((item) => !oldIds.has(item.id) && !current.mcps.some((server) => server.id === item.id))] } : next.settings);
+    setNotice('Поиск завершён. Новые MCP добавлены выключенными.');
+  }
+  async function connectionAction() {
+    if (!snapshot!.settings.host) { setModal('server'); return; }
+    await run('connection', snapshot!.connectionWanted ? bridge.disconnect : bridge.connect);
+  }
+  const connected = snapshot.state === 'Подключён';
+  const connecting = snapshot.state === 'Подключаемся…';
+  const readyMcps = draft.mcps.filter((item) => item.enabled);
+  const toolCount = readyMcps.reduce((sum, item) => {
+    const status = snapshot.manifest.mcps.find((server) => server.id === item.id);
+    return sum + (status?.enabled && !status.error ? status.tools.length : 0);
+  }, 0);
+  const enabled = Boolean(busy && busy !== 'appearance');
+  const savedHost = snapshot.settings.host;
+  const headline = connected ? draft.roots.length ? 'Всё готово к работе' : 'Добавьте папку проекта' : connecting ? 'Подключаем ваш Mac' : savedHost ? 'Доступ приостановлен' : 'Подключите этот Mac';
+  const subtitle = connected ? draft.roots.length ? 'Ваш Mac доступен в чатах AI-web.' : 'Соединение работает. Выберите, с какими файлами можно работать.' : connecting ? 'Устанавливаем защищённое соединение с AI-web.' : savedHost ? snapshot.connectionWanted ? 'Соединение потеряно. Connect повторяет подключение.' : 'Подключитесь, чтобы продолжить работу в чатах.' : 'Настройте сервер, затем выберите папки и локальные MCP.';
+  const status = connected ? 'Подключено' : connecting ? 'Подключаемся' : snapshot.connectionWanted ? 'Повторяем подключение' : 'Не подключено';
+  const nav = [
+    { id: 'overview', name: 'Подключение', icon: 'link' },
+    { id: 'folders', name: 'Папки', icon: 'folder', count: draft.roots.length },
+    { id: 'mcps', name: 'MCP', icon: 'cube', count: readyMcps.length },
+    { id: 'preferences', name: 'Настройки', icon: 'gear' },
+  ] as const;
+  const saveBar = dirty && <div className="save-bar visible"><span>Есть несохранённые изменения</span><div><Button className="quiet" disabled={enabled} onClick={() => setDraft(snapshot.settings)}>Отменить</Button><Button className="primary" disabled={enabled} onClick={() => safely(commit().then(() => setNotice('Изменения сохранены. Доступ обновлён в AI-web.')))}>{busy === 'save' ? 'Проверяем…' : 'Сохранить'}</Button></div></div>;
+  return <div className={'app-shell' + (connected ? '' : ' is-offline')}>
+    <header className="titlebar"><span>AI-web Connect</span></header>
+    <div className="settings-layout">
+      <aside className="side-nav"><div className="app-brand"><Icon name="connect" />Connect</div><p className="nav-caption">ЭТОТ КОМПЬЮТЕР</p>
+        <nav className="nav-items" aria-label="Разделы">{nav.map((item) => <button key={item.id} type="button" className={section === item.id ? 'active' : ''} aria-current={section === item.id ? 'page' : undefined} onClick={() => setSection(item.id)}><Icon name={item.icon} />{item.name}{'count' in item && <span className="nav-badge" aria-hidden="true">{item.count}</span>}</button>)}</nav>
+        <div className="side-bottom"><div className="device-name" title={snapshot.settings.name}><Icon name="mac" /><span className="ellipsis">{snapshot.settings.name}</span></div><p>AI-web Connect · {snapshot.version}</p></div>
+      </aside>
+      <main className="settings-content" ref={content}>
+        {(error || snapshot.error) && <div className="error-banner" role="alert"><div><strong>{error ? 'Не удалось выполнить действие' : 'Проблема с подключением'}</strong><p>{error || snapshot.error}</p></div>{error && <Button className="quiet icon-button" icon="close" aria-label="Закрыть сообщение об ошибке" onClick={() => setError('')} />}</div>}
+        {section === 'overview' && <section className="page active" aria-label="Подключение"><div className="page-heading"><div><h1>{headline}</h1><p>{subtitle}</p></div></div>
+          <div className="connection-card"><div className="connection-top"><span><Icon name="lock" />Защищённое соединение</span><span role="status" className={'pill status-label ' + (connected ? 'success' : 'neutral')}><span className={connecting ? 'small-spinner' : 'dot'} />{status}</span></div>
+            <div className="connection-graph"><div className="connection-node"><span className="node-icon"><Icon name="mac" /></span><div className="device-copy"><strong title={snapshot.settings.name}>{snapshot.settings.name}</strong><span>Этот компьютер</span></div></div><div className="connection-wire" /><span className="bridge-lock"><Icon name="lock" /></span><div className="connection-wire" /><div className="connection-node"><span className="node-icon cloud"><Icon name="server" /></span><div className="device-copy"><strong>AI-web</strong><span title={savedHost}>{savedHost || 'Сервер не выбран'}</span></div></div></div>
+            <div className="connection-bottom"><span className="mono secondary">{savedHost ? <>{savedHost}<span className="muted"> / {snapshot.settings.sshUser || 'из SSH-профиля'}</span></> : 'Настройте подключение к VPS'}</span><Button icon="gear" className={savedHost ? 'quiet' : 'primary'} disabled={enabled} onClick={() => setModal('server')}>{savedHost ? 'Настроить' : 'Подключить'}</Button></div>
+          </div>
+          <div className="split-summary"><button className="summary-tile" onClick={() => setSection('folders')}><span className="tile-title">Папки проектов<Icon name="folder" /></span><span className="tile-number">{draft.roots.length}<span>{plural(draft.roots.length, ['доступна для работы', 'доступны для работы', 'доступны для работы'])}</span></span></button><button className="summary-tile" onClick={() => setSection('mcps')}><span className="tile-title">Локальные MCP<Icon name="cube" /></span><span className="tile-number">{toolCount}</span><span className="helper">{plural(toolCount, ['инструмент', 'инструмента', 'инструментов'])} в чатах</span></button></div>
+          <div className="capability group"><SettingsRow title="Выполнение команд" description="Обычные права пользователя Mac. Подтверждения задаются режимом чата."><Toggle label="Разрешить команды" checked={draft.commands} onChange={(commands) => patch({ commands })} disabled={enabled} /></SettingsRow></div>
+          <div className="next-step"><Icon name="arrow" /><span>Откройте новый чат в AI-web и выберите<br />этот Mac в поле «Компьютер».</span></div>
+        </section>}
+        {section === 'folders' && <section className="page active" aria-label="Папки проектов"><div className="page-heading"><div><h1>Папки проектов</h1><p>Только эти папки доступны файловым инструментам.</p></div></div>
+          <div className="group">{draft.roots.length ? draft.roots.map((root) => <div className="resource-row" key={root.id}><span className="resource-icon folder"><Icon name="folder" /></span><div className="resource-copy"><strong>{root.name}</strong><span className="mono" title={root.path}>{root.path}</span></div><span className="pill neutral folder-access">Чтение и запись</span><Button icon="external" className="quiet icon-button" aria-label={'Показать в Finder папку ' + root.name} disabled={enabled || !snapshot.settings.roots.some((item) => item.id === root.id)} onClick={() => { void bridge.openRoot(root.id).catch((problem: Error) => setError(problem.message)); }} /><Button icon="close" className="quiet icon-button" aria-label={'Убрать папку ' + root.name} disabled={enabled} onClick={() => patch({ roots: draft.roots.filter((item) => item.id !== root.id) })} /></div>) : <Empty icon="folder" title="Выберите первый проект" action={<Button icon="plus" disabled={enabled} onClick={() => safely(addRoot())}>Добавить папку</Button>}>Вы решаете, к каким локальным файлам будут обращаться чаты.</Empty>}</div>
+          {draft.roots.length > 0 && <div className="section-heading"><Button icon="plus" disabled={enabled} onClick={() => safely(addRoot())}>{busy === 'folder' ? 'Выбираем папку…' : 'Добавить папку'}</Button></div>}
+          <p className="helper section-helper">Папки ограничивают файловые инструменты. Команды и сторонние MCP работают с правами пользователя Mac.</p>
+        </section>}
+        {section === 'mcps' && <section className="page active" aria-label="Локальные MCP"><div className="page-heading"><div><h1>Локальные MCP</h1><p>Инструменты вашего Mac — прямо в чате.</p></div></div>
+          <div className="group">{draft.mcps.length ? draft.mcps.map((mcp) => {
+            const status = snapshot.manifest.mcps.find((item) => item.id === mcp.id);
+            const saved = snapshot.settings.mcps.find((item) => item.id === mcp.id);
+            const pending = mcp.enabled && (!saved?.enabled || !status);
+            const name = mcp.name.toLowerCase();
+            return <div className="mcp-item" key={mcp.id}><div className="resource-row"><span className={'resource-icon ' + (name.includes('blender') ? 'blender' : name.includes('pencil') ? 'pencil' : '')}><Icon name={name.includes('pencil') ? 'pen' : 'cube'} /></span><div className="resource-copy"><strong>{mcp.name}</strong><span title={mcp.source}>{mcp.source}</span></div><span className="row-meta">{!mcp.enabled ? 'Выключен' : pending ? 'После сохранения' : busy === 'save' ? 'Проверяем…' : status?.error ? 'Не отвечает' : `${status?.tools.length ?? 0} ${plural(status?.tools.length ?? 0, ['инструмент', 'инструмента', 'инструментов'])}`}</span><Toggle label={'Разрешить ' + mcp.name} checked={mcp.enabled} disabled={enabled} onChange={(value) => patch({ mcps: draft.mcps.map((item) => item.id === mcp.id ? { ...item, enabled: value } : item) })} /><Button className="quiet icon-button" icon="close" disabled={enabled} aria-label={'Убрать MCP ' + mcp.name} onClick={() => patch({ mcps: draft.mcps.filter((item) => item.id !== mcp.id) })} /></div>{mcp.enabled && status?.error && <p className="mcp-error">{status.error}</p>}</div>;
+          }) : <Empty icon="cube" title="Подключите ваши инструменты" action={<Button icon="refresh" disabled={enabled} onClick={() => safely(discover())}>Найти настройки</Button>}>Connect найдёт MCP в Claude Code, Claude Desktop, Codex и выбранных проектах.</Empty>}</div>
+          <div className="section-heading">{draft.mcps.length > 0 && <Button icon="refresh" disabled={enabled} onClick={() => safely(discover())}>{busy === 'discover' ? 'Ищем настройки…' : 'Найти настройки'}</Button>}<Button icon="plus" className="quiet" disabled={enabled} onClick={() => setModal('mcp')}>Добавить вручную</Button></div>
+          <p className="helper">Ключи и настройки запуска остаются на Mac. Для настольных MCP откройте соответствующее приложение.</p>
+        </section>}
+        {section === 'preferences' && <section className="page active" aria-label="Настройки"><div className="page-heading"><div><h1>Настройки</h1><p>Как Connect выглядит и работает на этом Mac.</p></div></div>
+          <h2 className="appearance-section-title">Внешний вид</h2><div className="group appearance-settings"><div className="appearance-theme"><h3>Тема</h3><fieldset className="theme-options"><legend>Тема оформления</legend>{([['light', 'sun', 'Светлая'], ['dark', 'moon', 'Тёмная'], ['system', 'mac', 'Как в macOS']] as const).map(([value, icon, label]) => <label className="theme-choice" key={value}><input type="radio" name="theme" value={value} checked={snapshot.settings.appearance.theme === value} onChange={() => preferences({ theme: value as Theme })} /><span><Icon name={icon} />{label}</span></label>)}</fieldset></div><SettingsRow title="Компактный вид" description="Небольшое окно с основными настройками."><Toggle label="Компактный вид" checked={snapshot.settings.appearance.compact} onChange={(compact) => preferences({ compact })} /></SettingsRow></div>
+          <h2 className="appearance-section-title">Работа приложения</h2><div className="group"><SettingsRow title="Сворачивать в строку меню" description="Окно скрывается, подключение продолжает работать. Нажатие на значок вернёт окно."><Toggle label="Сворачивать в строку меню" checked={snapshot.settings.appearance.minimizeToMenu} onChange={(minimizeToMenu) => preferences({ minimizeToMenu })} /></SettingsRow><SettingsRow title="Запускать при входе" description="Подключаться к AI-web после входа в macOS."><Toggle label="Запускать при входе в macOS" checked={draft.login} onChange={(login) => patch({ login })} disabled={enabled} /></SettingsRow></div>
+          <h2 className="appearance-section-title">Этот компьютер</h2><div className="group"><SettingsRow title="Имя компьютера" description={draft.name}><Button className="quiet" disabled={enabled} onClick={() => setModal('name')}>Изменить</Button></SettingsRow><SettingsRow title="Сервер AI-web" description={savedHost ? `${savedHost} · ${snapshot.settings.sshUser || 'из SSH-профиля'}` : 'Ещё не выбран'}><Button className="quiet" disabled={enabled} onClick={() => setModal('server')}>Настроить</Button></SettingsRow></div><div className="settings-meta"><Icon name="lock" />Секреты MCP хранятся только на этом компьютере.</div>
+        </section>}
+        {saveBar}
+      </main>
+    </div>
+    <footer className="app-footer"><span><Icon name="lock" />Вы контролируете доступ к этому Mac</span><Button className="quiet" disabled={enabled} onClick={() => safely(connectionAction())}>{busy === 'connection' ? 'Подождите…' : snapshot.connectionWanted ? 'Приостановить' : savedHost ? 'Подключить' : 'Настроить'}</Button></footer>
+    {notice && <div className="toast show" role="status">{notice}</div>}
+    {modal === 'server' && <ServerDialog settings={draft} profiles={profiles} onClose={() => setModal(null)} onSubmit={async (patch) => {
+      await run('connection', async () => { await bridge.save({ ...draft, ...patch }); return bridge.connect(); }, true);
+      setModal(null);
+    }} />}
+    {modal === 'name' && <NameDialog name={draft.name} onClose={() => setModal(null)} onSubmit={async (name) => { await commit({ name }); setModal(null); }} />}
+    {modal === 'mcp' && <McpDialog onClose={() => setModal(null)} onSubmit={async (mcp) => { await commit({ mcps: [...draft.mcps, mcp] }); setModal(null); setNotice('MCP добавлен. Включите его, когда будете готовы.'); }} />}
+  </div>;
+}
+function ServerDialog({ settings, profiles, onClose, onSubmit }: { settings: Settings; profiles: string[]; onClose: () => void; onSubmit: (patch: Partial<Settings>) => Promise<void> }) {
+  const [host, setHost] = useState(settings.host), [user, setUser] = useState(settings.sshUser), [cliPath, setCliPath] = useState(settings.cliPath);
+  const [busy, setBusy] = useState(false), [error, setError] = useState('');
+  return <Modal title="Подключение к AI-web" description="Куда этот Mac предоставляет доступ." onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); setBusy(true); setError(''); void onSubmit({ host: host.trim(), sshUser: user.trim(), cliPath: cliPath.trim() }).catch((problem: Error) => setError(problem.message)).finally(() => setBusy(false)); }}><label className="field">SSH-профиль<input autoFocus list="ssh-profiles" value={host} onChange={(e) => setHost(e.target.value)} placeholder="Имя из ~/.ssh/config" spellCheck={false} required /></label><datalist id="ssh-profiles">{profiles.map((profile) => <option value={profile} key={profile} />)}</datalist><label className="field">Пользователь на сервере<input value={user} onChange={(e) => setUser(e.target.value)} placeholder="dev" spellCheck={false} /></label><details><summary className="helper">Дополнительные настройки</summary><label className="field advanced-field">Команда на сервере<input value={cliPath} onChange={(e) => setCliPath(e.target.value)} spellCheck={false} required /></label></details>{error && <p className="form-error" role="alert">{error}</p>}<div className="dialog-actions"><Button className="quiet" onClick={onClose} disabled={busy}>Отменить</Button><Button type="submit" className="primary" disabled={busy}>{busy ? 'Подключаемся…' : 'Сохранить и подключить'}</Button></div></form></Modal>;
+}
+function NameDialog({ name, onClose, onSubmit }: { name: string; onClose: () => void; onSubmit: (name: string) => Promise<void> }) {
+  const [value, setValue] = useState(name), [busy, setBusy] = useState(false), [error, setError] = useState('');
+  return <Modal title="Имя компьютера" description="Так этот Mac будет называться в AI-web." onClose={onClose}><form onSubmit={(event) => { event.preventDefault(); setBusy(true); void onSubmit(value.trim()).catch((problem: Error) => setError(problem.message)).finally(() => setBusy(false)); }}><label className="field">Название<input autoFocus value={value} onChange={(e) => setValue(e.target.value)} required maxLength={100} /></label>{error && <p className="form-error" role="alert">{error}</p>}<div className="dialog-actions"><Button className="quiet" onClick={onClose} disabled={busy}>Отменить</Button><Button type="submit" className="primary" disabled={busy || !value.trim()}>Сохранить</Button></div></form></Modal>;
+}
+function McpDialog({ onClose, onSubmit }: { onClose: () => void; onSubmit: (mcp: LocalMcpConfig) => Promise<void> }) {
+  const [name, setName] = useState(''), [json, setJson] = useState(''), [error, setError] = useState(''), [busy, setBusy] = useState(false);
+  return <Modal title="Добавить MCP" description="Настройки запуска останутся на этом Mac." onClose={onClose}><form onSubmit={(event) => {
+    event.preventDefault(); setError('');
+    try {
+      const value = JSON.parse(json);
+      if (!value || typeof value !== 'object' || Array.isArray(value) || !(typeof value.command === 'string' && value.command.trim() || typeof value.url === 'string' && value.url.trim())) throw new Error('Укажите command или url в JSON-конфигурации');
+      if (value.args && (!Array.isArray(value.args) || value.args.some((arg: unknown) => typeof arg !== 'string'))) throw new Error('args должен быть массивом строк');
+      setBusy(true);
+      void onSubmit({ ...value, id: crypto.randomUUID(), name: name.trim(), source: 'Добавлен вручную', enabled: false }).catch((problem: Error) => setError(problem.message)).finally(() => setBusy(false));
+    } catch (problem) { setError((problem as Error).message); }
+  }}><label className="field">Название<input autoFocus value={name} onChange={(e) => setName(e.target.value)} required placeholder="Мой MCP" maxLength={100} /></label><label className="field">Конфигурация JSON<textarea value={json} onChange={(e) => setJson(e.target.value)} spellCheck={false} required placeholder={'{"command":"uvx","args":["my-mcp"]}'} /></label>{error && <p className="form-error" role="alert">{error}</p>}<div className="dialog-actions"><Button className="quiet" onClick={onClose} disabled={busy}>Отменить</Button><Button type="submit" className="primary" disabled={busy}>Добавить</Button></div></form></Modal>;
+}
+createRoot(document.getElementById('root')!).render(<App />);

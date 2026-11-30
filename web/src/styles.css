@@ -1683,3 +1683,13 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
   .quote-popover-btn:hover { background: transparent; color: var(--text); }
   .composer-quote-remove:hover { background: transparent; color: var(--muted); }
 }
+
+.computer-picker { gap: 8px; }
+.computer-picker select { width: 100%; padding: 10px 12px; font: inherit; color: var(--text); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
+.computer-mcp-choice { display: flex; align-items: flex-start; gap: 10px; padding: 6px 0; }
+.computer-mcp-choice input { width: 16px; height: 16px; margin-top: 3px; accent-color: var(--accent); }
+.computer-mcp-choice small { display: block; color: var(--muted); }
+.computer-settings-row { padding: 16px; display: flex; align-items: center; justify-content: space-between; gap: 16px; }
+.computer-settings-row .field-hint { display: block; margin-top: 4px; }
+.computer-file-preview { max-height: 65vh; overflow: auto; font: 12px/1.6 var(--font-mono, monospace); white-space: pre; padding: 12px; background: var(--bg); border: 1px solid var(--border); border-radius: 6px; }
+@media (pointer: coarse) { .computer-picker select { font-size: 16px; min-height: 44px; } }
