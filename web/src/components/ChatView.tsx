@@ -35,6 +35,7 @@ import { toolSummary } from './ToolCard';
 import { Composer, LOCAL_COMMANDS } from './Composer';
 import { ComputerPermissions } from './ComputerPermissions';
 import { ComputerFilePreview } from './ComputerFilePreview';
+import { ChatComputers } from './ChatComputers';
 import { ChatFiles } from './ChatFiles';
 import { QueuePanel } from './QueuePanel';
 import { PermissionCard } from './PermissionCard';
@@ -1079,6 +1080,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
       <ComputerFilePreview sessionId={id} />
     <div className="chat">
       <ChatHeader id={id} onMenu={onMenu} session={session} onArchive={archive} onRename={rename} runner={runner} />
+      <ChatComputers id={id} />
       <EngineContext.Provider value={engine}>
       <div className="chat-body" data-loading={!positioned || undefined} ref={setBody} onClickCapture={preserveDisclosure}>
         {/* Mount with both history and the live snapshot so the initial scroll sees the entire tail. */}

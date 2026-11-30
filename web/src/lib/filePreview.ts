@@ -1,4 +1,5 @@
 export interface OpenFileOptions {
+  computerId?: string;
   line?: number;
   endLine?: number;
   find?: string;

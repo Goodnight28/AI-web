@@ -18,15 +18,29 @@ export interface ComputerManifest {
   mcps: ComputerMcp[];
 }
 export interface ComputerInfo extends ComputerManifest { online: boolean; disabled: boolean; lastSeenAt: number }
-export interface ComputerBinding {
-  id: string;
+export interface ComputerTarget {
   computerId: string;
   rootId: string;
   cwd: string;
   mcpIds: string[];
+}
+export interface ComputerBinding extends ComputerTarget {
+  id: string;
+  /** Absent in existing single-computer chats. The top-level target is the command default. */
+  targets?: ComputerTarget[];
+  fileComputerId?: string;
+  revision?: number;
   sessionId?: string;
 }
-export interface ToolResult { content: Array<{ type: string; [key: string]: unknown }>; isError?: boolean }
+export interface ComputerSelection { targets: ComputerTarget[]; primaryComputerId: string; fileComputerId: string }
+export interface ComputerBindingView extends ComputerBinding {
+  name: string;
+  targets: Array<ComputerTarget & { name: string; online: boolean; commands: boolean }>;
+}
+export function bindingTargets(binding: ComputerBinding): ComputerTarget[] {
+  return binding.targets?.length ? binding.targets : [{ computerId: binding.computerId, rootId: binding.rootId, cwd: binding.cwd, mcpIds: binding.mcpIds }];
+}
+export interface ToolResult { content: Array<{ type: string; [key: string]: unknown }>; isError?: boolean; _meta?: Record<string, unknown> }
 export interface Operation {
   operationId: string;
   binding: ComputerBinding;
@@ -118,6 +132,11 @@ export const COMMAND_TOOLS = [
   tool('read_command_output', 'Read the output and exit status of a command started by this chat.', { commandId: { type: 'string' }, offset: { type: 'integer' } }, ['commandId'], true),
   tool('write_command_input', 'Write to stdin of a command started by this chat.', { commandId: { type: 'string' }, text: { type: 'string' } }, ['commandId', 'text']),
   tool('stop_command', 'Stop a command and its child processes on the connected computer.', { commandId: { type: 'string' } }, ['commandId']),
+];
+export const DISCOVERY_TOOLS = [
+  tool('list_computers', 'List the computers allowed in this chat, their project directories, online state, selected MCPs, and the current defaults for commands and files. Call this before choosing where to act. Use explicit computerId on file and command calls.', {}, [], true),
+  tool('list_mcp_tools', 'List selected MCP tools and their input schemas on a chat computer, including newly added computers. This only lists tools; it does not execute them.', { computerId: { type: 'string' }, mcpId: { type: 'string' } }, [], true),
+  tool('call_mcp', 'Invoke a selected MCP tool on one specific chat computer. Discover computerId with list_computers and mcpId/toolName/input schema with list_mcp_tools. Pass the MCP tool input under arguments.', { computerId: { type: 'string' }, mcpId: { type: 'string' }, toolName: { type: 'string' }, arguments: { type: 'object', additionalProperties: true } }, ['computerId', 'mcpId', 'toolName', 'arguments']),
 ];
 export function mcpToolName(serverId: string, toolName: string) {
   // Leave room for engines' mcp__computer__ prefix within their 64-character limit.

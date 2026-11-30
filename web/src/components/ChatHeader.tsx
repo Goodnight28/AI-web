@@ -120,7 +120,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
             </h2>
           )}
           <div className="chat-sub">
-            {computer && <span className="badge" title={online ? 'Компьютер подключён' : 'Компьютер отключён'}>{computer.name}{online ? '' : ' · не в сети'}</span>}
+            {computer && <span className="badge" title={online ? 'Компьютер подключён' : 'Компьютер отключён'}>{computer.name}{(computer.targets?.length ?? 1) > 1 ? ` +${computer.targets.length - 1}` : online ? '' : ' · не в сети'}</span>}
             <span className="ellipsis" title={session?.cwd || runner?.cwd || ''}>{names[session?.cwd || runner?.cwd || ''] || shortPath(session?.cwd || runner?.cwd, home)}</span>
             {session?.live && (
               <span className="badge" title="Открыт в терминале">

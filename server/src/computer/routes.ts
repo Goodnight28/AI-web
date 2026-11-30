@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { ComputerManager, ComputerError } from './manager.ts';
-import { ComputerPeer, MAX_FRAME_BYTES } from './protocol.ts';
+import { ComputerPeer, MAX_FRAME_BYTES, bindingTargets } from './protocol.ts';
 
 function errorReply(reply: any, error: unknown) {
   return reply.code(error instanceof ComputerError ? error.status : 503).send({ error: error instanceof Error ? error.message : 'Компьютер недоступен' });
@@ -17,7 +17,12 @@ export function registerComputerRoutes(app: FastifyInstance, manager: ComputerMa
   });
   app.get('/api/sessions/:id/computer', async (req) => {
     const id = (req.params as any).id;
-    return { binding: manager.forSession(id) ?? null, pending: manager.pending(id) };
+    const binding = manager.forSession(id);
+    return { binding: binding ? manager.describe(binding) : null, pending: manager.pending(id) };
+  });
+  app.post('/api/sessions/:id/computer', async (req, reply) => {
+    try { return { computer: await manager.update((req.params as any).id, req.body) }; }
+    catch (error) { return errorReply(reply, error); }
   });
   app.get('/api/sessions/:id/computer/file', async (req, reply) => {
     const binding = manager.forSession((req.params as any).id);
@@ -25,9 +30,10 @@ export function registerComputerRoutes(app: FastifyInstance, manager: ComputerMa
     try {
       const path = (req.query as any).path;
       if (typeof path !== 'string') return reply.code(400).send({ error: 'Укажите путь файла' });
-      const result = await manager.call(binding.id, 'read_file', { path }, crypto.randomUUID());
+      const computerId = (req.query as any).computerId;
+      const result = await manager.call(binding.id, 'read_file', { path, ...(computerId !== undefined ? { computerId } : {}) }, crypto.randomUUID());
       if (result.isError) return reply.code(400).send({ error: result.content[0]?.text });
-      return JSON.parse(String(result.content[0]?.text));
+      return { ...JSON.parse(String(result.content[0]?.text)), computerId: result._meta?.computerId, computerName: result._meta?.computerName };
     } catch (error) { return errorReply(reply, error); }
   });
 }
@@ -49,8 +55,8 @@ export function registerComputerControl(control: FastifyInstance, manager: Compu
       }
       if (!computerId || !manager.owns(peer, computerId)) throw new Error('Компьютер не зарегистрирован');
       if (method === 'elicit') {
-        if (manager.binding(params.bindingId).computerId !== computerId) throw new Error('Чат принадлежит другому компьютеру');
-        return manager.elicit(params.bindingId, params.request);
+        if (!bindingTargets(manager.binding(params.bindingId)).some((target) => target.computerId === computerId)) throw new Error('Чат принадлежит другому компьютеру');
+        return manager.elicit(params.bindingId, params.request, computerId);
       }
       if (method === 'ping') return {};
       throw new Error('Неизвестный запрос компьютера');
