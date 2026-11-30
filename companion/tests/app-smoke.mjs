@@ -55,6 +55,36 @@ try {
   await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
   await waitFor(() => page.evaluate(() => window.computer.state()), (s) => s.manifest.mcps.some((m) => m.name === 'Test MCP' && m.tools.length === 2), 'MCP tool discovery');
   assert.equal((await fs.readFile(starts, 'utf8')).trim().split('\n').length, 1);
+  const desktopInitial = await page.evaluate(() => window.computer.state());
+  assert.equal(desktopInitial.desktop.error, undefined, 'native N-API addon must load in Electron');
+  assert.equal(desktopInitial.settings.desktopControl.input, false);
+  await page.getByRole('switch', { name: 'Разрешить управление Mac', exact: true }).check();
+  await waitFor(() => page.evaluate(() => window.computer.state()), (s) => s.manifest.mcps.some((m) => m.id === 'connect-desktop' && m.tools.length === 9), 'built-in desktop MCP catalog');
+  await page.getByRole('switch', { name: 'Разрешить мышь и клавиатуру', exact: true }).check();
+  const staleControlSnapshot = (await page.evaluate(() => window.computer.state())).settings;
+  assert.equal(staleControlSnapshot.desktopControl.input, true);
+  await page.locator('.settings-content').evaluate((el) => { el.scrollTop = 0; });
+  await page.screenshot({ path: '/tmp/connect-desktop-light.png' });
+  await page.evaluate(() => window.computer.preferences({ theme: 'dark' }));
+  await page.screenshot({ path: '/tmp/connect-desktop-dark.png' });
+  await page.evaluate(() => window.computer.preferences({ compact: true }));
+  await page.screenshot({ path: '/tmp/connect-desktop-compact.png' });
+  await application.evaluate(({ app }) => app.dock.getMenu().getMenuItemById('desktop-stop').click());
+  await waitFor(() => page.evaluate(() => window.computer.state()), (s) => !s.settings.mcps.find((m) => m.id === 'connect-desktop').enabled, 'local emergency stop');
+  await page.evaluate((settings) => window.computer.save(settings), staleControlSnapshot);
+  const afterStop = await page.evaluate(() => window.computer.state());
+  assert.equal(afterStop.settings.desktopControl.input, false, 'stale resource save must not restore input');
+  assert.equal(afterStop.settings.mcps.find((m) => m.id === 'connect-desktop').enabled, false, 'stale resource save must not restore control');
+  assert.equal((await fs.readFile(starts, 'utf8')).trim().split('\n').length, 1, 'local control changes must preserve external MCP clients');
+  const nativeValidation = await application.evaluate(({ app }) => {
+    const require = process.getBuiltinModule('node:module').createRequire(app.getAppPath() + '/package.json');
+    const native = require(app.getAppPath() + '/dist/assets/mac-control.node');
+    const status = native.status();
+    let rejected = false; try { native.mouse('bad', 0, 0, 0, 1, 0); } catch { rejected = true; }
+    return { rejected, valid: ['screen', 'accessibility', 'postEvents'].every((key) => typeof status[key] === 'boolean') };
+  });
+  assert.deepEqual(nativeValidation, { rejected: true, valid: true });
+  await page.evaluate(() => window.computer.preferences({ theme: 'light', compact: false }));
   await page.getByRole('button', { name: 'Подключение', exact: true }).click();
   await page.getByRole('switch', { name: 'Разрешить команды', exact: true }).check();
   await page.getByRole('button', { name: 'Настройки', exact: true }).click();
@@ -87,7 +117,7 @@ try {
   }), 'persistent', 'snapshot updates must preserve the native Dock menu lifetime');
   await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].minimize());
   await waitFor(native, (s) => !s.visible && !s.dock, 'minimize into menu bar');
-  assert.equal((await page.evaluate(() => window.computer.state())).manifest.mcps[0].tools.length, 2);
+  assert.equal((await page.evaluate(() => window.computer.state())).manifest.mcps.find((m) => m.name === 'Test MCP').tools.length, 2);
   await application.evaluate(({ app }) => app.emit('activate'));
   await waitFor(native, (s) => s.visible && !s.minimized, 'restore hidden window');
   await page.getByRole('button', { name: 'Настройки', exact: true }).click();
