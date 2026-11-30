@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { desktopAuthRoutes, DESKTOP_PUBLIC_ROUTES } from './desktop-auth-routes.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -642,7 +643,7 @@ declare module 'fastify' {
 // Deny by default: decide on the *matched route pattern*, never on the raw URL —
 // the router decodes %-escapes, so "/%61pi/sessions" matches "/api/sessions".
 // `undefined` = no route matched (404 / SPA fallback), which serves no data.
-const PUBLIC_ROUTES = new Set<string | undefined>([undefined, '/', '/*', '/api/auth/login', '/api/auth/status']);
+const PUBLIC_ROUTES = new Set<string | undefined>([undefined, '/', '/*', '/api/auth/login', '/api/auth/status', ...DESKTOP_PUBLIC_ROUTES]);
 
 app.addHook('onRequest', async (req, reply) => {
   // 1. IP allowlist (the firewall and Caddy check it too).
@@ -699,6 +700,8 @@ await app.register(fastifyCompress, { threshold: 2048 });
 await app.register(fastifyWebsocket, { options: { maxPayload: 1024 * 1024 } });
 
 // ---------- auth ----------
+
+desktopAuthRoutes(app, auth);
 
 app.get('/api/auth/status', async (req) => {
   const token = parseCookies(req.headers.cookie)[COOKIE_NAME];

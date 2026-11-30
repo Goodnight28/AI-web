@@ -9,6 +9,8 @@ import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { ComputerBinding, ComputerMcp, ComputerTool, ToolResult } from './protocol.ts';
+import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
+import { groupMcps } from './mcp-config.ts';
 
 export interface LocalMcpConfig {
   id: string;
@@ -72,12 +74,15 @@ export class LocalMcps {
   private configs: () => LocalMcpConfig[];
   private environment: () => NodeJS.ProcessEnv;
   private ask: (bindingId: string, params: unknown) => Promise<any>;
-  constructor(configs: () => LocalMcpConfig[], environment: () => NodeJS.ProcessEnv, ask: LocalMcps['ask']) {
+  private builtins: Record<string, (binding: ComputerBinding) => Promise<Transport>>;
+  constructor(configs: () => LocalMcpConfig[], environment: () => NodeJS.ProcessEnv, ask: LocalMcps['ask'], builtins: LocalMcps['builtins'] = {}) {
     this.configs = configs; this.environment = environment; this.ask = ask;
+    this.builtins = builtins;
   }
 
   private client(config: LocalMcpConfig, binding: ComputerBinding): Promise<Client> {
-    const key = binding.id + ':' + config.id;
+    const shared = groupMcps(this.configs()).find((group) => group.members.some((item) => item.id === config.id))?.config ?? config;
+    const key = binding.id + ':' + shared.id;
     let promise = this.clients.get(key);
     if (!promise) {
       promise = this.connect(config, binding);
@@ -93,7 +98,9 @@ export class LocalMcps {
     const client = new Client({ name: 'ai-web-connect', version: '1.0.0' }, { capabilities: { elicitation: { form: {}, url: {} } } });
     client.setRequestHandler(ElicitRequestSchema, async (request) => this.ask(binding.id, request.params));
     let transport;
-    if (config.command) {
+    if (config.type === 'builtin' && this.builtins[config.id]) {
+      transport = await this.builtins[config.id](binding);
+    } else if (config.command) {
       const env = Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
       transport = new StdioClientTransport({ command: expand(config.command, environment), args: (config.args ?? []).map((arg) => expand(arg, environment)), cwd: config.cwd ? expand(config.cwd, environment) : binding.cwd, env, stderr: 'pipe' });
       transport.stderr?.on('data', () => {});
@@ -125,15 +132,16 @@ export class LocalMcps {
   call(serverId: string, tool: string, args: Record<string, unknown>, binding: ComputerBinding): Promise<ToolResult> {
     const config = this.configs().find((item) => item.id === serverId && item.enabled);
     if (!config) return Promise.reject(new Error('MCP отключён на компьютере'));
+    const sharedId = groupMcps(this.configs()).find((group) => group.members.some((item) => item.id === serverId))?.config.id ?? serverId;
     // Stateful desktop tools execute in arrival order across chats.
-    const previous = this.queues.get(serverId) ?? Promise.resolve();
+    const previous = this.queues.get(sharedId) ?? Promise.resolve();
     const work = previous.catch(() => {}).then(async () => {
       if (!this.configs().some((item) => item.id === serverId && item.enabled)) throw new Error('MCP отключён');
       const client = await this.client(config, binding);
       return await client.callTool({ name: tool, arguments: args }, undefined, { timeout: 300_000 }) as ToolResult;
     });
-    this.queues.set(serverId, work);
-    void work.finally(() => { if (this.queues.get(serverId) === work) this.queues.delete(serverId); }).catch(() => {});
+    this.queues.set(sharedId, work);
+    void work.finally(() => { if (this.queues.get(sharedId) === work) this.queues.delete(sharedId); }).catch(() => {});
     return work;
   }
 
@@ -141,5 +149,11 @@ export class LocalMcps {
     const clients = [...this.clients.values()];
     this.clients.clear();
     await Promise.allSettled(clients.map(async (client) => (await client).close()));
+  }
+
+  async closeServer(id: string) {
+    const clients = [...this.clients].filter(([key]) => key.endsWith(':' + id));
+    clients.forEach(([key]) => this.clients.delete(key));
+    await Promise.allSettled(clients.map(async ([, client]) => (await client).close()));
   }
 }

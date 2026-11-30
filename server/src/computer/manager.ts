@@ -4,7 +4,7 @@ import path from 'node:path';
 import type { PendingRequest, PermissionDecision } from '../runner.ts';
 import type { PermissionMode } from '../state.ts';
 import { DATA_DIR } from '../config.ts';
-import { ComputerPeer, PROTOCOL_VERSION, FILE_TOOLS, COMMAND_TOOLS, DISCOVERY_TOOLS, bindingTargets, mcpToolName, textResult, toolsFor, type ComputerTarget, type ComputerBindingView, type ComputerTool, type ComputerInfo, type ComputerManifest, type ComputerBinding, type Operation, type ToolResult } from './protocol.ts';
+import { ComputerPeer, PROTOCOL_VERSION, FILE_TOOLS, COMMAND_TOOLS, DISCOVERY_TOOLS, bindingTargets, mcpIds, selectedMcps, mcpToolName, textResult, toolsFor, type ComputerTarget, type ComputerBindingView, type ComputerTool, type ComputerInfo, type ComputerManifest, type ComputerBinding, type Operation, type ToolResult } from './protocol.ts';
 
 export interface ComputerState {
   computers: Record<string, ComputerInfo>;
@@ -50,8 +50,11 @@ export class ComputerManager {
     const manifest = value.manifest as ComputerManifest;
     if (!manifest || !ID.test(manifest.id) || typeof manifest.name !== 'string' || manifest.name.length > 200 || !Array.isArray(manifest.roots) || manifest.roots.length > 100 || !Array.isArray(manifest.mcps) || manifest.mcps.length > 100) throw new ComputerError(400, 'Некорректные данные компьютера');
     if (manifest.roots.some((root) => !root || !ID.test(root.id) || typeof root.path !== 'string' || !path.posix.isAbsolute(root.path) || typeof root.name !== 'string')) throw new ComputerError(400, 'Некорректный список папок');
+    const identifiers = new Set<string>();
     for (const mcp of manifest.mcps) {
       if (!ID.test(mcp.id) || typeof mcp.name !== 'string' || !Array.isArray(mcp.tools) || mcp.tools.length > 2000 || mcp.tools.some((tool) => typeof tool.name !== 'string' || tool.inputSchema?.type !== 'object')) throw new ComputerError(400, 'Некорректный каталог MCP');
+      if (mcp.aliases !== undefined && (!Array.isArray(mcp.aliases) || mcp.aliases.length > 100 || !mcp.aliases.every((id) => typeof id === 'string' && ID.test(id)))) throw new ComputerError(400, 'Некорректные идентификаторы MCP');
+      for (const id of mcpIds(mcp)) { if (identifiers.has(id)) throw new ComputerError(400, 'Повторный идентификатор MCP'); identifiers.add(id); }
     }
     if (this.data.computers[manifest.id]?.disabled) throw new ComputerError(403, 'Подключение отключено в настройках AI-web');
     const previous = this.peers.get(manifest.id);
@@ -86,7 +89,7 @@ export class ComputerManager {
   }
   private checkTarget(manifest: ComputerManifest, target: ComputerTarget) {
     if (!manifest.roots.some((root) => root.id === target.rootId)) throw new ComputerError(403, manifest.name + ': доступ к папке отключён');
-    if (!target.mcpIds.every((id) => manifest.mcps.some((mcp) => mcp.id === id && mcp.enabled && !mcp.error))) throw new ComputerError(403, manifest.name + ': выбран недоступный MCP');
+    if (!target.mcpIds.every((id) => manifest.mcps.some((mcp) => mcpIds(mcp).includes(id) && mcp.enabled && !mcp.error))) throw new ComputerError(403, manifest.name + ': выбран недоступный MCP');
   }
   private async selection(value: any, id: string, previous?: ComputerBinding) {
     const entries = Array.isArray(value?.targets) ? value.targets : [value];
@@ -167,7 +170,7 @@ export class ComputerManager {
   }
   private mcps(binding: ComputerBinding, target: ComputerTarget) {
     const manifest = this.data.computers[target.computerId];
-    return manifest?.mcps.filter((mcp) => mcp.enabled && !mcp.error && target.mcpIds.includes(mcp.id)) ?? [];
+    return manifest ? selectedMcps(manifest, target) : [];
   }
   private forwardedName(binding: ComputerBinding, target: ComputerTarget, mcpId: string, name: string) {
     return mcpToolName(target.computerId + ':' + mcpId, name);
@@ -236,7 +239,7 @@ export class ComputerManager {
     if (name === 'list_computers') return textResult({ computers: this.describe(binding).targets.map((target) => ({ ...target, mcps: this.mcps(binding, target).map((mcp) => ({ id: mcp.id, name: mcp.name, tools: mcp.tools.length })) })), defaults: { commands: binding.computerId, files: binding.fileComputerId ?? binding.computerId } });
     if (name === 'list_mcp_tools') {
       const target = this.selected(binding, args.computerId);
-      const mcps = this.mcps(binding, target).filter((mcp) => args.mcpId === undefined || mcp.id === args.mcpId);
+      const mcps = this.mcps(binding, target).filter((mcp) => args.mcpId === undefined || (typeof args.mcpId === 'string' && mcpIds(mcp).includes(args.mcpId)));
       if (args.mcpId !== undefined && !mcps.length) throw new ComputerError(403, 'MCP не подключён к чату на этом Mac');
       return textResult({ computerId: target.computerId, name: this.data.computers[target.computerId]?.name, mcps });
     }
@@ -249,14 +252,14 @@ export class ComputerManager {
       target = this.selected(binding, args.computerId, file);
       if (name === 'call_mcp') {
         if (typeof args.computerId !== 'string' || typeof args.mcpId !== 'string' || typeof args.toolName !== 'string' || !args.arguments || typeof args.arguments !== 'object' || Array.isArray(args.arguments)) throw new ComputerError(400, 'Укажите computerId, mcpId, toolName и arguments');
-        const mcp = this.mcps(binding, target).find((mcp) => mcp.id === args.mcpId);
+        const mcp = this.mcps(binding, target).find((mcp) => mcpIds(mcp).includes(args.mcpId as string));
         if (!mcp?.tools.some((tool) => tool.name === args.toolName)) throw new ComputerError(403, 'MCP-инструмент не подключён к этому Mac');
         localName = mcpToolName(mcp.id, args.toolName);
         input = args.arguments as Record<string, unknown>;
       } else { const { computerId: _computer, ...rest } = args; input = rest; }
     } else {
       const targets = bindingTargets(binding);
-      const routed = targets.flatMap((target) => this.mcps(binding, target).flatMap((mcp) => mcp.tools.filter((tool) => this.forwardedName(binding, target, mcp.id, tool.name) === name || (targets.length === 1 && mcpToolName(mcp.id, tool.name) === name)).map((tool) => ({ target, name: mcpToolName(mcp.id, tool.name) }))));
+      const routed = targets.flatMap((target) => this.mcps(binding, target).flatMap((mcp) => mcp.tools.filter((tool) => mcpIds(mcp).some((id) => this.forwardedName(binding, target, id, tool.name) === name || (targets.length === 1 && mcpToolName(id, tool.name) === name))).map((tool) => ({ target, name: mcpToolName(mcp.id, tool.name) }))));
       if (routed.length !== 1) throw new ComputerError(403, 'Инструмент недоступен. Используйте list_computers и call_mcp для явного выбора Mac.');
       target = routed[0].target; localName = routed[0].name;
     }
