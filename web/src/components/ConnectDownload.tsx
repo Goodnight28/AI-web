@@ -24,7 +24,7 @@ export function ConnectDownload() {
   return <div className="connect-download card">
     <div className="connect-download-main">
       <span className="connect-download-mark" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round"><path d="M8 3v4m8-4v4M6 7h12v3a6 6 0 0 1-12 0V7ZM12 16v5" /></svg></span>
-      <div className="connect-download-copy"><h4>AI-web Connect для Mac</h4><p>Файлы, команды и MCP вашего Mac прямо в чате.</p></div>
+      <div className="connect-download-copy"><h4>AI-web для Mac</h4><p>Чаты, файлы, команды и MCP в одном приложении.</p></div>
     </div>
     <div className="connect-download-action">
       {release ? <a className="btn btn-primary" href="/downloads/AI-web-Connect-mac-arm64.dmg" download><IconDownload size={18} /> Скачать для Mac</a>
@@ -36,9 +36,10 @@ export function ConnectDownload() {
     <details className="connect-install">
       <summary>Как установить и подключить</summary>
       <ol>
-        <li>Откройте скачанный DMG и перетащите AI-web Connect в Applications («Программы»).</li>
-        <li>Запустите Connect из «Программ».</li>
-        <li>Выберите SSH-профиль сервера AI-web, добавьте папки проектов и разрешите нужные MCP. Mac появится в списке ниже.</li>
+        <li>При переходе со старого Connect сначала выберите «Выйти» в меню его значка.</li>
+        <li>Откройте скачанный DMG и перетащите AI-web в Applications («Программы»).</li>
+        <li>Запустите AI-web и войдите в свои чаты.</li>
+        <li>В разделе «Этот Mac» выберите SSH-профиль сервера, добавьте папки проектов и разрешите нужные MCP. Mac появится в списке ниже.</li>
       </ol>
       {release && !release.notarized && <p className="connect-install-note">Эта сборка пока без нотарификации Apple. Если macOS заблокирует первый запуск: «Системные настройки → Конфиденциальность и безопасность → Всё равно открыть». <a href="https://support.apple.com/102445" target="_blank" rel="noreferrer">Инструкция Apple</a></p>}
       <p>Node.js, Electron и локальный Codex отдельно устанавливать не нужно.</p>

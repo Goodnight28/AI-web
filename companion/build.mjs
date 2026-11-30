@@ -4,6 +4,7 @@ await fs.rm('dist', { recursive: true, force: true });
 await fs.mkdir('dist', { recursive: true });
 await import('./scripts/icons.mjs');
 await import('./scripts/native.mjs');
+await fs.copyFile('assets/update-public.pem','dist/assets/update-public.pem');
 await Promise.all([
   build({ entryPoints: ['src/main.ts'], outfile: 'dist/main.js', bundle: true, platform: 'node', format: 'esm', external: ['electron'], banner: { js: "import { createRequire as __connectBundleRequire } from 'node:module';const require = __connectBundleRequire(import.meta.url);" } }),
   build({ entryPoints: ['src/preload.ts'], outfile: 'dist/preload.cjs', bundle: true, platform: 'node', format: 'cjs', external: ['electron'] }),

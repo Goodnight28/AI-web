@@ -2,9 +2,12 @@ import type { ComputerManifest, ComputerRoot } from '../../server/src/computer/p
 import type { LocalMcpConfig } from '../../server/src/computer/mcp.ts';
 import type { DesktopControl } from './desktop-config.ts';
 import type { DesktopPermissions } from './desktop.ts';
+import type { ChatState } from './chat-view.ts';
+import type { UpdateState } from './update-core.ts';
 
 export type Theme = 'light' | 'dark' | 'system';
 export type Section = 'overview' | 'folders' | 'mcps' | 'preferences';
+export type Workspace = 'chat' | 'mac' | 'preferences';
 export interface Appearance { theme: Theme; compact: boolean; minimizeToMenu: boolean }
 export const DEFAULT_APPEARANCE: Appearance = { theme: 'system', compact: false, minimizeToMenu: true };
 export function readAppearance(value: Partial<Appearance> | undefined): Appearance {
@@ -19,11 +22,13 @@ export interface Settings {
   roots: ComputerRoot[]; commands: boolean; login: boolean; mcps: LocalMcpConfig[];
   appearance: Appearance;
   desktopControl: DesktopControl;
+  webUrl: string; autoCheckUpdates: boolean;
 }
 export interface Snapshot {
   settings: Settings; manifest: ComputerManifest; state: string; error: string;
   resolvedTheme: 'light' | 'dark'; connectionWanted: boolean; version: string;
   desktop: DesktopPermissions;
+  chat: ChatState; workspace: Workspace; update: UpdateState;
 }
 export interface Bridge {
   initialAppearance: { theme: 'light' | 'dark'; compact: boolean };
@@ -31,6 +36,11 @@ export interface Bridge {
   preferences(patch: Partial<Appearance>): Promise<Snapshot>;
   desktopControl(patch: { enabled?: boolean; input?: boolean }): Promise<Snapshot>;
   desktopPermission(kind: 'screen' | 'input' | 'refresh'): Promise<Snapshot>;
+  workspace(value: Workspace): Promise<Snapshot>;
+  site(url: string): Promise<Snapshot>;
+  chatReload(): Promise<Snapshot>;
+  update(action: 'check' | 'download' | 'install'): Promise<Snapshot>;
+  autoUpdates(enabled: boolean): Promise<Snapshot>;
   addRoot(): Promise<Snapshot>; openRoot(id: string): Promise<void>; discover(): Promise<Snapshot>;
   connect(): Promise<Snapshot>; disconnect(): Promise<Snapshot>;
   onState(callback: (state: Snapshot) => void): () => void;

@@ -1584,3 +1584,27 @@ dialog summary { cursor: pointer; }
 .stop-control { color: var(--danger); }
 .desktop-instruction { margin-bottom: 24px; }
 .external-mcps-title { margin-top: 24px; }
+
+.desktop-nav { height:44px; flex:none; display:flex; align-items:center; gap:14px; padding:0 18px; border-bottom:1px solid var(--line); background:var(--canvas); -webkit-app-region:no-drag; }
+.desktop-nav>div { display:flex; align-items:center; gap:4px; margin-right:auto; }
+.desktop-nav button { display:flex; align-items:center; gap:7px; border:0; border-radius:7px; padding:7px 12px; background:transparent; color:var(--muted); font:inherit; font-size:12px; cursor:pointer; }
+.desktop-nav button.active { background:var(--hover); color:var(--ink); font-weight:600; }
+.desktop-nav .icon { width:15px;height:15px; }
+.desktop-device { color:var(--muted);font-size:11px;white-space:nowrap;display:flex;align-items:center;gap:6px; }
+.desktop-device .online { background:var(--ok); }
+.local-workspace { min-height:0;flex:1;display:flex;flex-direction:column; }
+.local-workspace[hidden] { display:none; }
+.chat-placeholder { flex:1;min-height:0;display:flex;align-items:center;justify-content:center; }
+.chat-empty { width:410px;text-align:center;display:flex;flex-direction:column;align-items:center;gap:16px;padding:24px; }
+.chat-empty>.icon { width:34px;height:34px;color:var(--accent); }
+.chat-empty h1 { font-size:24px;line-height:1.25; }
+.chat-empty p { color:var(--muted);font-size:13px;line-height:1.65; }
+.site-form .field { width:100%;text-align:left;margin:0; }
+.site-settings { padding:18px; }
+.site-form:not(.chat-empty) .button { margin-top:14px; }
+.update-settings { padding:16px 18px;border-top:1px solid var(--line);font-size:12px;color:var(--muted); }
+.update-settings>div { display:flex;flex-wrap:wrap;gap:8px;margin-top:14px; }
+@media(max-width:650px){.desktop-device{display:none}.desktop-nav{padding:0 10px;gap:6px}.desktop-nav button{padding:7px 9px}}
+
+.preferences-layout { grid-template-columns:minmax(0,1fr); }
+.preferences-layout .side-nav { display:none; }

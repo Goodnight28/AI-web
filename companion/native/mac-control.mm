@@ -37,7 +37,7 @@ static napi_value mouse(napi_env env, napi_callback_info info) {
   else if (action == "up") type = button == 0 ? kCGEventLeftMouseUp : button == 1 ? kCGEventRightMouseUp : kCGEventOtherMouseUp;
   else if (action == "drag") type = button == 0 ? kCGEventLeftMouseDragged : button == 1 ? kCGEventRightMouseDragged : kCGEventOtherMouseDragged;
   else return fail(env, "Unknown mouse event");
-  if (!trusted()) return fail(env, "Разрешите AI-web Connect в macOS: Конфиденциальность и безопасность → Универсальный доступ");
+  if (!trusted()) return fail(env, "Разрешите AI-web в macOS: Конфиденциальность и безопасность → Универсальный доступ");
   CGEventRef event = CGEventCreateMouseEvent(nullptr, type, CGPointMake(x, y), (CGMouseButton)(int)button);
   if (!event) return fail(env, "Could not create mouse event");
   CGEventSetFlags(event, (CGEventFlags)(uint64_t)flags);
@@ -49,7 +49,7 @@ static napi_value scroll(napi_env env, napi_callback_info info) {
   napi_value args[4]; size_t argc = 4; napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
   double dx, dy, x, y;
   if (argc != 4 || !numeric(env, args[0], &dx) || !numeric(env, args[1], &dy) || !numeric(env, args[2], &x) || !numeric(env, args[3], &y) || fabs(dx) > 2000 || fabs(dy) > 2000 || fabs(x) > 100000 || fabs(y) > 100000) return fail(env, "Invalid scroll arguments");
-  if (!trusted()) return fail(env, "Для прокрутки нужен Универсальный доступ для AI-web Connect");
+  if (!trusted()) return fail(env, "Для прокрутки нужен Универсальный доступ для AI-web");
   CGEventRef event = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitPixel, 2, (int32_t)-dy, (int32_t)-dx);
   if (!event) return fail(env, "Could not create scroll event");
   CGEventSetLocation(event, CGPointMake(x, y));
@@ -60,7 +60,7 @@ static napi_value key(napi_env env, napi_callback_info info) {
   napi_value args[3]; size_t argc = 3; napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
   double code, flags; bool down;
   if (argc != 3 || !numeric(env, args[0], &code) || code < 0 || code > 127 || floor(code) != code || napi_get_value_bool(env, args[1], &down) != napi_ok || !numeric(env, args[2], &flags) || flags < 0 || flags > 0xffffffff) return fail(env, "Invalid keyboard arguments");
-  if (!trusted()) return fail(env, "Для клавиатуры нужен Универсальный доступ для AI-web Connect");
+  if (!trusted()) return fail(env, "Для клавиатуры нужен Универсальный доступ для AI-web");
   CGEventRef event = CGEventCreateKeyboardEvent(nullptr, (CGKeyCode)(int)code, down);
   if (!event) return fail(env, "Could not create keyboard event");
   CGEventSetFlags(event, (CGEventFlags)(uint64_t)flags); CGEventPost(kCGHIDEventTap, event); CFRelease(event);
@@ -70,7 +70,7 @@ static napi_value text(napi_env env, napi_callback_info info) {
   napi_value arg; size_t argc = 1, length = 0; napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
   if (argc != 1 || napi_get_value_string_utf16(env, arg, nullptr, 0, &length) != napi_ok || length == 0 || length > 20) return fail(env, "Text chunk must contain 1–20 UTF-16 units");
   std::vector<char16_t> buffer(length + 1); napi_get_value_string_utf16(env, arg, buffer.data(), buffer.size(), &length);
-  if (!trusted()) return fail(env, "Для ввода текста нужен Универсальный доступ для AI-web Connect");
+  if (!trusted()) return fail(env, "Для ввода текста нужен Универсальный доступ для AI-web");
   for (bool down : { true, false }) {
     CGEventRef event = CGEventCreateKeyboardEvent(nullptr, 0, down);
     if (!event) return fail(env, "Could not create text event");
