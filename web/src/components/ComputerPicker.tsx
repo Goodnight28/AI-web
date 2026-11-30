@@ -1,4 +1,5 @@
 import { useEffect, useId } from 'react';
+import { mcpIds } from '../../../server/src/computer/protocol';
 import { api } from '../lib/api';
 import { setComputers, useStore } from '../lib/store';
 import { navigate } from '../lib/router';
@@ -35,8 +36,8 @@ export function ComputerPicker({ value, onChange, allowServer = true }: { value?
             {computer.roots.map((root) => <option key={root.id} value={root.id}>{root.path}</option>)}
           </select>
           <span className="computer-picker-hint">{computer.commands ? 'Запуск команд разрешён' : 'Команды отключены в Connect'}</span>
-          {computer.mcps.some((mcp) => mcp.enabled) && <details className="computer-choice-mcps"><summary>MCP на {computer.name} · {selected.mcpIds.length}</summary>
-            {computer.mcps.filter((mcp) => mcp.enabled).map((mcp) => <label className="computer-mcp-choice" key={mcp.id}><input type="checkbox" checked={selected.mcpIds.includes(mcp.id)} disabled={!available || Boolean(mcp.error)} onChange={(event) => patch(computer.id, { mcpIds: event.target.checked ? [...selected.mcpIds, mcp.id] : selected.mcpIds.filter((id) => id !== mcp.id) })} /><span>{mcp.name}<small>{mcp.error || mcp.tools.length + ' инструментов'}</small></span></label>)}
+          {computer.mcps.some((mcp) => mcp.enabled) && <details className="computer-choice-mcps"><summary>MCP на {computer.name} · {computer.mcps.filter((mcp) => mcp.enabled && mcpIds(mcp).some((id) => selected.mcpIds.includes(id))).length}</summary>
+            {computer.mcps.filter((mcp) => mcp.enabled).map((mcp) => <label className="computer-mcp-choice" key={mcp.id}><input type="checkbox" checked={mcpIds(mcp).some((id) => selected.mcpIds.includes(id))} disabled={!available || Boolean(mcp.error)} onChange={(event) => patch(computer.id, { mcpIds: event.target.checked ? [...selected.mcpIds, mcp.id] : selected.mcpIds.filter((id) => !mcpIds(mcp).includes(id)) })} /><span>{mcp.name}<small>{mcp.error || mcp.tools.length + ' инструментов'}</small></span></label>)}
           </details>}
         </div>}
       </div>;

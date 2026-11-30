@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { COMMAND_TOOLS, mcpToolName, textResult, type ComputerBinding, type ComputerManifest, type Operation, type ToolResult } from './protocol.ts';
+import { COMMAND_TOOLS, resolveMcpTool, textResult, type ComputerBinding, type ComputerManifest, type Operation, type ToolResult } from './protocol.ts';
 
 const MAX_TEXT = 2 * 1024 * 1024;
 const MAX_OUTPUT = 4 * 1024 * 1024;
@@ -93,7 +93,7 @@ export class LocalComputer {
     if (!/^[0-9a-f-]{36}$/.test(operation.operationId)) return Promise.reject(new Error('Неверный идентификатор операции'));
     await this.project(operation.binding);
     if (COMMAND_TOOLS.some((item) => item.name === operation.tool) && !this.manifest().commands) throw new Error('Доступ к командам отключён на компьютере');
-    if (operation.tool.startsWith('mcp_') && !this.manifest().mcps.some((mcp) => mcp.enabled && !mcp.error && operation.binding.mcpIds.includes(mcp.id) && mcp.tools.some((tool) => mcpToolName(mcp.id, tool.name) === operation.tool))) throw new Error('MCP отключён');
+    if (operation.tool.startsWith('mcp_') && !resolveMcpTool(this.manifest(), operation.binding, operation.tool)) throw new Error('MCP отключён');
     const key = operation.binding.id + ':' + operation.operationId;
     const fingerprint = hashOf(JSON.stringify([operation.binding, operation.tool, operation.arguments]));
     const saved = this.journal[key];
@@ -127,10 +127,9 @@ export class LocalComputer {
 
   private async perform({ binding, tool, arguments: args }: Operation): Promise<ToolResult> {
     if (tool.startsWith('mcp_')) {
-      const mcp = this.manifest().mcps.find((server) => server.enabled && binding.mcpIds.includes(server.id) && server.tools.some((item) => mcpToolName(server.id, item.name) === tool));
-      const original = mcp?.tools.find((item) => mcpToolName(mcp.id, item.name) === tool);
-      if (!mcp || !original) throw new Error('MCP отключён или инструмент недоступен');
-      try { return await this.callMcp(mcp.id, original.name, args, binding); }
+      const resolved = resolveMcpTool(this.manifest(), binding, tool);
+      if (!resolved) throw new Error('MCP отключён или инструмент недоступен');
+      try { return await this.callMcp(resolved.mcp.id, resolved.tool.name, args, binding); }
       catch (error) { throw new Error((error as Error).message + '. MCP мог выполнить действие. Проверьте его состояние перед повтором.'); }
     }
     if (COMMAND_TOOLS.some((item) => item.name === tool)) return this.command(binding, tool, args);

@@ -199,3 +199,35 @@ test('HTTP settings and previews select a specific computer and reject computers
     assert.equal((await app.inject({ method: 'POST', url: route, payload: { ...r.selection, targets: [r.a.target, r.a.target] } })).statusCode, 400);
   } finally { await app.close(); await r.close(); }
 });
+
+test('merged MCP aliases preserve existing chats, cached tool names, selections and local permissions', async () => {
+  const { mcpToolName } = await import('./computer/protocol.ts');
+  const r = await rig();
+  try {
+    // This grant predates merging. No binding IDs are rewritten.
+    const original = r.a.manifest.mcps[0];
+    r.a.manifest.mcps = [{ ...original, id: 'canonical-mcp', aliases: ['same-mcp'] }];
+    r.register(r.a);
+    const listed = value(await r.call('list_mcp_tools', { computerId:r.a.manifest.id,mcpId:'same-mcp' }));
+    assert.equal(listed.mcps.length,1);assert.equal(listed.mcps[0].id,'canonical-mcp');
+    const tools = r.manager.tools(r.binding.id); const canonical=mcpToolName(r.a.manifest.id+':canonical-mcp','echo');
+    assert.equal(tools.filter((t)=>t.name===canonical).length,1);
+    const oldName=mcpToolName(r.a.manifest.id+':same-mcp','echo');
+    assert.equal(value(await r.call(oldName,{text:'cached old name'})).name,'MacBook');
+    assert.equal(value(await r.call('call_mcp',{computerId:r.a.manifest.id,mcpId:'same-mcp',toolName:'echo',arguments:{}})).name,'MacBook');
+    assert.equal(value(await r.call('call_mcp',{computerId:r.a.manifest.id,mcpId:'canonical-mcp',toolName:'echo',arguments:{}})).name,'MacBook');
+    r.mode('plan'); await assert.rejects(r.call('call_mcp',{computerId:r.a.manifest.id,mcpId:'same-mcp',toolName:'change',arguments:{}}),/режиме плана/);
+    const updated=await r.manager.update(r.sessionId,{...r.selection,revision:0});assert.deepEqual(updated.targets[0].mcpIds,['same-mcp']);
+    // A disabled old ID is omitted from aliases; another enabled import cannot revive its grant.
+    r.a.manifest.mcps[0].aliases=[];r.register(r.a);
+    await assert.rejects(r.call('call_mcp',{computerId:r.a.manifest.id,mcpId:'canonical-mcp',toolName:'echo',arguments:{}}),/не подключён/);
+  } finally { await r.close(); }
+});
+test('MCP registration rejects overlapping or invalid legacy aliases', async () => {
+  const r=await rig();
+  try {
+    r.a.manifest.mcps[0].aliases=['same-mcp']; assert.throws(()=>r.register(r.a),/Повторный идентификатор/);
+    r.a.manifest.mcps[0].aliases=['bad:id']; assert.throws(()=>r.register(r.a),/идентификаторы/);
+    r.a.manifest.mcps[0].aliases=['other'];r.a.manifest.mcps.push({...r.a.manifest.mcps[0],id:'other',aliases:[]});assert.throws(()=>r.register(r.a),/Повторный идентификатор/);
+  } finally { await r.close(); }
+});

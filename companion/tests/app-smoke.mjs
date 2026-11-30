@@ -55,6 +55,17 @@ try {
   await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
   await waitFor(() => page.evaluate(() => window.computer.state()), (s) => s.manifest.mcps.some((m) => m.name === 'Test MCP' && m.tools.length === 2), 'MCP tool discovery');
   assert.equal((await fs.readFile(starts, 'utf8')).trim().split('\n').length, 1);
+  await page.evaluate(async () => {
+    const { settings } = await window.computer.state();
+    const original = settings.mcps.find((m) => m.name === 'Test MCP');
+    await window.computer.save({ ...settings, mcps: [...settings.mcps, { ...original, id: crypto.randomUUID(), source: 'Claude Desktop' }, { ...original, id: crypto.randomUUID(), source: 'Codex' }] });
+  });
+  await waitFor(() => page.evaluate(() => window.computer.state()), (s) => s.manifest.mcps.find((m) => m.name === 'Test MCP')?.aliases?.length === 2, 'merged MCP aliases');
+  assert.equal(await page.getByRole('switch', { name: 'Разрешить Test MCP', exact: true }).count(), 1, 'identical imports must appear once');
+  await page.getByText('Добавлен вручную · Claude Desktop · Codex', { exact: true }).waitFor();
+  const merged = await page.evaluate(() => window.computer.state());
+  assert.equal(merged.manifest.mcps.filter((m) => m.name === 'Test MCP').length, 1);
+  assert.equal(merged.settings.mcps.filter((m) => m.name === 'Test MCP').length, 3, 'source records must remain available for legacy grants');
   const desktopInitial = await page.evaluate(() => window.computer.state());
   assert.equal(desktopInitial.desktop.error, undefined, 'native N-API addon must load in Electron');
   assert.equal(desktopInitial.settings.desktopControl.input, false);
@@ -75,7 +86,7 @@ try {
   const afterStop = await page.evaluate(() => window.computer.state());
   assert.equal(afterStop.settings.desktopControl.input, false, 'stale resource save must not restore input');
   assert.equal(afterStop.settings.mcps.find((m) => m.id === 'connect-desktop').enabled, false, 'stale resource save must not restore control');
-  assert.equal((await fs.readFile(starts, 'utf8')).trim().split('\n').length, 1, 'local control changes must preserve external MCP clients');
+  assert.equal((await fs.readFile(starts, 'utf8')).trim().split('\n').length, 2, 'local control changes must preserve external MCP clients');
   const nativeValidation = await application.evaluate(({ app }) => {
     const require = process.getBuiltinModule('node:module').createRequire(app.getAppPath() + '/package.json');
     const native = require(app.getAppPath() + '/dist/assets/mac-control.node');
@@ -103,7 +114,7 @@ try {
   assert.equal(await page.getByRole('switch', { name: 'Разрешить команды', exact: true }).isChecked(), true, 'appearance must preserve unsaved access changes');
   await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
   await page.screenshot({ path: '/tmp/connect-app-compact.png' });
-  assert.equal((await fs.readFile(starts, 'utf8')).trim().split('\n').length, 1, 'theme/view/access saving must not restart unchanged MCPs');
+  assert.equal((await fs.readFile(starts, 'utf8')).trim().split('\n').length, 2, 'theme/view/access saving must not restart unchanged MCPs');
   // AppKit can still be using the previous Dock menu during state persistence.
   // Exercise snapshot updates and GC before the native hide/restore sequence.
   for (let i = 0; i < 12; i++) {
@@ -137,6 +148,14 @@ try {
   });
   assert.equal(image.empty, false); assert.deepEqual(image.size, { width: 18, height: 18 }); assert.ok(image.scales.includes(2));
   assert.deepEqual(errors, []);
+  await page.getByRole('button', { name: 'MCP', exact: true }).click();
+  await page.getByRole('switch', { name: 'Разрешить Test MCP', exact: true }).uncheck();
+  await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
+  assert.ok((await page.evaluate(() => window.computer.state())).settings.mcps.filter((m) => m.name === 'Test MCP').every((m) => !m.enabled));
+  await page.getByRole('switch', { name: 'Разрешить Test MCP', exact: true }).check();
+  await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
+  await waitFor(() => page.evaluate(() => window.computer.state()), (s) => s.manifest.mcps.find((m) => m.name === 'Test MCP')?.tools.length === 2, 'merged group re-enable');
+  assert.ok((await page.evaluate(() => window.computer.state())).settings.mcps.filter((m) => m.name === 'Test MCP').every((m) => m.enabled));
   await closeCleanly();
   const saved = JSON.parse(await fs.readFile(path.join(profile, 'settings.json'), 'utf8'));
   assert.equal(saved.appearance.theme, 'dark'); assert.equal(saved.appearance.compact, true); assert.equal(saved.commands, true); assert.equal(saved.id, initial.id);

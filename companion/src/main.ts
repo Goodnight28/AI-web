@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 import { ComputerPeer, PROTOCOL_VERSION, MAX_FRAME_BYTES, type ComputerManifest, type Operation } from '../../server/src/computer/protocol.ts';
 import { LocalComputer } from '../../server/src/computer/local.ts';
 import { LocalMcps, discoverMcps } from '../../server/src/computer/mcp.ts';
+import { groupMcps, groupAliases } from '../../server/src/computer/mcp-config.ts';
 import { readAppearance, type Settings, type Section, type Snapshot } from './types.ts';
 import { createDesktop } from './desktop.ts';
 import { DESKTOP_MCP_ID, withDesktop } from './desktop-config.ts';
@@ -168,8 +169,10 @@ async function refreshManifest() {
     const root = settings.roots[0];
     const diagnostic = { id: 'diagnostics', computerId: config.id, rootId: root?.id ?? '', cwd: root?.path ?? os.homedir(), mcpIds: [] };
     const items = [];
-    for (const item of settings.mcps) {
-      items.push(item.enabled ? await mcps.check(item, diagnostic) : { id: item.id, name: item.name, source: item.source, enabled: false, tools: [] });
+    for (const group of groupMcps(settings.mcps)) {
+      const item = group.config;
+      const status = item.enabled ? await mcps.check(item, diagnostic) : { id: item.id, name: item.name, source: item.source, enabled: false, tools: [] };
+      items.push({ ...status, source: group.sources.join(' · '), aliases: groupAliases(group) });
     }
     if (config !== settings) return;
     manifest = { id: settings.id, name: settings.name, platform: 'macos', roots: settings.roots, commands: settings.commands, mcps: items };

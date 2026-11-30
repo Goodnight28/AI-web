@@ -2,7 +2,17 @@ export const PROTOCOL_VERSION = 1;
 export const MAX_FRAME_BYTES = 24 * 1024 * 1024;
 
 export interface ComputerRoot { id: string; name: string; path: string }
-export interface ComputerMcp { id: string; name: string; source: string; enabled: boolean; error?: string; tools: ComputerTool[] }
+export interface ComputerMcp { id: string; name: string; source: string; enabled: boolean; error?: string; tools: ComputerTool[]; aliases?: string[] }
+export const mcpIds = (mcp: ComputerMcp): string[] => [mcp.id, ...(mcp.aliases ?? [])];
+export function selectedMcps(manifest: ComputerManifest, target: ComputerTarget): ComputerMcp[] {
+  return manifest.mcps.filter((mcp) => mcp.enabled && !mcp.error && mcpIds(mcp).some((id) => target.mcpIds.includes(id)));
+}
+export function resolveMcpTool(manifest: ComputerManifest, binding: ComputerBinding, name: string) {
+  for (const mcp of selectedMcps(manifest, binding)) {
+    const tool = mcp.tools.find((tool) => mcpIds(mcp).some((id) => mcpToolName(id, tool.name) === name));
+    if (tool) return { mcp, tool };
+  }
+}
 export interface ComputerTool {
   name: string;
   description?: string;
@@ -146,7 +156,7 @@ export function mcpToolName(serverId: string, toolName: string) {
   return 'mcp_' + raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 34) + '_' + (hash >>> 0).toString(16);
 }
 export function toolsFor(manifest: ComputerManifest, binding: ComputerBinding): ComputerTool[] {
-  const mcps = manifest.mcps.filter((mcp) => mcp.enabled && !mcp.error && binding.mcpIds.includes(mcp.id));
+  const mcps = selectedMcps(manifest, binding);
   return [...FILE_TOOLS, ...(manifest.commands ? COMMAND_TOOLS : []), ...mcps.flatMap((mcp) => mcp.tools.map((item) => ({
     ...item, name: mcpToolName(mcp.id, item.name), description: '[' + mcp.name + '] ' + (item.description || item.name),
   })))];
