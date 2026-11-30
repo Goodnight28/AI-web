@@ -11,7 +11,7 @@ const { _electron } = await import(pathToFileURL(playwright).href);
 const project = path.resolve(import.meta.dirname, '..');
 const profile = await fs.mkdtemp('/tmp/aiwc-native-');
 const root = path.join(profile, 'project'); await fs.mkdir(root);
-const initial = { id: randomUUID(), name: 'Тестовый Mac', host: '', sshUser: 'dev', cliPath: '~/.local/bin/claude-web', roots: [], commands: false, login: false, mcps: [], webUrl: '', autoCheckUpdates: false, appearance: { theme: 'light', compact: false, minimizeToMenu: true } };
+const initial = { id: randomUUID(), name: 'Тестовый Mac', host: '', sshUser: 'dev', cliPath: '~/.local/bin/claude-web', roots: [], commands: false, login: false, mcps: [], webUrl: '', autoCheckUpdates: false, appearance: { theme: 'light', compact: true, minimizeToMenu: true } };
 await fs.writeFile(path.join(profile, 'settings.json'), JSON.stringify(initial), { mode: 0o600 });
 const starts = path.join(profile, 'mcp-starts');
 const wrapper = path.join(profile, 'mcp-wrapper.mjs');
@@ -79,8 +79,6 @@ try {
   await page.screenshot({ path: '/tmp/connect-desktop-light.png' });
   await page.evaluate(() => window.computer.preferences({ theme: 'dark' }));
   await page.screenshot({ path: '/tmp/connect-desktop-dark.png' });
-  await page.evaluate(() => window.computer.preferences({ compact: true }));
-  await page.screenshot({ path: '/tmp/connect-desktop-compact.png' });
   await application.evaluate(({ app }) => app.dock.getMenu().getMenuItemById('desktop-stop').click());
   await waitFor(() => page.evaluate(() => window.computer.state()), (s) => !s.settings.mcps.find((m) => m.id === 'connect-desktop').enabled, 'local emergency stop');
   await page.evaluate((settings) => window.computer.save(settings), staleControlSnapshot);
@@ -96,7 +94,7 @@ try {
     return { rejected, valid: ['screen', 'accessibility', 'postEvents'].every((key) => typeof status[key] === 'boolean') };
   });
   assert.deepEqual(nativeValidation, { rejected: true, valid: true });
-  await page.evaluate(() => window.computer.preferences({ theme: 'light', compact: false }));
+  await page.evaluate(() => window.computer.preferences({ theme: 'light' }));
   await page.getByRole('button', { name: 'Подключение', exact: true }).click();
   await page.getByRole('switch', { name: 'Разрешить команды', exact: true }).check();
   await page.getByRole('button', { name: 'Настройки', exact: true }).click();
@@ -104,18 +102,33 @@ try {
   await waitFor(native, (s) => s.theme === 'dark', 'native dark chrome');
   assert.equal(await page.locator('html').getAttribute('data-theme'), 'dark');
   await page.screenshot({ path: '/tmp/connect-app-dark-settings.png' });
-  await page.getByRole('switch', { name: 'Компактный вид', exact: true }).check();
-  await waitFor(native, (s) => s.bounds.width === 560, 'compact native window');
-  await page.waitForFunction(() => document.documentElement.dataset.view === 'compact');
-  await page.getByRole('switch', { name: 'Компактный вид', exact: true }).uncheck();
-  await waitFor(native, (s) => s.bounds.width === originalBounds.width, 'restore native window size');
-  assert.equal((await native()).bounds.x, originalBounds.x);
-  await page.getByRole('switch', { name: 'Компактный вид', exact: true }).check();
+  assert.equal(await page.getByRole('switch', { name: 'Компактный вид', exact: true }).count(), 0);
+  assert.equal('compact' in (await page.evaluate(() => window.computer.state())).settings.appearance, false, 'legacy compact preference must be migrated away');
+  assert.deepEqual((await native()).bounds, originalBounds, 'opening settings and changing theme must preserve geometry');
+  await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].setBounds({ width: 1040, height: 740 }));
+  const customBounds = (await native()).bounds;
+  for (let cycle = 0; cycle < 5; cycle++) {
+    for (const name of ['Чаты', 'Этот Mac', 'Настройки']) {
+      await page.getByRole('button', { name, exact: true }).click();
+      assert.deepEqual((await native()).bounds, customBounds, 'switching ' + name + ' must preserve x/y/width/height');
+    }
+  }
+  await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].maximize());
+  await waitFor(() => application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isMaximized()), value => value, 'maximized native window');
+  const maximizedBounds = (await native()).bounds;
+  for (const name of ['Чаты', 'Этот Mac', 'Настройки']) {
+    await page.getByRole('button', { name, exact: true }).click();
+    assert.deepEqual((await native()).bounds, maximizedBounds, 'maximized window must not move or shrink');
+    assert.equal(await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isMaximized()), true);
+  }
+  await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].unmaximize());
+  await waitFor(() => application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].isMaximized()), value => !value, 'restored native window');
+  await page.getByRole('button', { name: 'Этот Mac', exact: true }).click();
   await page.getByRole('button', { name: 'Подключение', exact: true }).click();
   assert.equal(await page.getByRole('switch', { name: 'Разрешить команды', exact: true }).isChecked(), true, 'appearance must preserve unsaved access changes');
   await page.getByRole('button', { name: 'Сохранить', exact: true }).click();
-  await page.screenshot({ path: '/tmp/connect-app-compact.png' });
-  assert.equal((await fs.readFile(starts, 'utf8')).trim().split('\n').length, 2, 'theme/view/access saving must not restart unchanged MCPs');
+  await page.screenshot({ path: '/tmp/connect-app-unified.png' });
+  assert.equal((await fs.readFile(starts, 'utf8')).trim().split('\n').length, 2, 'theme/access saving must not restart unchanged MCPs');
   // AppKit can still be using the previous Dock menu during state persistence.
   // Exercise snapshot updates and GC before the native hide/restore sequence.
   for (let i = 0; i < 12; i++) {
@@ -161,14 +174,14 @@ try {
   assert.ok((await page.evaluate(() => window.computer.state())).settings.mcps.filter((m) => m.name === 'Test MCP').every((m) => m.enabled));
   await closeCleanly();
   const saved = JSON.parse(await fs.readFile(path.join(profile, 'settings.json'), 'utf8'));
-  assert.equal(saved.appearance.theme, 'dark'); assert.equal(saved.appearance.compact, true); assert.equal(saved.commands, true); assert.equal(saved.id, initial.id);
+  assert.equal(saved.appearance.theme, 'dark'); assert.equal('compact' in saved.appearance, false); assert.equal(saved.commands, true); assert.equal(saved.id, initial.id);
   application = await launch();
   const relaunched = await application.firstWindow(); relaunched.setDefaultTimeout(8000);
   await relaunched.getByRole('button', { name: 'Этот Mac', exact: true }).click();
   await relaunched.getByRole('heading', { name: 'Доступ приостановлен', exact: true }).waitFor().catch(async () => { await relaunched.getByRole('heading', { name: 'Подключите этот Mac', exact: true }).waitFor(); });
   assert.equal(await relaunched.locator('html').getAttribute('data-theme'), 'dark');
-  assert.equal(await relaunched.locator('html').getAttribute('data-view'), 'compact');
-  assert.equal(await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getSize()[0]), 560);
+  assert.equal(await relaunched.locator('html').getAttribute('data-view'), null);
+  assert.equal(await application.evaluate(({ BrowserWindow }) => BrowserWindow.getAllWindows()[0].getSize()[0]), 1200);
   await closeCleanly();
-  console.log('Passed: live folders/MCP, dirty edits, light/dark native chrome, compact sizing, menu-bar/Dock minimize, close/restore, persistent native menus under GC, clean native exits, persistence and Retina tray assets.');
+  console.log('Passed: live folders/MCP, dirty edits, light/dark native chrome, stable native geometry across sections and legacy compact migration, menu-bar/Dock minimize, close/restore, persistent native menus under GC, clean native exits, persistence and Retina tray assets.');
 } finally { await application?.close(); await fs.rm(profile, { recursive: true, force: true }); }

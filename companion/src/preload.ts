@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 contextBridge.exposeInMainWorld('computer', {
-  initialAppearance: { theme: process.argv.includes('--connect-theme=dark') ? 'dark' : 'light', compact: process.argv.includes('--connect-compact=true') },
+  initialAppearance: { theme: process.argv.includes('--connect-theme=dark') ? 'dark' : 'light' },
   state: () => ipcRenderer.invoke('computer:state'),
   profiles: () => ipcRenderer.invoke('computer:profiles'),
   save: (value: unknown) => ipcRenderer.invoke('computer:save', value),
