@@ -31,3 +31,5 @@ web/public/downloads/
 
 # Public release verification key (private signing key stays outside the repository).
 !companion/assets/update-public.pem
+companion/src-tauri/target/
+companion/src-tauri/gen/
