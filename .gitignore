@@ -22,3 +22,9 @@ npm-debug.log*
 .idea/
 .DS_Store
 *.swp
+
+# Connect build outputs
+companion/dist/
+companion/release/
+companion/release-next/
+web/public/downloads/

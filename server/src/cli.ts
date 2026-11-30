@@ -19,6 +19,7 @@ import { tgCall } from './telegram.ts';
 import type { AuthFile } from './auth.ts';
 import { scheduleCli } from './schedule-cli.ts';
 import { browserCli } from './browser-cli.ts';
+import { computerCli } from './computer/cli.ts';
 
 // Made on the first question: `schedule` reads its prompt from stdin.
 let rlInstance: readline.Interface | null = null;
@@ -240,6 +241,9 @@ async function main() {
     }
     case 'schedule':
       await scheduleCli(process.argv.slice(3));
+      break;
+    case 'computer':
+      await computerCli(process.argv.slice(3));
       break;
     case 'browser':
       await browserCli(process.argv.slice(3));

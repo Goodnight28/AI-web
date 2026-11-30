@@ -1,0 +1,13 @@
+import path from 'node:path';
+
+export function computerMcpConfig(bindingId: string) {
+  return { command: process.execPath, args: [path.resolve(import.meta.dirname, '../cli.ts'), 'computer', 'mcp', bindingId] };
+}
+export function claudeComputerOptions(bindingId: string | undefined) {
+  return bindingId ? { mcpServers: { computer: computerMcpConfig(bindingId) } } : {};
+}
+export function withComputerConfig(bindingId: string | undefined, config: Record<string, any> | undefined) {
+  if (!bindingId) return config;
+  const instructions = 'This chat is connected to one or more user computers through the computer MCP server. Call list_computers before choosing where to execute commands or read/save files. It returns current command and file defaults, names, IDs, project directories and availability. Respect the computer named by the user; otherwise use the corresponding current default. Always pass its explicit computerId to file/command tools. Never fall back to another computer if the requested one is offline. For MCP tools on computers added during the chat, use list_mcp_tools and call_mcp. Use that server for project file operations, searching, shell commands, and its forwarded MCP tools. The native working directory belongs to the AI-web service on the VPS and is not the project. Use list_directory to inspect the selected project. Native server tools are for attachments and internal service tasks only.';
+  return { ...config, 'mcp_servers.computer': computerMcpConfig(bindingId), developer_instructions: [config?.developer_instructions, instructions].filter(Boolean).join('\n\n') };
+}
