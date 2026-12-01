@@ -9,6 +9,7 @@ import { IconClaude, IconOpenAI, IconLogout, IconMenu, IconMoon, IconSun, IconCh
 import { LoginBrowser, type LoginProvider } from './LoginBrowser';
 import { GeminiAccount } from './GeminiAccount';
 import { GitHubAccount } from './GitHubAccount';
+import { TelegramSettings } from './TelegramSettings';
 import { ProviderInstallButton } from './ProviderInstallButton';
 interface WebSession { id: string; ip: string; device: string; createdAt: number; lastSeenAt: number; current: boolean }
 interface Account { installed: boolean; loggedIn: boolean; plan?: string }
@@ -119,6 +120,7 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
         })}<GeminiAccount /><GitHubAccount /></div>
         {browserReason && <p className="footnote settings-browser-note">{browserReason}</p>}
       </section>
+      <TelegramSettings />
       {!desktopMode().desktop && <section className="settings-section" aria-labelledby="settings-appearance"><h3 id="settings-appearance">Оформление</h3><div className="settings-themes" role="group" aria-label="Тема оформления">{(['system', 'light', 'dark'] as const).map((t) => <button key={t} className={`settings-theme ${theme === t ? 'selected' : ''}`} aria-pressed={theme === t} onClick={() => { setTheme(t); applyTheme(t); }}><span className={`settings-theme-preview preview-${t}`} aria-hidden="true"><span className="theme-window"><span className="theme-dots"><i /><i /><i /></span><span className="theme-sidebar"><i /><i /><i /></span><span className="theme-content"><i /><i /><i /></span></span></span><span className="settings-theme-label">{t === 'system' ? 'Системная' : t === 'light' ? <><IconSun size={14} /> Светлая</> : <><IconMoon size={14} /> Тёмная</>}</span>{theme === t && <span className="settings-theme-check" aria-hidden="true">✓</span>}</button>)}</div></section>}
       <section className="settings-section" aria-labelledby="settings-devices"><h3 id="settings-devices">Устройства</h3><details className="settings-devices card"><summary><span className="settings-device-mark"><DevicesIcon /></span><span className="settings-device-heading"><strong>Активные устройства</strong><span>{sessionError ? 'Не удалось загрузить' : others ? `Это устройство и ещё ${others}` : 'Это устройство'}</span></span><IconChevron size={20} /></summary>
         {sessionError && <p className="settings-account-error">{sessionError}<button className="link-btn" onClick={() => void loadSessions()}>Повторить</button></p>}

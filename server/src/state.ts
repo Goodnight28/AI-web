@@ -90,7 +90,7 @@ export interface AppState {
   /** the user's sidebar order: groups by working directory ('' = no folder), chat ids per group. Anything missing goes on top. */
   sidebarOrder?: SidebarOrder;
   /** Telegram chat bot (`bot` = its id): topic per chat, when writing was unlocked with a 2FA code, polling offset */
-  chatBot: { bot: string; topics: Record<string, number>; unlockedAt: number; offset: number };
+  chatBot: { bot: string; pairing?: string; topics: Record<string, number>; unlockedAt: number; offset: number };
   schedules: ScheduledTask[];
   /** chats run by a non-Claude engine, by chat id; absent = Claude */
   engines: Record<string, Engine>;

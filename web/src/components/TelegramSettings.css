@@ -1,0 +1,22 @@
+.telegram-cards { display: grid; gap: 10px; }
+.telegram-card { min-width: 0; }
+.telegram-row { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; }
+.telegram-row .settings-account-main { flex: 1 1 220px; }
+.telegram-card h4 { margin: 0; font-size: 15px; font-weight: 650; }
+.telegram-card .settings-account-state { overflow-wrap: anywhere; }
+.telegram-card .btn { min-height: 40px; justify-content: center; }
+.telegram-detail { display: grid; gap: 12px; justify-items: start; border-top: 1px solid var(--border); margin-top: 16px; padding-top: 16px; }
+.telegram-detail p, .telegram-card .settings-account-error { margin: 0; }
+.telegram-detail p { color: var(--text-2); overflow-wrap: anywhere; font-size: 13px; }
+.telegram-detail a { color: var(--accent); }
+.telegram-detail label { display: grid; gap: 4px; max-width: 100%; font-size: 13px; font-weight: 500; }
+.telegram-detail input { min-width: 0; width: min(100%, 30em); }
+.telegram-detail label:has(input[name=token]) { width: 100%; }
+.telegram-detail .telegram-totp { width: 9em; font-family: var(--mono); }
+.telegram-card .settings-account-error { padding-top: 10px; }
+.telegram-code-row, .telegram-wait { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.telegram-code { user-select: all; border-radius: 6px; background: var(--surface-2); padding: 4px 12px; font-size: 18px; letter-spacing: .06em; overflow-wrap: anywhere; }
+@media (max-width: 720px) {
+  .telegram-card .btn { min-height: 44px; }
+  .telegram-detail input { font-size: 16px; }
+}
