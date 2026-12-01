@@ -32,14 +32,17 @@ struct State {
     snapshot: Mutex<Value>,
     site: Mutex<String>,
     chat_label: Mutex<Option<String>>,
+    settings_label: Mutex<Option<String>>,
     profile: PathBuf,
     isolated: bool,
     visible: AtomicBool,
+    settings_visible: AtomicBool,
     minimize_to_menu: AtomicBool,
     quitting: AtomicBool,
     revision: AtomicU64,
     chat_sequence: AtomicU64,
     load_sequence: AtomicU64,
+    settings_load_sequence: AtomicU64,
     toggle: Mutex<Option<MenuItem<tauri::Wry>>>,
     status: Mutex<Option<MenuItem<tauri::Wry>>>,
     stop: Mutex<Option<MenuItem<tauri::Wry>>>,
@@ -113,15 +116,40 @@ fn chat(app: &AppHandle) -> Option<Webview> {
         .as_ref()
         .and_then(|s| app.get_webview(s))
 }
+fn account_settings(app: &AppHandle) -> Option<Webview> {
+    app.state::<State>()
+        .settings_label
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|label| app.get_webview(label))
+}
+fn remote_theme(app: &AppHandle) -> String {
+    let value = app.state::<State>().snapshot.lock().unwrap()["resolvedTheme"]
+        .as_str()
+        .map(str::to_owned);
+    value.unwrap_or_else(|| {
+        if app.get_window("main").and_then(|w| w.theme().ok()) == Some(Theme::Dark) {
+            "dark".into()
+        } else {
+            "light".into()
+        }
+    })
+}
 fn resize(app: &AppHandle) {
-    if let (Some(w), Some(v)) = (app.get_window("main"), chat(app)) {
+    if let Some(w) = app.get_window("main") {
         if let Ok(size) = w.inner_size() {
             let factor = w.scale_factor().unwrap_or(1.);
             let logical: LogicalSize<f64> = size.to_logical(factor);
-            let _ = v.set_bounds(tauri::Rect {
-                position: LogicalPosition::new(0., 92.).into(),
-                size: LogicalSize::new(logical.width, (logical.height - 92.).max(0.)).into(),
-            });
+            for (view, top) in [(chat(app), 92.), (account_settings(app), 148.)] {
+                if let Some(view) = view {
+                    let _ = view.set_bounds(tauri::Rect {
+                        position: LogicalPosition::new(0., top).into(),
+                        size: LogicalSize::new(logical.width, (logical.height - top).max(0.))
+                            .into(),
+                    });
+                }
+            }
         }
     }
 }
@@ -192,6 +220,42 @@ fn host_main(app: &AppHandle, method: &str, value: Value) -> Result<Value, Strin
             if let Some(w) = app.get_window("main") {
                 w.set_theme(theme).map_err(|e| e.to_string())?;
             }
+            let resolved = value["resolvedTheme"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| remote_theme(app));
+            let script = format!("window.__AI_WEB_DESKTOP_THEME__={};window.dispatchEvent(new Event('ai-web-native-theme'));", json!(resolved));
+            for view in [chat(app), account_settings(app)].into_iter().flatten() {
+                let _ = view.eval(&script);
+            }
+            Ok(Value::Null)
+        }
+        "settings-open" => {
+            if value["site"].as_str() != Some(state.site.lock().unwrap().as_str()) {
+                return Err("Недопустимый сайт настроек".into());
+            }
+            let mut request = value;
+            request["settings"] = json!(true);
+            open_chat(app, request)?;
+            Ok(Value::Null)
+        }
+        "settings-visible" => {
+            let visible = value == true;
+            state.settings_visible.store(visible, Ordering::SeqCst);
+            if let Some(view) = account_settings(app) {
+                if visible { view.show() } else { view.hide() }.map_err(|e| e.to_string())?;
+                if visible {
+                    let _ = view.set_focus();
+                }
+            }
+            Ok(Value::Null)
+        }
+        "settings-close" => {
+            if let Some(view) = account_settings(app) {
+                view.close().map_err(|e| e.to_string())?;
+            }
+            *state.settings_label.lock().unwrap() = None;
+            state.settings_visible.store(false, Ordering::SeqCst);
             Ok(Value::Null)
         }
         "chat-open" => {
@@ -214,6 +278,11 @@ fn host_main(app: &AppHandle, method: &str, value: Value) -> Result<Value, Strin
                 v.close().map_err(|e| e.to_string())?;
             }
             *state.chat_label.lock().unwrap() = None;
+            if let Some(view) = account_settings(app) {
+                view.close().map_err(|e| e.to_string())?;
+            }
+            *state.settings_label.lock().unwrap() = None;
+            state.settings_visible.store(false, Ordering::SeqCst);
             state.site.lock().unwrap().clear();
             Ok(Value::Null)
         }
@@ -363,23 +432,40 @@ fn worker_event(app: &AppHandle, event: &str, value: Value) {
     });
 }
 fn loading_timeout(app: &AppHandle, label: &str) {
-    let generation = app
-        .state::<State>()
-        .load_sequence
-        .fetch_add(1, Ordering::SeqCst)
-        + 1;
+    let settings = label.starts_with("settings-");
+    let state = app.state::<State>();
+    let counter = if settings {
+        &state.settings_load_sequence
+    } else {
+        &state.load_sequence
+    };
+    let generation = counter.fetch_add(1, Ordering::SeqCst) + 1;
     let own = app.clone();
     let label = label.to_owned();
     let site = app.state::<State>().site.lock().unwrap().clone();
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(Duration::from_secs(30)).await;
         let state = own.state::<State>();
-        if state.load_sequence.load(Ordering::SeqCst) == generation
-            && state.chat_label.lock().unwrap().as_ref() == Some(&label)
+        let counter = if settings {
+            &state.settings_load_sequence
+        } else {
+            &state.load_sequence
+        };
+        let current = if settings {
+            &state.settings_label
+        } else {
+            &state.chat_label
+        };
+        if counter.load(Ordering::SeqCst) == generation
+            && current.lock().unwrap().as_ref() == Some(&label)
         {
             tell(
                 &own,
-                "native:chat",
+                if settings {
+                    "native:settings"
+                } else {
+                    "native:chat"
+                },
                 json!({"state":"error","url":site,"error":"Не удалось открыть сайт AI-web. Проверьте сеть, адрес и сертификат сервера."}),
             );
         }
@@ -387,6 +473,12 @@ fn loading_timeout(app: &AppHandle, label: &str) {
 }
 fn open_chat(app: &AppHandle, value: Value) -> Result<(), String> {
     let state = app.state::<State>();
+    let settings = value["settings"] == true;
+    let channel = if settings {
+        "native:settings"
+    } else {
+        "native:chat"
+    };
     let site = value["site"].as_str().ok_or("Не задан сайт")?.to_owned();
     policy::site(&site)?;
     let url = url::Url::parse(value["url"].as_str().ok_or("Не задан адрес")?)
@@ -394,25 +486,37 @@ fn open_chat(app: &AppHandle, value: Value) -> Result<(), String> {
     if !policy::same_site(&url, &site) {
         return Err("Недопустимый сайт".into());
     }
-    if let Some(v) = chat(app) {
+    if let Some(v) = if settings {
+        account_settings(app)
+    } else {
+        chat(app)
+    } {
         v.close().map_err(|e| e.to_string())?;
     }
-    *state.site.lock().unwrap() = site.clone();
-    state
-        .revision
-        .store(value["revision"].as_u64().unwrap_or(0), Ordering::SeqCst);
+    if !settings {
+        *state.site.lock().unwrap() = site.clone();
+        state
+            .revision
+            .store(value["revision"].as_u64().unwrap_or(0), Ordering::SeqCst);
+    }
     let n = state.chat_sequence.fetch_add(1, Ordering::SeqCst);
-    let label = format!("chat-{n}");
-    *state.chat_label.lock().unwrap() = Some(label.clone());
+    let label = format!("{}-{n}", if settings { "settings" } else { "chat" });
+    *(if settings {
+        &state.settings_label
+    } else {
+        &state.chat_label
+    })
+    .lock()
+    .unwrap() = Some(label.clone());
     let own = app.clone();
     let origin = site.clone();
     let navigation = move |url: &url::Url| {
+        if let Some(page) = policy::settings_link(url) {
+            tell(&own, "native:settings-open", json!(page));
+            return false;
+        }
         if policy::login_link(url, &origin) {
-            tell(
-                &own,
-                "native:chat",
-                json!({"login":true,"url":url.as_str()}),
-            );
+            tell(&own, channel, json!({"login":true,"url":url.as_str()}));
             return false;
         }
         if policy::same_site(url, &origin) {
@@ -427,14 +531,16 @@ fn open_chat(app: &AppHandle, value: Value) -> Result<(), String> {
     let own = app.clone();
     let origin = site.clone();
     let popup = move |url: url::Url, _features| {
-        if policy::login_link(&url, &origin) {
-            tell(
-                &own,
-                "native:chat",
-                json!({"login":true,"url":url.as_str()}),
-            );
+        if let Some(page) = policy::settings_link(&url) {
+            tell(&own, "native:settings-open", json!(page));
+        } else if policy::login_link(&url, &origin) {
+            tell(&own, channel, json!({"login":true,"url":url.as_str()}));
         } else if policy::same_site(&url, &origin) {
-            if let Some(v) = chat(&own) {
+            if let Some(v) = if settings {
+                account_settings(&own)
+            } else {
+                chat(&own)
+            } {
                 let _ = v.navigate(url);
             }
         } else if url.scheme() == "https" || url.scheme() == "http" {
@@ -446,7 +552,13 @@ fn open_chat(app: &AppHandle, value: Value) -> Result<(), String> {
     let origin = site.clone();
     let current = label.clone();
     let loaded = move |view: Webview, payload: tauri::webview::PageLoadPayload<'_>| {
-        if own.state::<State>().chat_label.lock().unwrap().as_ref() != Some(&current)
+        let state = own.state::<State>();
+        let label = if settings {
+            &state.settings_label
+        } else {
+            &state.chat_label
+        };
+        if label.lock().unwrap().as_ref() != Some(&current)
             || !policy::same_site(payload.url(), &origin)
         {
             return;
@@ -454,9 +566,12 @@ fn open_chat(app: &AppHandle, value: Value) -> Result<(), String> {
         if matches!(payload.event(), PageLoadEvent::Started) {
             loading_timeout(&own, &current);
         } else {
-            own.state::<State>()
-                .load_sequence
-                .fetch_add(1, Ordering::SeqCst);
+            (if settings {
+                &state.settings_load_sequence
+            } else {
+                &state.load_sequence
+            })
+            .fetch_add(1, Ordering::SeqCst);
         }
         let phase = match payload.event() {
             PageLoadEvent::Started => "loading",
@@ -467,7 +582,7 @@ fn open_chat(app: &AppHandle, value: Value) -> Result<(), String> {
         }
         tell(
             &own,
-            "native:chat",
+            channel,
             json!({"state":phase,"url":payload.url().as_str()}),
         );
     };
@@ -506,9 +621,26 @@ fn open_chat(app: &AppHandle, value: Value) -> Result<(), String> {
     let hash = Sha256::digest(format!("{}\0{}", state.profile.display(), site).as_bytes());
     let mut store = [0; 16];
     store.copy_from_slice(&hash[..16]);
-    let builder=WebviewBuilder::new(&label,WebviewUrl::External(url)).data_store_identifier(store)
-        .disable_drag_drop_handler().on_navigation(navigation).on_new_window(popup).on_page_load(loaded).on_download(download).on_permission_request(permission)
-  .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15 AIWebDesktop/1").devtools(cfg!(debug_assertions));
+    let agent = if settings {
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15 AIWebDesktop/2 AIWebSettings/1"
+    } else {
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15 AIWebDesktop/2"
+    };
+    let theme = format!(
+        "window.__AI_WEB_DESKTOP_THEME__={};",
+        json!(remote_theme(app))
+    );
+    let builder = WebviewBuilder::new(&label, WebviewUrl::External(url))
+        .data_store_identifier(store)
+        .disable_drag_drop_handler()
+        .on_navigation(navigation)
+        .on_new_window(popup)
+        .on_page_load(loaded)
+        .on_download(download)
+        .on_permission_request(permission)
+        .user_agent(agent)
+        .initialization_script(theme)
+        .devtools(cfg!(debug_assertions));
     let builder = if state.isolated {
         builder.incognito(true)
     } else {
@@ -520,11 +652,12 @@ fn open_chat(app: &AppHandle, value: Value) -> Result<(), String> {
         .map_err(|e| e.to_string())?
         .to_logical::<f64>(w.scale_factor().unwrap_or(1.));
     loading_timeout(app, &label);
+    let top = if settings { 148. } else { 92. };
     let view = w
         .add_child(
             builder,
-            LogicalPosition::new(0., 92.),
-            LogicalSize::new(size.width, (size.height - 92.).max(0.)),
+            LogicalPosition::new(0., top),
+            LogicalSize::new(size.width, (size.height - top).max(0.)),
         )
         .map_err(|e| e.to_string())?;
     view.hide().map_err(|e| e.to_string())?;
@@ -686,14 +819,17 @@ fn main() {
             snapshot: Mutex::new(Value::Null),
             site: Mutex::new(String::new()),
             chat_label: Mutex::new(None),
+            settings_label: Mutex::new(None),
             profile: profile.clone(),
             isolated,
             visible: AtomicBool::new(false),
+            settings_visible: AtomicBool::new(false),
             minimize_to_menu: AtomicBool::new(true),
             quitting: AtomicBool::new(false),
             revision: AtomicU64::new(0),
             chat_sequence: AtomicU64::new(1),
             load_sequence: AtomicU64::new(0),
+            settings_load_sequence: AtomicU64::new(0),
             toggle: Mutex::new(None),
             status: Mutex::new(None),
             stop: Mutex::new(None),

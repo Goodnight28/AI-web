@@ -1451,3 +1451,6 @@ dialog summary { cursor: pointer; }
 
 .preferences-layout { grid-template-columns:minmax(0,1fr); }
 .preferences-layout .side-nav { display:none; }
+.preferences-nav { height:56px; flex:none; display:flex; align-items:center; gap:4px; padding:0 28px; border-bottom:1px solid var(--line); background:var(--canvas); }
+.preferences-nav .button { border:0; background:transparent; color:var(--muted); box-shadow:none; }
+.preferences-nav .button.active { color:var(--ink); background:var(--hover); font-weight:600; }

@@ -35,6 +35,7 @@ window.computer = {
   desktopControl: (value) => request('desktop-control', value),
   desktopPermission: (value) => request('desktop-permission', value),
   workspace: (value) => request('workspace', value),
+  settingsPage: (value) => request('settings-page', value),
   site: (value) => request('site', value),
   chatReload: () => request('chat-reload'),
   browserLogin: (value) => request('browser-login', value),

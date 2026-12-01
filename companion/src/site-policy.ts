@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
 export const DEFAULT_SITE = 'https://2.56.206.232';
+export function settingsLink(value: string): 'app' | 'accounts' | undefined {
+  try { const url=new URL(value);if(url.protocol!=='aiweb:'||url.hostname!=='settings'||url.username||url.password||url.port||url.search||url.hash)return;return url.pathname==='/app'?'app':url.pathname==='/accounts'?'accounts':undefined; } catch { return; }
+}
 export function siteUrl(value: unknown): string {
   if (value === '') return '';
   if (typeof value !== 'string' || value.length > 2048) throw new Error('Укажите HTTPS-адрес AI-web');
