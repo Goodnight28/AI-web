@@ -1,4 +1,29 @@
 {
-  "compilerOptions": { "target": "ES2023", "module": "ESNext", "moduleResolution": "bundler", "strict": true, "jsx": "react-jsx", "noEmit": true, "allowImportingTsExtensions": true, "skipLibCheck": true, "lib": ["ES2023", "DOM"] },
-  "include": ["src", "ui"]
+  "compilerOptions": {
+    "target": "ES2023",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "strict": true,
+    "jsx": "react-jsx",
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "lib": [
+      "ES2023",
+      "DOM"
+    ],
+    "baseUrl": ".",
+    "paths": {
+      "smol-toml": [
+        "./node_modules/smol-toml"
+      ],
+      "@modelcontextprotocol/sdk/*": [
+        "./node_modules/@modelcontextprotocol/sdk/dist/esm/*"
+      ]
+    }
+  },
+  "include": [
+    "src",
+    "ui"
+  ]
 }

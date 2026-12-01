@@ -24,7 +24,7 @@ try {
   await fs.mkdir(staging);
   const stagedApp = path.join(staging, productName+'.app');
   await run('/usr/bin/ditto', [app, stagedApp]);
-  // Packaging changes Electron's resources. Seal the completed copy so macOS
+  // Seal the completed distributable copy so macOS
   // sees a valid local signature rather than a damaged upstream signature.
   // This is an ad-hoc signature, not Developer ID signing or notarization.
   await run('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', stagedApp]);

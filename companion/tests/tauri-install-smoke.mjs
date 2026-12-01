@@ -1,0 +1,31 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import {spawn,execFile} from 'node:child_process';
+import {promisify} from 'node:util';
+import {randomUUID} from 'node:crypto';
+import {INSTALL_SCRIPT} from '../src/update-core.ts';
+const run=promisify(execFile),previous=process.env.AI_WEB_PREVIOUS_APP;
+if(!previous)throw new Error('Set AI_WEB_PREVIOUS_APP to an owned 1.3.x app fixture');
+const stage=path.resolve(import.meta.dirname,'../release/AI-web-darwin-arm64/AI-web.app');
+const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'ai-web-tauri-install-'))),target=path.join(root,'AI-web.app'),backup=path.join(root,'.AI-web.app.previous'),profile=path.join(root,'profile');
+const executable=path.join(target,'Contents/MacOS/AI-web');let old;let replacementPid;
+const wait=async condition=>{for(let i=0;i<600;i++){if(await condition())return;await new Promise(r=>setTimeout(r,100));}throw new Error('Timed out');};
+const ownedStop=async pid=>{try{const {stdout}=await run('/bin/ps',['-p',String(pid),'-o','comm=']);if(stdout.trim()===executable)process.kill(pid,'SIGTERM');}catch{}};
+try{
+ await run('/usr/bin/ditto',[previous,target]);await fs.mkdir(path.join(profile,'updates'),{recursive:true});
+ await fs.writeFile(path.join(profile,'settings.json'),JSON.stringify({id:'tauri-fixture',name:'Fixture Mac',webUrl:'',autoCheckUpdates:false,roots:[],mcps:[],appearance:{theme:'light',compact:true}}));
+ old=spawn(executable,['-ApplePersistenceIgnoreState','YES'],{env:{...process.env,HOME:root,SHELL:'/bin/sh',AI_WEB_CONNECT_DATA_DIR:profile},stdio:'ignore'});
+ await wait(()=>fs.stat(path.join(profile,'desktop-shell')).then(()=>true,()=>false));
+ const token=randomUUID(),receipt=path.join(profile,'updates','installed-'+token),script=path.join(root,'install.sh');await fs.writeFile(script,INSTALL_SCRIPT,{mode:0o700});
+ const installer=run('/bin/sh',[script,String(old.pid),target,stage,backup,backup+'.older',receipt,token,profile,'AI-web'],{env:{...process.env,HOME:root,SHELL:'/bin/sh'},timeout:90000});
+ old.kill('SIGTERM');await installer;
+ const acknowledged=JSON.parse(await fs.readFile(receipt,'utf8'));replacementPid=acknowledged.pid;
+ assert.equal(acknowledged.version,'2.0.0');assert.equal(JSON.parse(await fs.readFile(path.join(profile,'settings.json'))).id,'tauri-fixture');
+ const info=async app=>(await run('/usr/bin/plutil',['-extract','CFBundleShortVersionString','raw',path.join(app,'Contents/Info.plist')])).stdout.trim();
+ assert.equal(await info(target),'2.0.0');assert.equal(await info(backup),'1.3.2');
+ await run('/usr/bin/codesign',['--verify','--deep','--strict',target]);
+ await ownedStop(replacementPid);
+ console.log('Actual Electron 1.3.2 → Tauri 2.0.0 install passed: previous host exit, native UI receipt, preserved ID, verified bundle and retained rollback app');
+}catch(error){console.error(await fs.readFile(path.join(profile,'updates/relaunch.log'),'utf8').catch(()=>''));throw error;}finally{if(old?.exitCode===null)old.kill('SIGKILL');if(replacementPid)await ownedStop(replacementPid);const {stdout:processes}=await run('/bin/ps',['-axo','pid=,comm=']);for(const line of processes.split('\n')){const m=/^\s*(\d+)\s+(.+)$/.exec(line);if(m&&m[2].startsWith(root+'/'))try{process.kill(Number(m[1]),'SIGTERM');}catch{}}await fs.rm(root,{recursive:true,force:true});}
