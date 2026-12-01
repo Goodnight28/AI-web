@@ -1,10 +1,11 @@
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { AuthService } from './auth.ts';
 import type { Config } from './config.ts';
 import type { PendingRequest, PermissionDecision, RunnerManager, RunnerState } from './runner.ts';
 import type { Engine } from './engine.ts';
 import { state } from './state.ts';
-import { tgCall, type TgButton } from './telegram.ts';
+import { BotConnection, type TgButton } from './telegram.ts';
 import { escapeTg, htmlToPlain, markdownToTelegram } from './tgformat.ts';
 
 /**
@@ -104,7 +105,40 @@ interface NewChat {
 
 export class ChatBot {
   private d: ChatBotDeps;
-  private polling = false;
+  private session: ChatBotSession;
+  private started = false;
+
+  constructor(d: ChatBotDeps) {
+    this.d = d;
+    this.session = new ChatBotSession(d);
+  }
+
+  get enabled() { return this.session.cfg.enabled; }
+
+  syncConfig() {
+    if (this.session.cfg.matches(this.d.getConfig().chatBot)) return;
+    this.session.stop();
+    this.session = new ChatBotSession(this.d);
+    if (this.started) this.session.start();
+  }
+
+  start() {
+    if (this.started) return;
+    this.started = true;
+    this.session.start();
+  }
+
+  onEvent(sessionId: string, event: Record<string, unknown>) { this.session.onEvent(sessionId, event); }
+  onRename(sessionId: string, title: string) { this.session.onRename(sessionId, title); }
+  onArchive(sessionId: string) { this.session.onArchive(sessionId); }
+}
+
+/** Everything queued, in flight, or persisted here belongs to exactly one bot and private chat. */
+class ChatBotSession {
+  private d: ChatBotDeps;
+  readonly cfg: BotConnection;
+  private data: typeof state.data.chatBot;
+  private timer?: NodeJS.Timeout;
   private queue: Promise<unknown> = Promise.resolve();
   private creating = new Map<string, Promise<number | undefined>>();
   /** topic names we set, to follow chat renames and AI titles */
@@ -125,21 +159,33 @@ export class ChatBot {
 
   constructor(d: ChatBotDeps) {
     this.d = d;
+    this.cfg = new BotConnection(d.getConfig().chatBot);
+    const bot = this.cfg.botToken.split(':')[0];
+    const pairing = this.cfg.enabled
+      ? createHash('sha256').update(this.cfg.botToken).update('\0').update(this.cfg.chatId).digest('hex')
+      : '';
+    const saved = state.data.chatBot;
+    if (saved.bot !== bot || (saved.pairing !== undefined && saved.pairing !== pairing)) {
+      state.data.chatBot = { bot, pairing, topics: {}, unlockedAt: 0, offset: 0 };
+      state.saveNow();
+    } else if (bot && saved.pairing === undefined) {
+      // Older versions keyed topics only by bot id. Adopt the currently configured recipient once.
+      saved.pairing = pairing;
+      state.saveNow();
+    }
+    this.data = state.data.chatBot;
   }
 
-  private get cfg() {
-    return this.d.getConfig().chatBot;
-  }
-
-  get enabled(): boolean {
-    return Boolean(this.cfg.botToken && this.cfg.chatId);
+  stop() {
+    this.cfg.close();
+    clearInterval(this.timer);
+    for (const album of this.albums.values()) clearTimeout(album.timer);
   }
 
   start() {
-    if (this.polling) return;
-    this.polling = true;
+    if (!this.cfg.enabled) return;
     void this.loop();
-    setInterval(() => this.tick(), 4500).unref();
+    this.timer = setInterval(() => this.tick(), 4500).unref();
   }
 
   // =====================================================================
@@ -147,23 +193,23 @@ export class ChatBot {
   // =====================================================================
 
   onEvent(sessionId: string, event: Record<string, unknown>) {
-    if (!this.enabled) return;
+    if (!this.cfg.enabled) return;
     if (event.type === 'runner') this.onRunnerState(sessionId, event.state as RunnerState);
     else if (event.type === 'turn_end') this.onTurnEnd(sessionId, event.result as RunnerState['lastResult'], event.text as string | undefined);
   }
 
   onRename(sessionId: string, title: string) {
-    if (this.enabled) void this.syncTopicName(sessionId, title);
+    if (this.cfg.enabled) void this.syncTopicName(sessionId, title);
   }
 
   /** An archived chat's topic goes away with its messages; if Claude writes there again, a new one opens. */
   onArchive(sessionId: string) {
-    if (!this.enabled) return;
+    if (!this.cfg.enabled) return;
     // queued: a topic still being created for an answer in flight is deleted too
     void this.enqueue(async () => {
-      const thread = state.data.chatBot.topics[sessionId];
+      const thread = this.data.topics[sessionId];
       if (!thread) return;
-      delete state.data.chatBot.topics[sessionId];
+      delete this.data.topics[sessionId];
       this.topicTitles.delete(sessionId);
       state.saveNow();
       await this.call('deleteForumTopic', { chat_id: this.cfg.chatId, message_thread_id: thread }).catch((err) =>
@@ -195,6 +241,7 @@ export class ChatBot {
   }
 
   private async afterTurn(id: string) {
+    if (!this.cfg.enabled) return;
     if (this.firstTurn.has(id)) {
       const topic = this.firstTurn.get(id);
       this.firstTurn.delete(id);
@@ -210,7 +257,7 @@ export class ChatBot {
   }
 
   private async syncTopicName(id: string, title: string) {
-    const thread = state.data.chatBot.topics[id];
+    const thread = this.data.topics[id];
     const name = title.trim().slice(0, 128);
     if (!thread || !name || this.topicTitles.get(id) === name) return;
     this.topicTitles.set(id, name);
@@ -218,9 +265,9 @@ export class ChatBot {
   }
 
   private tick() {
-    if (!this.enabled) return;
+    if (!this.cfg.enabled) return;
     for (const id of this.working) {
-      const thread = state.data.chatBot.topics[id];
+      const thread = this.data.topics[id];
       if (thread) void this.call('sendChatAction', { chat_id: this.cfg.chatId, message_thread_id: thread, action: 'typing' }).catch(() => {});
     }
     for (const [key, nc] of this.newChats) if (Date.now() - nc.at > 3600_000) this.newChats.delete(key);
@@ -308,6 +355,7 @@ export class ChatBot {
   }
 
   private async resolve(p: Prompt, d: PermissionDecision, outcome: string): Promise<boolean> {
+    if (!this.unlockedUntil()) return false;
     // set first: respond() emits the runner state, which closes the prompt right away
     p.outcome = outcome;
     const ok = (await this.d.runners().get(p.sessionId)?.respond(p.req.id, d)) ?? false;
@@ -347,38 +395,25 @@ export class ChatBot {
   // =====================================================================
 
   private async loop() {
-    let commandsFor = '';
-    while (this.polling) {
-      if (!this.enabled) {
-        await sleep(10_000);
-        continue;
-      }
-      const bot = this.cfg.botToken.split(':')[0];
-      const s = state.data.chatBot;
-      if (s.bot !== bot) {
-        // another bot: its update ids and topics have nothing to do with the old one
-        state.data.chatBot = { bot, topics: {}, unlockedAt: s.unlockedAt, offset: 0 };
-        state.saveNow();
-      }
-      if (commandsFor !== bot) {
-        commandsFor = bot;
-        void this.call('setMyCommands', { commands: COMMANDS }).catch(() => {});
-      }
+    void this.call('setMyCommands', { commands: COMMANDS }).catch(() => {});
+    while (this.cfg.enabled) {
       try {
         const updates: any[] = await this.call(
           'getUpdates',
-          { offset: state.data.chatBot.offset, timeout: 50, allowed_updates: ['message', 'callback_query'] },
+          { offset: this.data.offset, timeout: 50, allowed_updates: ['message', 'callback_query'] },
           65_000,
         );
         for (const u of updates) {
+          if (!this.cfg.enabled) return;
           // at most once: a crash mid-handler must not resend a message to Claude after a restart
-          state.data.chatBot.offset = u.update_id + 1;
+          this.data.offset = u.update_id + 1;
           state.saveNow();
           await this.handle(u).catch((err) => console.error('chatbot handler:', err));
         }
       } catch (err) {
+        if (this.cfg.signal.aborted) return;
         console.error('chatbot poll:', (err as Error).message);
-        await sleep(5000);
+        await delay(5000, undefined, { signal: this.cfg.signal }).catch(() => {});
       }
     }
   }
@@ -421,6 +456,7 @@ export class ChatBot {
   }
 
   private async onUserMessage(msgs: any[]) {
+    if (!this.cfg.enabled) return;
     const m = msgs[0];
     const thread: number | undefined = m.is_topic_message ? m.message_thread_id : undefined;
     const text = msgs
@@ -439,7 +475,7 @@ export class ChatBot {
     if (command === 'start' || command === 'help') return void this.say(thread, HELP);
     if (command === 'status') return void this.say(thread, this.statusText());
     if (command === 'lock') {
-      state.data.chatBot.unlockedAt = 0;
+      this.data.unlockedAt = 0;
       state.saveNow();
       return void this.say(thread, '🔒 Запись закрыта. Чтобы открыть снова, пришлите код 2FA.');
     }
@@ -462,6 +498,7 @@ export class ChatBot {
     }
     if (!text && !images.length) return void this.say(thread, 'Пока понимаю только текст и картинки.', replyTo);
     if (sessionId && text && !images.length && (await this.answerByText(sessionId, text))) return void this.react(m);
+    if (!this.unlockedUntil()) return;
     if (!sessionId) return this.askFolder(thread!, text, images);
     const r = await this.d.send(sessionId, text, images).catch((err) => (err as Error).message);
     if (r === 'ok') return void this.react(m);
@@ -535,7 +572,8 @@ export class ChatBot {
   // ---------- 2FA unlock ----------
 
   private unlockedUntil(): number {
-    const at = state.data.chatBot.unlockedAt;
+    if (!this.cfg.enabled) return 0;
+    const at = this.data.unlockedAt;
     if (!at || at <= this.d.auth.revokedBefore() || this.d.auth.getLock()) return 0;
     const until = at + UNLOCK_MS;
     return until > Date.now() ? until : 0;
@@ -544,6 +582,7 @@ export class ChatBot {
   private async unlock(m: any, thread: number | undefined, code: string) {
     // the code stays valid for up to a minute: don't leave it in the chat history
     await this.call('deleteMessage', { chat_id: this.cfg.chatId, message_id: m.message_id }).catch(() => {});
+    if (!this.cfg.enabled) return;
     if (this.d.auth.getLock()) {
       return void this.say(thread, 'Вход в Claude Web заблокирован. Разблокировать можно только на сервере: claude-web unlock');
     }
@@ -559,10 +598,11 @@ export class ChatBot {
       return void this.say(thread, r === 'reused' ? 'Этот код уже использован. Дождитесь следующего.' : 'Неверный код.');
     }
     this.codeFails = [];
-    state.data.chatBot.unlockedAt = now;
+    this.data.unlockedAt = now;
     state.saveNow();
     console.log('chatbot: writing unlocked for 12 hours');
     await this.say(thread, '🔓 Запись открыта на 12 часов. /lock — закрыть раньше.');
+    if (!this.cfg.enabled) return;
     this.d.alert(
       '🔓 <b>Чат-бот: запись открыта на 12 часов</b>\nЕсли это были не вы, нажмите кнопку: бот закроется, а все веб-сессии завершатся.',
       REVOKE_BUTTON,
@@ -612,8 +652,9 @@ export class ChatBot {
       nc.creating = false;
       return void answer(`Не получилось: ${(err as Error).message}`);
     }
+    if (!this.cfg.enabled) return;
     this.newChats.delete(key);
-    state.data.chatBot.topics[id] = nc.thread;
+    this.data.topics[id] = nc.thread;
     state.saveNow();
     this.firstTurn.set(id, this.topicNames.get(nc.thread));
     await answer('Чат создан');
@@ -623,7 +664,7 @@ export class ChatBot {
   // ---------- helpers ----------
 
   private sessionOf(thread: number): string | undefined {
-    for (const [id, t] of Object.entries(state.data.chatBot.topics)) if (t === thread) return id;
+    for (const [id, t] of Object.entries(this.data.topics)) if (t === thread) return id;
     return undefined;
   }
 
@@ -665,7 +706,8 @@ export class ChatBot {
       if (!fileId) continue;
       const f = await this.call('getFile', { file_id: fileId });
       if (!f?.file_path || f.file_size > 5_000_000) throw new Error('картинка больше 5 МБ');
-      const res = await fetch(`https://api.telegram.org/file/bot${this.cfg.botToken}/${f.file_path}`, { signal: AbortSignal.timeout(30_000) });
+      const signal = AbortSignal.any([this.cfg.signal, AbortSignal.timeout(30_000)]);
+      const res = await fetch(`https://api.telegram.org/file/bot${this.cfg.botToken}/${f.file_path}`, { signal });
       if (!res.ok) throw new Error(`Telegram не отдал файл (${res.status})`);
       out.push({ mediaType, data: Buffer.from(await res.arrayBuffer()).toString('base64') });
     }
@@ -677,19 +719,19 @@ export class ChatBot {
   private async call(method: string, body: Record<string, unknown>, timeoutMs?: number): Promise<any> {
     for (let attempt = 0; ; attempt++) {
       try {
-        return await tgCall(this.cfg.botToken, method, body, timeoutMs);
+        return await this.cfg.call(method, body, timeoutMs);
       } catch (err) {
         const wait = /retry after (\d+)/i.exec((err as Error).message);
         if (!wait || attempt >= 2) throw err;
-        await sleep((Number(wait[1]) + 1) * 1000);
+        await delay((Number(wait[1]) + 1) * 1000, undefined, { signal: this.cfg.signal });
       }
     }
   }
 
   /** Outgoing messages go one at a time, so a long answer arrives in order. */
   private enqueue<T>(fn: () => Promise<T>): Promise<T | undefined> {
-    const p = this.queue.then(fn).catch((err) => {
-      console.error('chatbot send:', (err as Error).message);
+    const p = this.queue.then(() => this.cfg.enabled ? fn() : undefined).catch((err) => {
+      if (!this.cfg.signal.aborted) console.error('chatbot send:', (err as Error).message);
       return undefined;
     });
     this.queue = p;
@@ -722,7 +764,7 @@ export class ChatBot {
 
   /** The chat's topic, created on first use; undefined when topics are unavailable. */
   private topic(id: string): Promise<number | undefined> {
-    const known = state.data.chatBot.topics[id];
+    const known = this.data.topics[id];
     if (known) return Promise.resolve(known);
     let p = this.creating.get(id);
     if (!p) {
@@ -730,12 +772,12 @@ export class ChatBot {
         const name = this.title(id).slice(0, 128);
         try {
           const r = await this.call('createForumTopic', { chat_id: this.cfg.chatId, name });
-          state.data.chatBot.topics[id] = r.message_thread_id;
+          this.data.topics[id] = r.message_thread_id;
           state.saveNow();
           this.topicTitles.set(id, name);
           return r.message_thread_id as number;
         } catch (err) {
-          console.error('chatbot: createForumTopic failed (are topics enabled in BotFather?):', (err as Error).message);
+          if (!this.cfg.signal.aborted) console.error('chatbot: createForumTopic failed (are topics enabled in BotFather?):', (err as Error).message);
           return undefined;
         } finally {
           this.creating.delete(id);
@@ -780,8 +822,8 @@ export class ChatBot {
       const msg = (err as Error).message;
       if (thread !== undefined && /thread not found/i.test(msg)) {
         // the topic was deleted in Telegram: open a new one
-        if (state.data.chatBot.topics[id] === thread) {
-          delete state.data.chatBot.topics[id];
+        if (this.data.topics[id] === thread) {
+          delete this.data.topics[id];
           state.saveNow();
         }
         return this.call('sendMessage', { ...body, message_thread_id: await this.topic(id) });
@@ -820,8 +862,4 @@ function fmtLeft(ms: number): string {
   const min = Math.max(1, Math.round(ms / 60_000));
   const h = Math.floor(min / 60);
   return h ? `${h} ч ${min % 60} мин` : `${min} мин`;
-}
-
-function sleep(ms: number) {
-  return new Promise((r) => setTimeout(r, ms));
 }
