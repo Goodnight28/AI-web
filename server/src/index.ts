@@ -47,10 +47,11 @@ import { buildListItems, diffItems, engineFor, type ListItem } from './sessionli
 import type { Engine } from './engine.ts';
 import type { AppServer } from './codex/appserver.ts';
 import { ChatBot, type SendResult } from './chatbot.ts';
-import { CLAUDE_DIR, CLAUDE_JSON, CODEX_HOME_DIR, CONTROL_SOCKET, DEFAULT_CONFIG, WEB_DIST, cachedFile, ensureDirs, loadConfig, type Config } from './config.ts';
+import { CLAUDE_DIR, CLAUDE_JSON, CODEX_HOME_DIR, CONTROL_SOCKET, DEFAULT_CONFIG, WEB_DIST, cachedFile, ensureDirs, loadConfig, saveTelegramBinding, type Config } from './config.ts';
 import { RunnerManager, probe, probeUsage, type PermissionDecision } from './runner.ts';
 import { state, type EffortLevel, type PermissionMode, type ScheduledTask, type SessionSettings, type SidebarOrder } from './state.ts';
 import { Telegram, escapeHtml } from './telegram.ts';
+import { telegramSettingsRoutes } from './telegram-settings.ts';
 import { TERMINAL_ID_RE, TerminalManager } from './terminals.ts';
 import { IndexCache, SessionCatalog, LIMITS, liveProcesses, type HistoryIndex } from './transcripts.ts';
 import { claudeDefaults, rateLimits, recordPlanUsage, recordRateLimitStatus } from './usage.ts';
@@ -74,7 +75,6 @@ import { registerVisualizationRoutes, visualizationConfig } from './visualizatio
 ensureDirs();
 let config: Config = loadConfig();
 const getConfig = () => config;
-setInterval(() => (config = loadConfig()), 10_000).unref();
 
 const telegram = new Telegram(getConfig, (a) => auth.telegramAction(a));
 const auth = new AuthService(getConfig, telegram);
@@ -141,6 +141,13 @@ const chatbot = new ChatBot({
   rename: renameChat,
   webUrl: (id) => (config.publicOrigins[0] ? `${config.publicOrigins[0]}/s/${id}` : undefined),
 });
+
+function applyConfig(next: Config) {
+  config = next;
+  telegram.syncConfig();
+  chatbot.syncConfig();
+}
+setInterval(() => applyConfig(loadConfig()), 10_000).unref();
 
 const EFFORTS: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 const MODES: PermissionMode[] = ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'auto', 'dontAsk'];
@@ -704,6 +711,9 @@ await app.register(fastifyWebsocket, { options: { maxPayload: 1024 * 1024 } });
 // ---------- auth ----------
 
 desktopAuthRoutes(app, auth);
+telegramSettingsRoutes(app, auth, loadConfig, (role, binding) => {
+  applyConfig(saveTelegramBinding(role === 'chat' ? 'chatBot' : 'telegram', binding));
+});
 
 app.get('/api/auth/status', async (req) => {
   const token = parseCookies(req.headers.cookie)[COOKIE_NAME];
