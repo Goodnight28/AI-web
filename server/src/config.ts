@@ -26,6 +26,12 @@ export const REVOKE_FILE = path.join(DATA_DIR, 'revoke-before');
 /** `claude-web schedule` talks to the running server here; the 0700 data dir keeps it to this user. */
 export const CONTROL_SOCKET = path.join(DATA_DIR, 'control.sock');
 
+export interface TelegramBinding {
+  botToken: string;
+  chatId: string;
+  username?: string;
+}
+
 export interface Config {
   host: string;
   port: number;
@@ -36,9 +42,9 @@ export interface Config {
   /** Only for local development: skip the app-level IP allowlist. */
   disableIpAllowlist: boolean;
   session: { absoluteHours: number; idleHours: number };
-  telegram: { botToken: string; chatId: string };
+  telegram: TelegramBinding;
   /** Separate bot for chat notifications and replies (`claude-web chatbot`). */
-  chatBot: { botToken: string; chatId: string };
+  chatBot: TelegramBinding;
   claudePath: string;
   /** Codex CLI pinned by deploy/install-codex.sh. */
   codexPath: string;
@@ -125,6 +131,22 @@ export function loadConfig(): Config {
 export function saveConfig(cfg: Config) {
   ensureDirs();
   writeJsonSync(CONFIG_FILE, cfg);
+}
+
+export function checkTelegramRole(cfg: Config, key: 'telegram' | 'chatBot', token: string) {
+  const other = key === 'telegram' ? cfg.chatBot : cfg.telegram;
+  if (token && token.split(':')[0] === other.botToken.split(':')[0]) {
+    throw new Error('Для чатов и уведомлений безопасности нужны два разных бота.');
+  }
+}
+
+/** Re-read after pairing so changes to other settings during the handshake survive. */
+export function saveTelegramBinding(key: 'telegram' | 'chatBot', binding: TelegramBinding): Config {
+  const cfg = loadConfig();
+  checkTelegramRole(cfg, key, binding.botToken);
+  cfg[key] = binding;
+  saveConfig(cfg);
+  return cfg;
 }
 
 /** Re-reads a file only when its mtime changes. */

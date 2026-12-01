@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, beforeEach, test } from 'node:test';
 import type { ChatBotDeps } from './chatbot.ts';
+import { Telegram } from './telegram.ts';
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-chatbot-'));
 process.env.CLAUDE_WEB_CONFIG_DIR = dir;
@@ -37,9 +38,9 @@ function setup(t: any, configured = true) {
     codexConfigured: () => configured,
   };
   const bot = new ChatBot(deps);
-  const handle = (data: any) => (bot as any).handle(data);
+  const handle = (data: any) => (bot as any).session.handle(data);
   const callback = (data: string) => handle({ callback_query: { id: 'cq', data, from: { id: 2 }, message: { message_id: 100, chat: { id: 2 } } } });
-  const drain = () => (bot as any).queue;
+  const drain = () => (bot as any).session.queue;
   return { bot, deps, calls, creations, decisions, handle, callback, drain };
 }
 
@@ -112,4 +113,63 @@ test('Codex command, file changes, questions and permissions use tool cards and 
     ['command', { decision: 'allow' }], ['edit', { decision: 'allow' }],
     ['question', { decision: 'allow', answers: { 'Как?': 'Так' } }], ['permissions', { decision: 'allow' }],
   ]);
+});
+
+test('a chat bot replacement drops queued messages, pending actions, topics, offset and write access', async (t) => {
+  const s = setup(t);
+  const original = s.deps.getConfig();
+  state.data.chatBot.offset = 42;
+  await begin(s);
+  const choice = s.calls.find((x) => x.body.reply_markup?.inline_keyboard?.flat().some((b: any) => b.text === 'Codex'));
+  const callback = choice!.body.reply_markup.inline_keyboard[0][1].callback_data;
+  s.bot.onEvent('codex', { type: 'turn_end', result: { isError: false }, text: 'Из старой очереди' });
+  const queued = s.drain();
+
+  s.deps.getConfig = () => ({ ...original, chatBot: { ...original.chatBot, chatId: '3' } });
+  s.bot.syncConfig();
+  await queued;
+  const fresh = state.data.chatBot;
+  assert.deepEqual(fresh.topics, {});
+  assert.equal(fresh.unlockedAt, 0);
+  assert.equal(fresh.offset, 0);
+  assert.ok(!s.calls.some((x) => x.body.text === 'Из старой очереди'));
+  fresh.unlockedAt = Date.now();
+  await s.handle({ callback_query: { id: 'old', data: callback, from: { id: 3 }, message: { chat: { id: 3 } } } });
+  assert.deepEqual(s.creations, []);
+
+  fresh.offset = 21;
+  fresh.topics = { codex: 15 };
+  new ChatBot(s.deps); // restarting on the same pair restores its state
+  assert.equal(state.data.chatBot, fresh);
+  s.deps.getConfig = () => ({ ...original, chatBot: { ...original.chatBot, chatId: '4' } });
+  new ChatBot(s.deps); // a CLI re-pair while the server is off also starts locked
+  assert.equal(state.data.chatBot.unlockedAt, 0);
+  assert.equal(state.data.chatBot.offset, 0);
+  assert.deepEqual(state.data.chatBot.topics, {});
+});
+
+test('the replacement security bot starts polling immediately and ignores late updates from the old token', async (t) => {
+  let cfg = { ...DEFAULT_CONFIG, telegram: { botToken: '1:old', chatId: '2' } };
+  let finishOld!: (res: Response) => void;
+  const old = new Promise<Response>((resolve) => { finishOld = resolve; });
+  const polled: { url: string; offset: number; signal: AbortSignal }[] = [];
+  t.mock.method(globalThis, 'fetch', (url: string, options: RequestInit) => {
+    polled.push({ url, offset: JSON.parse(String(options.body)).offset, signal: options.signal! });
+    return url.includes('1:old') ? old : new Promise(() => {});
+  });
+  const actions: string[] = [];
+  const security = new Telegram(() => cfg, async (action) => { actions.push(action); return 'OK'; });
+  security.start();
+  cfg = { ...cfg, telegram: { botToken: '3:new', chatId: '2' } };
+  security.syncConfig();
+  assert.ok(polled[0].signal.aborted);
+  assert.match(polled[1].url, /3:new\/getUpdates$/);
+  assert.equal(polled[1].offset, 0);
+  finishOld(Response.json({ ok: true, result: [{ update_id: 987, message: { chat: { id: 2 }, text: '/lock' } }] }));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.deepEqual(actions, []);
+  cfg = { ...cfg, telegram: { botToken: '', chatId: '' } };
+  security.syncConfig();
+  assert.ok(polled[1].signal.aborted);
+  assert.equal(security.enabled, false);
 });
