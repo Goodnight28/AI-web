@@ -1,4 +1,5 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { desktopMode } from './lib/desktop';
 import { api, setUnauthorizedHandler } from './lib/api';
 import { loadBootstrap, loadSessions, startGlobalFeed, useStore } from './lib/store';
 import { navigate, onSamePage, useRoute } from './lib/router';
@@ -95,6 +96,8 @@ export function App() {
   if (auth === 'checking') return <div className="boot"><span className="spinner" /></div>;
   if (auth === 'out') return <Login onLogin={() => void enter()} notConfigured={notConfigured} desktopApproval={desktopRequest !== null} />;
   if (desktopRequest !== null) return <DesktopLogin request={desktopRequest} />;
+
+  if (desktopMode().settings) return <><SettingsPage onMenu={() => {}} onLogout={() => { socket.stop(); setAuth('out'); }} /><Toasts /></>;
 
   const openMenu = () => setDrawer(true);
   let main: React.ReactNode;

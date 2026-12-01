@@ -8,6 +8,7 @@ import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import fastifyWebsocket from '@fastify/websocket';
 import fastifyCompress from '@fastify/compress';
+import { registerDesktopDownloads, DESKTOP_DOWNLOAD_ROUTE } from './desktop-downloads.ts';
 import { renameSession } from '@anthropic-ai/claude-agent-sdk';
 import type { IPty } from '@lydell/node-pty';
 import type { WebSocket } from 'ws';
@@ -651,7 +652,7 @@ declare module 'fastify' {
 // Deny by default: decide on the *matched route pattern*, never on the raw URL —
 // the router decodes %-escapes, so "/%61pi/sessions" matches "/api/sessions".
 // `undefined` = no route matched (404 / SPA fallback), which serves no data.
-const PUBLIC_ROUTES = new Set<string | undefined>([undefined, '/', '/*', '/api/auth/login', '/api/auth/status', ...DESKTOP_PUBLIC_ROUTES]);
+const PUBLIC_ROUTES = new Set<string | undefined>([undefined, '/', '/*', '/api/auth/login', '/api/auth/status', DESKTOP_DOWNLOAD_ROUTE, ...DESKTOP_PUBLIC_ROUTES]);
 
 app.addHook('onRequest', async (req, reply) => {
   // 1. IP allowlist (the firewall and Caddy check it too).
@@ -2069,6 +2070,7 @@ if (fs.existsSync(WEB_DIST)) {
       reply.header('cache-control', filePath.includes(`${path.sep}assets${path.sep}`) ? 'public, max-age=31536000, immutable' : 'no-cache');
     },
   });
+  registerDesktopDownloads(app, path.join(WEB_DIST, 'downloads'));
   app.get('/', (req, reply) => reply.header('cache-control', 'no-cache').sendFile('index.html'));
 }
 

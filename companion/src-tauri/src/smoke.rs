@@ -73,6 +73,14 @@ fn run(app: &AppHandle) -> Result<Value, String> {
     if initial["settings"]["id"] != "tauri-fixture" {
         return Err("Unsafe fixture profile".into());
     }
+    wait(&shell, "document.querySelectorAll('.setup-choices button').length === 2")?;
+    eval(&shell, "document.querySelector('.setup-choices button').click();true")?;
+    wait(&shell, "document.querySelector('.setup-target input[type=number]')?.value === '22'")?;
+    screenshot(&shell, app.state::<State>().profile.join("new-vps.png"))?;
+    eval(&shell, "Array.from(document.querySelectorAll('.setup-actions button')).find(b => b.textContent === 'Назад').click();true")?;
+    wait(&shell, "document.querySelectorAll('.setup-choices button').length === 2")?;
+    eval(&shell, "document.querySelector('.setup-choices button:last-child').click();true")?;
+    wait(&shell, "document.querySelector('.setup-panel h1')?.textContent === 'Открыть готовый AI-web'")?;
     let bounds = (
         window.outer_position().map_err(|e| e.to_string())?,
         window.inner_size().map_err(|e| e.to_string())?,
@@ -101,6 +109,28 @@ fn run(app: &AppHandle) -> Result<Value, String> {
         {
             return Err("Tab changed native window bounds".into());
         }
+    }
+    eval(&shell, "Array.from(document.querySelectorAll('.preferences-nav button')).find(b=>b.textContent==='Аккаунты и доступ').click();true")?;
+    wait(&shell, "document.querySelector('.preferences-nav button.active')?.textContent==='Аккаунты и доступ'")?;
+    if eval(
+        &shell,
+        "document.querySelectorAll('.desktop-nav button.active').length",
+    )? != json!(1)
+    {
+        return Err("Duplicate active desktop navigation".into());
+    }
+    eval(&shell, "Array.from(document.querySelectorAll('.preferences-nav button')).find(b=>b.textContent==='Приложение').click();true")?;
+    wait(
+        &shell,
+        "document.querySelector('input[name=theme]')?.offsetParent !== null",
+    )?;
+    if bounds
+        != (
+            window.outer_position().unwrap(),
+            window.inner_size().unwrap(),
+        )
+    {
+        return Err("Settings sections changed window bounds".into());
     }
     eval(
         &shell,
