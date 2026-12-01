@@ -57,7 +57,7 @@ export function codexRunnerFactory(host: HostApi, account: Pick<CodexAccount, 'f
       server,
       // по текущей модели чата: её можно выбрать или сменить уже после создания раннера
       fastTier: (model) => account.fastTier(model),
-      threadConfig: async () => withComputerConfig(o.settings.computerBinding, await host.threadEnv(o.cwd)),
+      threadConfig: async () => withComputerConfig(o.settings.computerBinding, await host.threadEnv(o.cwd), o.settings.computerWorkspace),
       onExit: (r) => {
         host.unregisterRunner(id, runner);
         o.onExit(r);
@@ -162,7 +162,7 @@ export async function openCodexChat(d: CodexChatDeps, o: OpenChat): Promise<stri
   const params: Record<string, unknown> = { cwd: o.cwd, model: s.model, ...permissionToCodex(s.permissionMode ?? 'default') };
   const tier = s.fast ? d.account.fastTier(s.model) : null;
   if (tier) params.serviceTier = tier;
-  const config = withComputerConfig(s.computerBinding, await withinMs(d.host.threadEnv(o.cwd), remaining(), 'Codex временно недоступен'));
+  const config = withComputerConfig(s.computerBinding, await withinMs(d.host.threadEnv(o.cwd), remaining(), 'Codex временно недоступен'), s.computerWorkspace);
   if (config) params.config = config;
   let res: any;
   try {
@@ -200,7 +200,7 @@ export async function openCodexChat(d: CodexChatDeps, o: OpenChat): Promise<stri
     d.state.save();
     throw new ChatError(409, err instanceof Error ? err.message : String(err));
   }
-  const { computerBinding: _binding, ...defaults } = settings;
+  const { computerBinding: _binding, computerWorkspace: _workspace, ...defaults } = settings;
   d.state.data.codexDefaults = defaults;
   d.state.save();
   return id;
@@ -314,7 +314,7 @@ export async function updateCodexSettings(
   const next = parseCodexSettings(body, models, d.state.data.sessionSettings[id]);
   const settings: SessionSettings = { ...d.state.data.sessionSettings[id], ...next, engine: 'codex' };
   d.state.data.sessionSettings[id] = settings;
-  const { computerBinding: _binding, ...defaults } = settings;
+  const { computerBinding: _binding, computerWorkspace: _workspace, ...defaults } = settings;
   d.state.data.codexDefaults = defaults;
   d.state.save();
   const runner = d.runners.get(id);

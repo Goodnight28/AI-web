@@ -173,6 +173,8 @@ test('real stdio MCP preserves images, elicitation and per-chat selection', asyn
     const result = await mcps.call(config.id, 'echo', { text: 'from Mac' }, r.binding);
     assert.equal(result.content[1].type, 'image');
     assert.equal(result.content[0].text, 'from Mac');
+    const vps: ComputerBinding = { ...r.binding, id: randomUUID(), rootId: '', cwd: '', workspace: 'vps' };
+    assert.equal((await mcps.call(config.id, 'echo', { text: 'MCP from VPS chat' }, vps)).content[0].text, 'MCP from VPS chat');
     assert.equal(value(await mcps.call(config.id, 'question', {}, r.binding)).content.value, 'two');
     assert.equal(asked, r.binding.id);
     r.manifest.mcps = [checked];

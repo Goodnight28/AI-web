@@ -494,7 +494,7 @@ function listItems(): ListItem[] {
   const gemini = geminiHistory.list().map((chat): ListItem => ({ ...chat, engine: 'gemini', archived: Boolean(state.data.archived[chat.id]), live: null }));
   return [...existing, ...gemini].sort((a, b) => b.updatedAt - a.updatedAt).map((session) => {
     const binding = computers.forSession(session.id);
-    return binding ? { ...session, cwd: binding.cwd, computer: computers.describe(binding) } : session;
+    return binding ? { ...session, cwd: binding.workspace === 'vps' ? session.cwd : binding.cwd, computer: computers.describe(binding) } : session;
   });
 }
 
@@ -1119,7 +1119,8 @@ app.get('/api/sessions/:id', async (req, reply) => {
 app.get('/api/sessions/:id/changes', async (req, reply) => {
   const id = sessionId(req, reply);
   if (!id) return;
-  if (computers.forSession(id)) return fail(reply, 409, 'Попросите git diff через инструменты компьютера в чате');
+  const binding = computers.forSession(id);
+  if (binding && binding.workspace !== 'vps') return fail(reply, 409, 'Попросите git diff через инструменты компьютера в чате');
   let cwd = runners.get(id)?.cwd || geminiHistory.find(id)?.cwd || catalog.get(id)?.cwd || codexCatalog.get(id)?.cwd;
   if (!cwd) {
     await refreshCatalogs();
@@ -1295,9 +1296,10 @@ registerGoalRoutes(app, {
 
 app.post('/api/sessions', async (req, reply) => {
   const b = (req.body || {}) as any;
-  let cwd = typeof b.cwd === 'string' ? path.resolve(b.cwd) : '';
+  const serverWorkspace = b.computer === undefined || b.computer?.workspace === 'vps';
+  let cwd = typeof b.cwd === 'string' && b.cwd.trim() ? path.resolve(b.cwd) : '';
   let computerBinding: string | undefined;
-  if (b.computer === undefined && (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory())) return fail(reply, 400, 'Папка не существует');
+  if (serverWorkspace && (!cwd || !fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory())) return fail(reply, 400, 'Папка не существует');
   const message = buildContent(b.text, b.images);
   const engine: Engine = b.engine === 'claude' || b.engine === 'codex' || b.engine === 'gemini' ? b.engine : (state.data.defaults.engine ?? 'claude');
   const uuid = typeof b.uuid === 'string' && UUID_RE.test(b.uuid) ? b.uuid : undefined;
@@ -1307,16 +1309,21 @@ app.post('/api/sessions', async (req, reply) => {
     const files = parseChatUploads(b.files, message);
     if (!message && !files.length) return fail(reply, 400, 'Пустое сообщение');
     if (b.computer !== undefined) {
-      if (b.worktree !== undefined) return fail(reply, 400, 'Для чата на компьютере выберите папку готовой рабочей копии');
+      if (!serverWorkspace && b.worktree !== undefined) return fail(reply, 400, 'Для чата на компьютере выберите папку готовой рабочей копии');
       const created = await computers.create(b.computer);
-      cwd = created.cwd; computerBinding = created.binding.id;
+      computerBinding = created.binding.id;
+      cwd = created.cwd ?? cwd;
     }
     const branch = b.worktree === undefined ? undefined : chatWorktreeBranch(b.worktree);
+    const computerSettings: SessionSettings = computerBinding
+      ? { computerBinding, ...(serverWorkspace ? { computerWorkspace: 'vps' } : {}) }
+      : {};
+    const lastFolder = serverWorkspace ? { cwd } : {};
     if (branch && !runners.hasRoom()) return fail(reply, 409, runners.fullMessage());
     if (engine === 'codex') {
       // зависший app-server не держит создание чата дольше 10 с
       const models = await withinMs(prepareCodex(codexDeps), 10_000, 'Codex временно недоступен');
-      const settings = { ...parseCodexSettings(b, models), ...(computerBinding ? { computerBinding } : {}) };
+      const settings = { ...parseCodexSettings(b, models), ...computerSettings };
       const goal = b.goal === undefined ? undefined : parseGoalUpdate(b.goal);
       if (goal && !goal.objective) return fail(reply, 400, 'Введите цель');
       const saved = await saveChatUploads(message, files);
@@ -1325,14 +1332,15 @@ app.post('/api/sessions', async (req, reply) => {
       const id = await openCodexChat(codexDeps, { cwd: worktree?.cwd ?? cwd, settings, content: saved.content!, uuid, goal });
       discard = undefined;
       // модель и усилие Codex не кладём в общие «последние»: они не подходят Claude
-      state.data.defaults = { ...state.data.defaults, ...(!computerBinding ? { cwd } : {}), engine };
+      state.data.defaults = { ...state.data.defaults, ...lastFolder, engine };
       state.save();
       return newChatResponse(id, worktree);
     }
     if (engine === 'gemini') {
       if (!fs.existsSync(config.geminiPath)) return fail(reply, 503, 'Antigravity CLI не установлен на сервере');
       if (!runners.hasRoom()) return fail(reply, 409, runners.fullMessage());
-      const settings = { ...geminiSettings(b), ...(computerBinding ? { computerBinding } : {}) };
+      const defaults = geminiSettings(b);
+      const settings = { ...defaults, ...computerSettings };
       const saved = await saveChatUploads(message, files);
       discard = saved.discard;
       if (branch) worktree = await createChatWorktree(cwd, branch);
@@ -1352,22 +1360,21 @@ app.post('/api/sessions', async (req, reply) => {
         geminiHistory.discard(id);
         throw new ChatError(409, geminiError(error));
       }
-      const { computerBinding: _binding, ...defaults } = settings;
       state.data.geminiDefaults = defaults;
-      state.data.defaults = { ...state.data.defaults, ...(!computerBinding ? { cwd } : {}), engine };
+      state.data.defaults = { ...state.data.defaults, ...lastFolder, engine };
       state.save();
       void pushSessionDiffs();
       return newChatResponse(id, worktree);
     }
-    const settings = { ...cleanSettings(b), ...(computerBinding ? { computerBinding } : {}) };
+    const defaults = cleanSettings(b);
+    const settings = { ...defaults, ...computerSettings };
     const saved = await saveChatUploads(message, files);
     discard = saved.discard;
     if (branch) worktree = await createChatWorktree(cwd, branch);
     const id = randomUUID();
     if (computerBinding) computers.attach(computerBinding, id);
     state.data.sessionSettings[id] = settings;
-    const { computerBinding: _binding, ...defaults } = settings;
-    state.data.defaults = { ...state.data.defaults, ...defaults, ...(!computerBinding ? { cwd } : {}), engine };
+    state.data.defaults = { ...state.data.defaults, ...defaults, ...lastFolder, engine };
     state.save();
     try {
       const runner = runners.start({ sessionId: id, cwd: worktree?.cwd ?? cwd, settings });
