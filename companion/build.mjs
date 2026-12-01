@@ -43,4 +43,5 @@ await Promise.all([
   }),
 ]);
 await fs.copyFile('ui/index.html', 'dist/ui/index.html');
+await import('./scripts/vps-release.mjs');
 await import('./scripts/runtime.mjs');

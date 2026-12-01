@@ -7,6 +7,8 @@ import { createInterface } from 'node:readline';
 const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ai-web-sidecar-'));
 const profile = path.join(root, 'profile');
 await fs.mkdir(profile);
+const identity = path.join(root, 'fixture key.pem');
+await fs.writeFile(identity, '-----BEGIN OPENSSH PRIVATE KEY-----\nfixture\n', { mode: 0o600 });
 const runtime = path.resolve(import.meta.dirname, '../dist/runtime/node'),
   fixture = path.join(root, 'mcp.mjs'),
   pids = path.join(root, 'mcp-pids');
@@ -64,7 +66,7 @@ createInterface({ input: child.stdout }).on('line', (line) => {
     child.stdin.write(
       JSON.stringify({
         hostId: data.hostId,
-        result: data.method === 'pick-roots' ? [root] : null,
+        result: data.method === 'pick-roots' ? [root] : data.method === 'pick-ssh-key' ? identity : null,
       }) + '\n',
     );
   } else if (data.id) {
@@ -94,6 +96,9 @@ try {
   assert.equal(initial.version, '2.0.0');
   assert.equal('compact' in initial.settings.appearance, false);
   assert.equal(initial.desktop.error, undefined);
+  assert.equal(await call('computer:vps-pick-key'), identity);
+  await assert.rejects(call('computer:vps-install', { host: '45.67.89.10', identityFile: identity + '.other' }), /Выберите SSH-ключ/);
+  assert.equal(JSON.stringify((await call('computer:state')).vps).includes(identity), false);
   for (
     let i = 0;
     i < 100 && !snapshot?.manifest.mcps.find((m) => m.id === 'fixture-mcp');
