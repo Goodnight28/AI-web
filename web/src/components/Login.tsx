@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { api, ApiError } from '../lib/api';
 import { IconSparkle } from './icons';
+import { desktopMode } from '../lib/desktop';
 
 /** Six digits out of whatever was pasted or autofilled: "123 456", "123-456", "Код: 123456". */
 function extractCode(text: string): string {
@@ -9,24 +10,30 @@ function extractCode(text: string): string {
 }
 
 export function Login({ onLogin, notConfigured, desktopApproval = false }: { onLogin: () => void; notConfigured: boolean; desktopApproval?: boolean }) {
-  const [username, setUsername] = useState('');
-  const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
-  const desktop = /\bAIWebDesktop\/1\b/.test(navigator.userAgent);
+  const desktop = desktopMode().desktop;
 
-  async function submit(e: React.FormEvent) {
+  async function submit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     if (busy) return;
+    const form = e.currentTarget;
+    const fields = new FormData(form);
     setBusy(true);
     setError(null);
     try {
-      await api.post('/api/auth/login', { username, password, code });
+      // Password managers may fill the DOM without sending React change events.
+      await api.post('/api/auth/login', {
+        username: String(fields.get('username') ?? ''),
+        password: String(fields.get('password') ?? ''),
+        code: extractCode(String(fields.get('code') ?? '')),
+      });
       onLogin();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Сервер недоступен');
       setCode('');
+      (form.elements.namedItem('code') as HTMLInputElement).value = '';
     } finally {
       setBusy(false);
     }
@@ -45,7 +52,7 @@ export function Login({ onLogin, notConfigured, desktopApproval = false }: { onL
           </p>
         )}
         {desktopApproval && <p className="login-hint">Войдите, чтобы подтвердить доступ для настольного приложения.</p>}
-        {desktop && <><a className="btn btn-primary btn-block" href="/desktop-login/start" target="_blank" rel="noreferrer">Войти через браузер</a><p className="login-hint">Используйте сохранённый пароль в браузере или введите данные ниже.</p></>}
+        {desktop && <><a className="btn btn-primary btn-block" href="/desktop-login/start" target="_blank" rel="noreferrer">Войти через браузер</a><p className="login-hint">Для входа с сохранённым паролем откройте браузер. После подтверждения вы вернётесь в приложение.</p></>}
         <label>
           <span>Логин</span>
           <input
@@ -55,14 +62,12 @@ export function Login({ onLogin, notConfigured, desktopApproval = false }: { onL
             autoCapitalize="none"
             autoCorrect="off"
             spellCheck={false}
-            value={username}
-            onChange={(e) => setUsername(e.target.value)}
             required
           />
         </label>
         <label>
           <span>Пароль</span>
-          <input name="password" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required />
+          <input name="password" type="password" autoComplete="current-password" required />
         </label>
         <label>
           <span>Код из приложения</span>
@@ -90,7 +95,7 @@ export function Login({ onLogin, notConfigured, desktopApproval = false }: { onL
           />
         </label>
         {error && <p className="login-error" role="alert">{error}</p>}
-        <button className={'btn btn-block' + (desktop ? '' : ' btn-primary')} disabled={busy || code.length !== 6}>
+        <button className={'btn btn-block' + (desktop ? '' : ' btn-primary')} disabled={busy}>
           {busy ? 'Проверяю…' : 'Войти'}
         </button>
       </form>
