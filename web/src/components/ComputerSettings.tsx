@@ -3,6 +3,7 @@ import { api } from '../lib/api';
 import { setComputers, useStore } from '../lib/store';
 import { toast } from '../lib/toast';
 import { ConnectDownload } from './ConnectDownload';
+import { desktopMode } from '../lib/desktop';
 export function ComputerSettings() {
   const computers = useStore((state) => state.computers);
   const [busy, setBusy] = useState('');
@@ -10,7 +11,7 @@ export function ComputerSettings() {
   return <section className="settings-section" aria-labelledby="settings-computers">
     <h3 id="settings-computers">Мои компьютеры</h3>
     <p className="settings-description">Подключите свой Mac, чтобы работать с локальным кодом и MCP из чата.</p>
-    <ConnectDownload />
+    {!desktopMode().desktop && <ConnectDownload />}
     {computers.map((computer) => <div className="computer-settings-row card" key={computer.id}>
       <div><strong>{computer.name}</strong><span className="field-hint">{computer.disabled ? 'Доступ отключён' : computer.online ? 'Подключён' : 'Не в сети'} · {computer.roots.length} папок · {computer.mcps.filter((mcp) => mcp.enabled).length} MCP</span></div>
       <button className="btn btn-small" disabled={busy === computer.id} onClick={async () => {

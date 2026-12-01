@@ -22,6 +22,7 @@ import type { AuthFile } from './auth.ts';
 import { scheduleCli } from './schedule-cli.ts';
 import { browserCli } from './browser-cli.ts';
 import { computerCli } from './computer/cli.ts';
+import { createFirstAccount } from './first-account.ts';
 
 // Made on the first question: `schedule` reads its prompt from stdin.
 let rlInstance: readline.Interface | null = null;
@@ -178,6 +179,14 @@ async function chatbotSetup() {
 async function main() {
   const cmd = process.argv[2];
   switch (cmd) {
+    case 'setup-first': {
+      if (process.stdin.isTTY) throw new Error('Первичная настройка запускается мастером AI-web.');
+      if (await createFirstAccount(process.stdin) === 'exists') {
+        console.error('Учётная запись уже настроена.');
+        process.exitCode = 3;
+      }
+      break;
+    }
     case 'setup': {
       const cfg = loadConfig();
       console.log('Настройка Claude Web\n');

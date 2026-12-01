@@ -32,12 +32,15 @@ import { DESKTOP_MCP_ID, withDesktop } from './desktop-config.ts';
 import { ChatView } from './chat-view.ts';
 import { host, notify, serve, startPipe } from './host-rpc.ts';
 import { runtime } from './runtime.ts';
+import { AccountSettings } from './account-settings.ts';
 import { AppUpdater } from './updater.ts';
+import { prepareIdentityFile, VpsSetup, vpsOperations } from './vps-setup.ts';
 import {
   DEFAULT_SITE,
   siteUrl,
   deepLink,
   browserLoginLink,
+  settingsLink,
 } from './site-policy.ts';
 import type { Workspace } from './types.ts';
 
@@ -52,6 +55,8 @@ let local: LocalComputer;
 let mcps: LocalMcps;
 let desktop: ReturnType<typeof createDesktop>;
 let chat: ChatView | undefined;
+let accounts: AccountSettings | undefined;
+let preferencesPage: 'app' | 'accounts' = 'app';
 let updater: AppUpdater;
 let workspace: Workspace = 'chat';
 const updateToken = process.env.AI_WEB_UPDATE_TOKEN;
@@ -68,6 +73,13 @@ let rendererReady = false;
 let saving: Promise<void> = Promise.resolve();
 const directory = () => runtime.directory;
 const settingsFile = () => path.join(directory(), 'settings.json');
+const sshEnvironment = () => ({
+  ...environment,
+  SSH_ASKPASS: path.join(directory(), 'ssh-askpass'),
+  SSH_ASKPASS_REQUIRE: 'force',
+  DISPLAY: environment.DISPLAY || ':0',
+});
+const vps = new VpsSetup(directory(), vpsOperations(sshEnvironment), publish);
 let systemDark = false;
 const resolvedTheme = () =>
   config.appearance.theme === 'dark' ||
@@ -92,6 +104,9 @@ const snapshot = (): Snapshot => ({
     ? { ...chat.status, browserLogin: chat.login?.state }
     : { state: 'setup', url: config?.webUrl ?? '', error: '' },
   update: updater?.state ?? { state: 'idle' },
+  preferencesPage,
+  accounts: accounts?.status ?? { state: 'setup', url: '', error: '' },
+  vps: vps.state,
 });
 const desktopEnabled = () =>
   Boolean(
@@ -107,10 +122,12 @@ function showError(value: unknown) {
 function applyAppearance() {
   void host('appearance', {
     theme: config.appearance.theme,
+    resolvedTheme: resolvedTheme(),
     minimizeToMenu: config.appearance.minimizeToMenu,
   }).catch(showError);
 }
 function showWindow(section?: Section) {
+  if (section === 'preferences') preferencesPage = 'app';
   workspace = section
     ? section === 'preferences'
       ? 'preferences'
@@ -119,6 +136,18 @@ function showWindow(section?: Section) {
   if (section) notify('navigate', section);
   void host('show', {}).catch(showError);
   chat?.show(workspace === 'chat');
+  accounts?.show(workspace === 'preferences' && preferencesPage === 'accounts');
+  publish();
+}
+function showSettings(value: unknown) {
+  if (value !== 'app' && value !== 'accounts') throw new Error('Неизвестный раздел настроек');
+  preferencesPage = value;
+  workspace = 'preferences';
+  notify('navigate', 'preferences');
+  if (value === 'accounts') accounts?.open(config.webUrl);
+  chat?.show(false);
+  accounts?.show(value === 'accounts');
+  void host('show', {}).catch(showError);
   publish();
 }
 async function saveSettings() {
@@ -253,12 +282,7 @@ async function connect() {
       command,
     ],
     {
-      env: {
-        ...environment,
-        SSH_ASKPASS: path.join(directory(), 'ssh-askpass'),
-        SSH_ASKPASS_REQUIRE: 'force',
-        DISPLAY: environment.DISPLAY || ':0',
-      },
+      env: sshEnvironment(),
       stdio: ['pipe', 'pipe', 'pipe'],
     },
   );
@@ -379,7 +403,7 @@ async function main() {
     roots: [],
     commands: false,
     login: false,
-    webUrl: DEFAULT_SITE,
+    webUrl: Object.keys(saved).length ? DEFAULT_SITE : '',
     autoCheckUpdates: true,
     ...saved,
     mcps: withDesktop(saved.mcps ?? []),
@@ -395,7 +419,7 @@ async function main() {
     () => DEFAULT_SITE,
     directory(),
     publish,
-    () => local?.busy() ?? false,
+    () => vps.state.phase === 'installing' || (local?.busy() ?? false),
     () => {
       void host('quit', {});
     },
@@ -412,6 +436,7 @@ async function main() {
     commands: config.commands,
     mcps: [],
   };
+  await vps.restore();
   applyAppearance();
   await saveSettings();
   await fs.writeFile(path.join(directory(), 'desktop-shell'), '1', {
@@ -453,6 +478,26 @@ async function main() {
   const handle = (name: string, fn: (event: undefined, value: any) => any) =>
     handlers.set(name, (value) => fn(undefined, value));
   handle('computer:state', () => snapshot());
+  handle('computer:settings-page', (_event, value) => { showSettings(value); return snapshot(); });
+  let selectedIdentityFile: string | null = null;
+  handle('computer:vps-pick-key', async () => {
+    const selected = await host<string | null>('pick-ssh-key', {});
+    if (!selected) return null;
+    const identity = await prepareIdentityFile(selected, (file) => host<boolean>('restrict-ssh-key', file));
+    if (identity) selectedIdentityFile = identity;
+    return identity;
+  });
+  handle('computer:vps-install', (_event, target) => {
+    const identityFile = target?.identityFile;
+    if (identityFile !== undefined && (typeof identityFile !== 'string' || selectedIdentityFile !== identityFile))
+      throw new Error('Выберите SSH-ключ на этом Mac.');
+    void vps.install(target, identityFile);
+    return snapshot();
+  });
+  handle('computer:vps-account', (_event, account) => {
+    void vps.account(account);
+    return snapshot();
+  });
   handle('computer:workspace', (_event, value) => {
     if (!['chat', 'mac', 'preferences'].includes(value))
       throw new Error('Неизвестный раздел');
@@ -469,6 +514,8 @@ async function main() {
     const next = siteUrl(value);
     config.webUrl = next;
     await saveSettings();
+    accounts?.reset();
+    await vps.opened(next);
     chat?.open(config.webUrl);
     publish();
     return snapshot();
@@ -659,17 +706,26 @@ async function main() {
     return snapshot();
   });
   handlers.set('native:theme', (value) => {
+    if (systemDark === (value === true)) return;
     systemDark = value === true;
+    applyAppearance();
     publish();
   });
   handlers.set('native:invalidate', () => desktop.controller.invalidate());
   handlers.set('native:chat', (value) => chat?.native(value));
+  handlers.set('native:settings-open', showSettings);
+  handlers.set('native:settings', (value) => {
+    if (value.login) { showWindow(); chat?.native(value); }
+    else accounts?.native(value);
+  });
   handlers.set('native:new-chat', () => {
     showWindow();
     chat?.open(config.webUrl, '/');
   });
   handlers.set('native:show', (section) => showWindow(section));
   handlers.set('native:link', (value) => {
+    const settings = settingsLink(value);
+    if (settings) { showSettings(settings); return; }
     const callback = browserLoginLink(value);
     if (callback) {
       if (chat?.login?.callback(callback)) showWindow();
@@ -688,6 +744,7 @@ async function main() {
     return fn(value);
   });
   chat = new ChatView(publish, () => showWindow('preferences'));
+  accounts = new AccountSettings(publish);
   chat.open(config.webUrl);
   await refreshManifest();
   applyAppearance();
@@ -720,6 +777,7 @@ async function main() {
 let stopping: Promise<void> | undefined;
 function shutdown() {
   return (stopping ??= (async () => {
+    vps.close();
     disconnect();
     clearInterval(updateTimer);
     chat?.dispose();
