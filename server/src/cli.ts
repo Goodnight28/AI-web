@@ -8,10 +8,12 @@ import {
   LOCK_FILE,
   REVOKE_FILE,
   STATE_FILE,
+  checkTelegramRole,
   ensureDirs,
   loadConfig,
   readJson,
   saveConfig,
+  saveTelegramBinding,
   writeJsonSync,
 } from './config.ts';
 import { generateTotpSecret, hashPassword, otpauthUri, totpAt, currentStep } from './crypto.ts';
@@ -137,14 +139,13 @@ async function askBotToken(): Promise<{ token: string; me: any } | null> {
 }
 
 async function telegramSetup() {
-  const cfg = loadConfig();
   console.log('\n1. Откройте @BotFather в Telegram, отправьте /newbot и получите токен.');
   const bot = await askBotToken();
   if (!bot) return;
+  checkTelegramRole(loadConfig(), 'telegram', bot.token);
   const m = await waitForPairCode(bot.token, bot.me.username);
   if (!m) return console.log('Не дождался кода. Запустите `claude-web telegram` ещё раз.');
-  cfg.telegram = { botToken: bot.token, chatId: String(m.chat.id) };
-  saveConfig(cfg);
+  saveTelegramBinding('telegram', { botToken: bot.token, chatId: String(m.chat.id), username: bot.me.username });
   await tgCall(bot.token, 'sendMessage', {
     chat_id: m.chat.id,
     text: '✅ Бот привязан к Claude Web. Сюда будут приходить уведомления о входах.',
@@ -153,20 +154,18 @@ async function telegramSetup() {
 }
 
 async function chatbotSetup() {
-  const cfg = loadConfig();
   console.log('\nЧат-бот: сюда приходят ответы Claude, отсюда можно писать в чаты. Нужен отдельный бот, не тот, что для входов.');
   console.log('1. В @BotFather отправьте /newbot и получите токен.');
   console.log('2. Там же, в настройках бота (Mini App @BotFather), включите темы (Threaded Mode): каждый чат станет отдельной темой.');
   const bot = await askBotToken();
   if (!bot) return;
-  if (bot.token === cfg.telegram.botToken) return console.log('Это бот уведомлений о входах. Для чатов создайте отдельного.');
+  checkTelegramRole(loadConfig(), 'chatBot', bot.token);
   if (!bot.me.has_topics_enabled) {
     console.log('⚠ У бота не включены темы. Без них всё пойдёт в один чат с подписью, какой это чат. Включить можно и позже.');
   }
   const m = await waitForPairCode(bot.token, bot.me.username);
   if (!m) return console.log('Не дождался кода. Запустите `claude-web chatbot` ещё раз.');
-  cfg.chatBot = { botToken: bot.token, chatId: String(m.chat.id) };
-  saveConfig(cfg);
+  saveTelegramBinding('chatBot', { botToken: bot.token, chatId: String(m.chat.id), username: bot.me.username });
   await tgCall(bot.token, 'sendMessage', {
     chat_id: m.chat.id,
     text:
@@ -188,8 +187,7 @@ async function main() {
       writeAuth({ username, passwordHash: await hashPassword(password), totpSecret });
       revokeAll();
       const origin = await ask('Адрес сайта (как вы будете открывать его в браузере)', cfg.publicOrigins[0]);
-      cfg.publicOrigins = [origin.replace(/\/+$/, '')];
-      saveConfig(cfg);
+      saveConfig({ ...loadConfig(), publicOrigins: [origin.replace(/\/+$/, '')] });
       console.log('\n✔ Логин, пароль и 2FA сохранены.');
       if (!cfg.telegram.botToken && (await ask('Настроить уведомления в Telegram сейчас? (y/n)', 'y')).toLowerCase().startsWith('y')) {
         await telegramSetup();
@@ -215,7 +213,6 @@ async function main() {
     }
     case 'telegram':
       await telegramSetup();
-      console.log('Перезапустите сервис: systemctl --user restart claude-web');
       break;
     case 'chatbot':
       await chatbotSetup();
