@@ -1,4 +1,4 @@
-import { app } from 'electron';
+import { runtime } from './runtime.ts';
 import https from 'node:https';
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
@@ -10,7 +10,7 @@ import { verifyRelease, newer, INSTALL_SCRIPT, type UpdateRelease, type UpdateSt
 const exec=promisify(execFile);
 async function transfer(url:string,maximum:number,write:(chunk:Buffer)=>Promise<void>){
  await new Promise<void>((resolve,reject)=>{
-  const request=https.get(url,{headers:{'User-Agent':'AI-web/'+app.getVersion()}},async(response)=>{
+  const request=https.get(url,{headers:{'User-Agent':'AI-web/'+runtime.version}},async(response)=>{
    try{
     if(response.statusCode!==200)throw new Error('Сервер обновлений вернул HTTP '+response.statusCode);
     let size=0;for await(const chunk of response){size+=chunk.length;if(size>maximum)throw new Error('Пакет превышает ожидаемый размер');await write(chunk);}resolve();
@@ -27,15 +27,15 @@ export class AppUpdater {
   this.busy=true;this.set({state:'checking'});
   try{this.publicKey=await fs.readFile(path.join(import.meta.dirname,'assets/update-public.pem'),'utf8');const chunks:Buffer[]=[];await transfer(site+'/downloads/ai-web-mac-arm64-update.json',65536,async(chunk)=>{chunks.push(chunk);});
    const release=verifyRelease(JSON.parse(Buffer.concat(chunks).toString('utf8')),this.publicKey,site);this.release=release;
-   this.set({state:newer(release.version,app.getVersion())?'available':'current',version:release.version,checkedAt:Date.now()});
+   this.set({state:newer(release.version,runtime.version)?'available':'current',version:release.version,checkedAt:Date.now()});
   }catch(error){this.set({state:'error',error:(error as Error).message});}finally{this.busy=false;}
  }
  async download(){
   if(this.busy||!this.release||!['available','error'].includes(this.state.state))return;
-  if(!app.isPackaged)throw new Error('Обновления устанавливаются в собранное приложение');
+  if(!runtime.packaged)throw new Error('Обновления устанавливаются в собранное приложение');
   const release=this.release;this.busy=true;let directory='';this.set({state:'downloading',version:release.version,progress:0});
   try{
-   if(!newer(release.version,app.getVersion()))throw new Error('Эта версия уже установлена');
+   if(!newer(release.version,runtime.version))throw new Error('Эта версия уже установлена');
    const updates=path.join(this.directory,'updates');await fs.mkdir(updates,{recursive:true,mode:0o700});directory=await fs.mkdtemp(path.join(updates,'staging-'));
    const archive=path.join(directory,'update.zip'),hash=createHash('sha256');let size=0,percent=-1;const file=await fs.open(archive,'wx',0o600);
    try{await transfer(release.url,release.size,async(chunk)=>{size+=chunk.length;hash.update(chunk);await file.writeFile(chunk);const next=Math.floor(size/release.size*100);if(next!==percent){percent=next;this.set({state:'downloading',version:release.version,progress:next});}});}finally{await file.close();}
@@ -51,7 +51,7 @@ export class AppUpdater {
  async install(){
   if(this.busy||!this.prepared||this.state.state!=='ready')return;
   if(this.active())throw new Error('На Mac выполняются команды или инструменты. Дождитесь их завершения и повторите обновление.');
-  const target=path.resolve(app.getPath('exe'),'../../..');
+  const target=path.resolve(runtime.exe,'../../..');
   if(target.startsWith('/Volumes/'))throw new Error('Сначала перенесите AI-web из образа в Программы и запустите оттуда');
   await fs.access(path.dirname(target),constants.W_OK);
   const backup=path.join(path.dirname(target),'.'+path.basename(target)+'.previous');
@@ -60,6 +60,6 @@ export class AppUpdater {
   await fs.writeFile(script,INSTALL_SCRIPT,{mode:0o700});await fs.copyFile(path.join(this.directory,'settings.json'),path.join(this.directory,'updates','settings-before-update.json'));await fs.chmod(path.join(this.directory,'updates','settings-before-update.json'),0o600);
   // Recheck after disk work, immediately before disconnecting the transport.
   if(this.active())throw new Error('Началась локальная операция. Повторите обновление после её завершения.');
-  const child=spawn('/bin/sh',[script,String(process.pid),target,this.prepared.app,backup,backup+'.older-'+token,receipt,token,this.directory,'AI-web'],{detached:true,stdio:'ignore',env:{HOME:app.getPath('home'),PATH:'/usr/bin:/bin',SHELL:process.env.SHELL??'/bin/zsh',TMPDIR:app.getPath('temp')}});child.unref();this.set({state:'installing',version:this.release?.version});this.quit();
+  const child=spawn('/bin/sh',[script,String(runtime.pid),target,this.prepared.app,backup,backup+'.older-'+token,receipt,token,this.directory,'AI-web'],{detached:true,stdio:'ignore',env:{HOME:runtime.home,PATH:'/usr/bin:/bin',SHELL:process.env.SHELL??'/bin/zsh',TMPDIR:runtime.temp}});child.unref();this.set({state:'installing',version:this.release?.version});this.quit();
  }
 }
