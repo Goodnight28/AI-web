@@ -194,12 +194,12 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
               <p>С чего начнём?</p>
             </div>
           )}
-          <ComputerPicker value={computer} onChange={(value) => { setComputer(value); setBrowse(false); setCommands([]); if (value && engine === 'gemini') pickEngine('claude'); }} />
+          <ComputerPicker value={computer} onChange={(value) => { setComputer(value); setBrowse(false); setCommands([]); }} />
           {engines.length > 1 && (
             <div className="field engine-field">
               <span>Движок</span>
               <div className="seg" role="group" aria-label="Движок">
-                {engines.filter((e) => !computer || e !== 'gemini').map((e) => (
+                {engines.map((e) => (
                   <button key={e} className={engine === e ? 'on' : ''} aria-pressed={engine === e} onClick={() => engine !== e && pickEngine(e)}>
                     {ENGINE_NAMES[e]}
                   </button>
