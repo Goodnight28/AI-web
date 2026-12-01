@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { ContentBlock, LoadSessionResponse, NewSessionRequest, NewSessionResponse, PermissionOption, PromptResponse, RequestPermissionRequest, RequestPermissionResponse, SessionConfigOption, SessionNotification, ToolCall, ToolCallUpdate } from '@agentclientprotocol/sdk';
 import { splitChatFiles } from '../chat-attachments.ts';
-import { COMPUTER_INSTRUCTIONS, geminiComputerServers } from '../computer/config.ts';
+import { computerInstructions, geminiComputerServers } from '../computer/config.ts';
 import type { ChatRunner, UserContent } from '../engine.ts';
 import type { InflightMessage, PendingRequest, PermissionDecision, RunnerOptions, RunnerState, StreamBlock } from '../runner.ts';
 import type { PermissionMode } from '../state.ts';
@@ -112,7 +112,7 @@ export class GeminiRunner implements ChatRunner {
         const existing = geminiHistory.find(this.sessionId)?.nativeId;
         const options: NewSessionRequest = { cwd: this.cwd, mcpServers: geminiComputerServers(this.state.settings.computerBinding) };
         this.computerSystemPrompt = Boolean(this.state.settings.computerBinding && init.agentCapabilities?.sessionCapabilities?.systemPrompt);
-        if (this.computerSystemPrompt) options.systemPrompt = { mode: 'append', content: [{ type: 'text', text: COMPUTER_INSTRUCTIONS }] };
+        if (this.computerSystemPrompt) options.systemPrompt = { mode: 'append', content: [{ type: 'text', text: computerInstructions(this.state.settings.computerWorkspace) }] };
         const timeout = acpTimeout(15_000);
         if (existing) {
           this.nativeId = existing;
@@ -214,7 +214,7 @@ export class GeminiRunner implements ChatRunner {
         message: { role: 'user', content: message.content },
       }, message.info.text);
       const prompt = toContent(message.content);
-      if (this.state.settings.computerBinding && !this.computerSystemPrompt) prompt.unshift({ type: 'text', text: '[AI-web computer context]\n' + COMPUTER_INSTRUCTIONS + '\n[/AI-web computer context]' });
+      if (this.state.settings.computerBinding && !this.computerSystemPrompt) prompt.unshift({ type: 'text', text: '[AI-web computer context]\n' + computerInstructions(this.state.settings.computerWorkspace) + '\n[/AI-web computer context]' });
       const reply = await this.connection!.agent.request<PromptResponse>('session/prompt', { sessionId, prompt });
       stop = reply.stopReason;
     } catch (cause) {

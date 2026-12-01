@@ -31,7 +31,8 @@ async function receive(request) {
     if (method === 'session/set_mode') return result({});
     if (method === 'session/prompt') {
       const text = params.prompt.filter(part => part.type === 'text').at(-1).text;
-      const { actions = [] } = JSON.parse(text);
+      const { actions = [], nativeMarker } = JSON.parse(text);
+      if (typeof nativeMarker === 'string') fs.writeFileSync('native-marker.txt', nativeMarker);
       const results = [];
       for (const action of actions) {
         const toolCallId = randomUUID();
