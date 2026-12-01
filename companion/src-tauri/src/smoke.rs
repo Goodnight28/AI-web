@@ -73,6 +73,14 @@ fn run(app: &AppHandle) -> Result<Value, String> {
     if initial["settings"]["id"] != "tauri-fixture" {
         return Err("Unsafe fixture profile".into());
     }
+    wait(&shell, "document.querySelectorAll('.setup-choices button').length === 2")?;
+    eval(&shell, "document.querySelector('.setup-choices button').click();true")?;
+    wait(&shell, "document.querySelector('.setup-target input[type=number]')?.value === '22'")?;
+    screenshot(&shell, app.state::<State>().profile.join("new-vps.png"))?;
+    eval(&shell, "Array.from(document.querySelectorAll('.setup-actions button')).find(b => b.textContent === 'Назад').click();true")?;
+    wait(&shell, "document.querySelectorAll('.setup-choices button').length === 2")?;
+    eval(&shell, "document.querySelector('.setup-choices button:last-child').click();true")?;
+    wait(&shell, "document.querySelector('.setup-panel h1')?.textContent === 'Открыть готовый AI-web'")?;
     let bounds = (
         window.outer_position().map_err(|e| e.to_string())?,
         window.inner_size().map_err(|e| e.to_string())?,

@@ -1,18 +1,17 @@
-import React, { useEffect, useLayoutEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import type { Appearance, Section, Settings, Snapshot, Theme } from '../src/types.ts';
 import type { LocalMcpConfig } from '../../server/src/computer/mcp.ts';
 import { DESKTOP_MCP_ID } from '../src/desktop-config.ts';
 import { groupMcps } from '../../server/src/computer/mcp-config.ts';
 import { Icon } from './Icon';
+import { Button } from './Button';
+import { ServerSetup, SiteForm } from './ServerSetup';
 import './style.css';
 
 const bridge = window.computer;
 const plural = (n: number, words: string[]) => words[n % 10 === 1 && n % 100 !== 11 ? 0 : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 12 || n % 100 > 14) ? 1 : 2];
 function comparable(settings: Settings) { const { appearance: _appearance, desktopControl: _control, webUrl: _site, autoCheckUpdates: _updates, mcps, ...value } = settings; return JSON.stringify({ ...value, mcps: mcps.filter((mcp) => mcp.id !== DESKTOP_MCP_ID) }); }
-function Button({ icon, className = '', children, ...props }: ButtonHTMLAttributes<HTMLButtonElement> & { icon?: string }) {
-  return <button type="button" className={'button ' + className} {...props}>{icon && <Icon name={icon} />}{children}</button>;
-}
 function Toggle({ label, checked, onChange, disabled }: { label: string; checked: boolean; onChange: (value: boolean) => void; disabled?: boolean }) {
   return <label className="switch" title={label}><input type="checkbox" role="switch" aria-label={label} checked={checked} onChange={(e) => onChange(e.target.checked)} disabled={disabled} /><span /></label>;
 }
@@ -34,6 +33,7 @@ function SettingsRow({ title, description, children }: { title: string; descript
 function App() {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [draft, setDraft] = useState<Settings>();
+  const [showVpsSetup, setShowVpsSetup] = useState(false);
   const [profiles, setProfiles] = useState<string[]>([]);
   const [section, setSection] = useState<Section>('overview');
   const [busy, setBusy] = useState('');
@@ -87,6 +87,11 @@ function App() {
     setDraft((current) => current ? { ...current, mcps: [...current.mcps, ...next.settings.mcps.filter((item) => !oldIds.has(item.id) && !current.mcps.some((server) => server.id === item.id))] } : next.settings);
     setNotice('Поиск завершён. Новые MCP добавлены выключенными.');
   }
+  async function openSite(url: string) {
+    receive(await bridge.site(url));
+    if (snapshotRef.current?.workspace !== 'chat') receive(await bridge.workspace('chat'));
+    setShowVpsSetup(false);
+  }
   async function connectionAction() {
     if (!snapshot!.settings.host) { setModal('server'); return; }
     await run('connection', snapshot!.connectionWanted ? bridge.disconnect : bridge.connect);
@@ -131,7 +136,7 @@ function App() {
       {snapshot.chat.browserLogin?<div className="chat-empty browser-login" aria-live="polite"><Icon name="lock" /><h1>{snapshot.chat.browserLogin.state==='error'?'Не удалось войти':snapshot.chat.browserLogin.state==='starting'?'Открываем браузер':'Завершите вход в браузере'}</h1>
         {snapshot.chat.browserLogin.state==='error'?<><p role="alert">{snapshot.chat.browserLogin.error}</p><Button className="primary" onClick={()=>safely(run('browser-login',()=>bridge.browserLogin('start')))}>Начать заново</Button></>:<><p>Войдите на сайте AI-web и подтвердите запрос с этим кодом.</p>{snapshot.chat.browserLogin.code&&<strong className="login-match-code" aria-label="Код подтверждения">{snapshot.chat.browserLogin.code}</strong>}<p>{snapshot.chat.browserLogin.name}<br />{snapshot.settings.webUrl}</p>{snapshot.chat.browserLogin.state==='waiting'&&<Button className="primary" onClick={()=>safely(run('browser-login',()=>bridge.browserLogin('open')))}>Открыть браузер ещё раз</Button>}</>}
         <Button className="quiet" onClick={()=>safely(run('browser-login',()=>bridge.browserLogin('cancel')))}>Отмена</Button>
-      </div>:snapshot.chat.state==='setup'?<SiteForm current={snapshot.settings.webUrl} submit={(url)=>run('site',()=>bridge.site(url))} />:snapshot.chat.state==='loading'?<div className="chat-empty"><Icon name="chat" /><h1>Открываем чаты</h1><p>{snapshot.settings.webUrl}</p></div>:snapshot.chat.state==='error'?<div className="chat-empty"><Icon name="link" /><h1>Сайт AI-web недоступен</h1><p>{snapshot.chat.error}</p><Button className="primary" onClick={()=>safely(run('site',bridge.chatReload))}>Повторить</Button><Button className="quiet" onClick={()=>safely(run('workspace',()=>bridge.workspace('preferences')))}>Настроить адрес</Button></div>:null}
+      </div>:snapshot.chat.state==='setup'?<ServerSetup state={snapshot.vps} receive={receive} openSite={openSite} />:snapshot.chat.state==='loading'?<div className="chat-empty"><Icon name="chat" /><h1>Открываем чаты</h1><p>{snapshot.settings.webUrl}</p></div>:snapshot.chat.state==='error'?<div className="chat-empty"><Icon name="link" /><h1>Сайт AI-web недоступен</h1><p>{snapshot.chat.error}</p><Button className="primary" onClick={()=>safely(run('site',bridge.chatReload))}>Повторить</Button><Button className="quiet" onClick={()=>safely(run('workspace',()=>bridge.workspace('preferences')))}>Настроить адрес</Button></div>:null}
     </main>}
     <div className="local-workspace" hidden={snapshot.workspace==='chat'}>
     <div className={'settings-layout'+(snapshot.workspace==='preferences'?' preferences-layout':'')}>
@@ -182,8 +187,11 @@ function App() {
           <div className="section-heading">{externalMcps.length > 0 && <Button icon="refresh" disabled={enabled} onClick={() => safely(discover())}>{busy === 'discover' ? 'Ищем настройки…' : 'Найти настройки'}</Button>}<Button icon="plus" className="quiet" disabled={enabled} onClick={() => setModal('mcp')}>Добавить вручную</Button></div>
           <p className="helper">Ключи и настройки запуска остаются на Mac. Для настольных MCP откройте соответствующее приложение.</p>
         </section>}
-        {section === 'preferences' && <section className="page active" aria-label="Настройки"><div className="page-heading"><div><h1>Настройки</h1><p>Чаты, внешний вид и работа AI-web на этом Mac.</p></div></div>
-          <h2 className="appearance-section-title">Сайт AI-web</h2><div className="group site-settings"><SiteForm current={snapshot.settings.webUrl} submit={(url)=>run('site',()=>bridge.site(url))} inline /></div>
+        {section === 'preferences' && showVpsSetup && snapshot.workspace === 'preferences' &&
+          <ServerSetup state={snapshot.vps} receive={receive} openSite={openSite} onClose={() => setShowVpsSetup(false)} />}
+        {section === 'preferences' && !showVpsSetup && <section className="page active" aria-label="Настройки"><div className="page-heading"><div><h1>Настройки</h1><p>Чаты, внешний вид и работа AI-web на этом Mac.</p></div></div>
+          <h2 className="appearance-section-title">Сайт AI-web</h2><div className="group site-settings"><SiteForm current={snapshot.settings.webUrl} submit={(url)=>run('site',()=>bridge.site(url))} /></div>
+          <div className="settings-vps"><Button icon="server" onClick={() => setShowVpsSetup(true)}>{snapshot.vps.phase === 'idle' ? 'Установить на свой VPS' : 'Открыть настройку VPS'}</Button></div>
           <h2 className="appearance-section-title">Обновления</h2><div className="group"><SettingsRow title="Проверять обновления" description="Новые версии приложения с сервера AI-web."><Toggle label="Проверять обновления автоматически" checked={snapshot.settings.autoCheckUpdates} onChange={(value)=>safely(run('update',()=>bridge.autoUpdates(value)))} /></SettingsRow><div className="update-settings"><p>Установлена версия {snapshot.version}. {snapshot.update.state==='checking'?'Проверяем…':snapshot.update.state==='current'?'Установлена актуальная версия.':snapshot.update.state==='available'?'Доступна '+snapshot.update.version:snapshot.update.state==='downloading'?'Скачиваем: '+snapshot.update.progress+'%':snapshot.update.state==='ready'?'Обновление готово к установке.':snapshot.update.error??''}</p><div><Button disabled={snapshot.update.state==='checking'||snapshot.update.state==='downloading'} onClick={()=>safely(run('update',()=>bridge.update('check')))}>Проверить обновления</Button>{snapshot.update.state==='available'&&<Button className="primary" onClick={()=>safely(run('update',()=>bridge.update('download')))}>Скачать обновление</Button>}{snapshot.update.state==='ready'&&<Button className="primary" onClick={()=>safely(run('update',()=>bridge.update('install')))}>Перезапустить и обновить</Button>}</div></div></div>
           <h2 className="appearance-section-title">Внешний вид</h2><div className="group appearance-settings"><div className="appearance-theme"><h3>Тема</h3><fieldset className="theme-options"><legend>Тема оформления</legend>{([['light', 'sun', 'Светлая'], ['dark', 'moon', 'Тёмная'], ['system', 'mac', 'Как в macOS']] as const).map(([value, icon, label]) => <label className="theme-choice" key={value}><input type="radio" name="theme" value={value} checked={snapshot.settings.appearance.theme === value} onChange={() => preferences({ theme: value as Theme })} /><span><Icon name={icon} />{label}</span></label>)}</fieldset></div></div>
           <h2 className="appearance-section-title">Работа приложения</h2><div className="group"><SettingsRow title="Сворачивать в строку меню" description="Окно скрывается, подключение продолжает работать. Нажатие на значок вернёт окно."><Toggle label="Сворачивать в строку меню" checked={snapshot.settings.appearance.minimizeToMenu} onChange={(minimizeToMenu) => preferences({ minimizeToMenu })} /></SettingsRow><SettingsRow title="Запускать при входе" description="Подключаться к AI-web после входа в macOS."><Toggle label="Запускать при входе в macOS" checked={draft.login} onChange={(login) => patch({ login })} disabled={enabled} /></SettingsRow></div>
@@ -203,15 +211,6 @@ function App() {
     {modal === 'name' && <NameDialog name={draft.name} onClose={() => setModal(null)} onSubmit={async (name) => { await commit({ name }); setModal(null); }} />}
     {modal === 'mcp' && <McpDialog onClose={() => setModal(null)} onSubmit={async (mcp) => { await commit({ mcps: [...draft.mcps, mcp] }); setModal(null); setNotice('MCP добавлен. Включите его, когда будете готовы.'); }} />}
   </div>;
-}
-function SiteForm({current,submit,inline=false}:{current:string;submit:(url:string)=>Promise<unknown>;inline?:boolean}) {
-  const [url,setUrl]=useState(current||'https://2.56.206.232');const [error,setError]=useState('');const [saving,setSaving]=useState(false);
-  useEffect(()=>setUrl(current||'https://2.56.206.232'),[current]);
-  return <form className={inline?'site-form':'site-form chat-empty'} onSubmit={(event)=>{event.preventDefault();setSaving(true);setError('');void submit(url.trim()).catch((problem)=>setError(problem.message)).finally(()=>setSaving(false));}}>
-    {!inline&&<><Icon name="chat" /><h1>Ваш AI-web — в приложении</h1><p>Войдите в свои чаты. Файлы, команды и MCP этого компьютера настраиваются в разделе «Этот Mac».</p></>}
-    <label className="field">Адрес сайта AI-web<input aria-label="Адрес сайта AI-web" type="url" required value={url} onChange={(event)=>setUrl(event.target.value)} placeholder="https://your-ai-web.example" /></label>
-    {error&&<p className="form-error" role="alert">{error}</p>}<Button type="submit" className="primary" disabled={saving}>{saving?'Сохраняем…':inline?'Сохранить адрес':'Открыть чаты'}</Button>
-  </form>;
 }
 function ServerDialog({ settings, profiles, onClose, onSubmit }: { settings: Settings; profiles: string[]; onClose: () => void; onSubmit: (patch: Partial<Settings>) => Promise<void> }) {
   const [host, setHost] = useState(settings.host), [user, setUser] = useState(settings.sshUser), [cliPath, setCliPath] = useState(settings.cliPath);

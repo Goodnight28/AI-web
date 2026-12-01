@@ -44,8 +44,11 @@ for ip in "$@"; do
 done
 set -- "${IPS[@]}"
 
-SSH_PORT="$(ss -tlnpH 2>/dev/null | awk '/sshd/ {split($4,a,":"); print a[length(a)]; exit}')"
-SSH_PORT="${SSH_PORT:-22}"
+if [[ -z ${SSH_PORT:-} ]]; then
+  SSH_PORT="$(ss -tlnpH 2>/dev/null | awk '/sshd/ && !p {split($4,a,":"); p=a[length(a)]} END {print p}')"
+  SSH_PORT="${SSH_PORT:-22}"
+fi
+[[ $SSH_PORT =~ ^[1-9][0-9]{0,4}$ ]] && (( SSH_PORT <= 65535 )) || { echo 'Неверный порт SSH' >&2; exit 1; }
 
 cat <<EOF
 
@@ -112,12 +115,12 @@ fi
 if ! command -v caddy >/dev/null 2>&1; then
   echo "→ Устанавливаю Caddy…"
   apt-get update -qq
-  apt-get install -y -qq debian-keyring debian-archive-keyring apt-transport-https curl gnupg >/dev/null
+  apt-get -o DPkg::Lock::Timeout=180 install -y -qq debian-keyring debian-archive-keyring apt-transport-https curl gnupg >/dev/null
   curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | gpg --dearmor --yes -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
   curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' > /etc/apt/sources.list.d/caddy-stable.list
   chmod o+r /usr/share/keyrings/caddy-stable-archive-keyring.gpg /etc/apt/sources.list.d/caddy-stable.list
   apt-get update -qq
-  apt-get install -y -qq caddy >/dev/null
+  apt-get -o DPkg::Lock::Timeout=180 install -y -qq caddy >/dev/null
 fi
 caddy version
 
@@ -125,7 +128,7 @@ TLS_MODE="${TLS_MODE:-acme}"
 write_caddyfile() {
   local tls_block
   if [[ "$1" == "acme" ]]; then
-    tls_block=$'\ttls {\n\t\tissuer acme {\n\t\t\tprofile shortlived\n\t\t}\n\t}'
+    tls_block=$'\ttls {\n\t\tissuer acme {\n\t\t\tprofile shortlived\n\t\t\tdisable_tlsalpn_challenge\n\t\t}\n\t}'
   else
     tls_block=$'\ttls internal'
   fi
@@ -135,6 +138,7 @@ write_caddyfile() {
 # Managed by claude-web/deploy/setup-root.sh
 {
 	admin localhost:2019
+	default_sni ${SERVER_IP}
 }
 
 # Every site on this IP imports this: Caddy refuses two TLS policies for one hostname.
@@ -183,6 +187,10 @@ start_caddy() {
     echo "✖ Новая конфигурация Caddy не прошла проверку, рабочая не тронута." >&2
     exit 1
   fi
+  if [[ -n ${CADDY_CONFIG_RECEIPT:-} ]]; then
+    install -m 600 /etc/caddy/Caddyfile.new "$CADDY_CONFIG_RECEIPT.new"
+    mv -f "$CADDY_CONFIG_RECEIPT.new" "$CADDY_CONFIG_RECEIPT"
+  fi
   mv /etc/caddy/Caddyfile.new /etc/caddy/Caddyfile
   chown -R caddy:caddy /var/log/caddy
   systemctl enable caddy >/dev/null 2>&1
@@ -225,7 +233,14 @@ if [[ "$TLS_MODE" == "acme" ]]; then
   echo "→ Жду сертификат Let's Encrypt для ${SERVER_IP} (до 90 секунд)…"
   ok=0
   for _ in $(seq 1 30); do
-    if echo | timeout 5 openssl s_client -connect "${SERVER_IP}:443" 2>/dev/null | openssl x509 -noout -issuer 2>/dev/null | grep -qi "let's encrypt"; then
+    if python3 - "$SERVER_IP" 2>/dev/null <<'PY'
+import socket, ssl, sys
+with socket.create_connection(('127.0.0.1', 443), timeout=5) as conn:
+    with ssl.create_default_context().wrap_socket(conn, server_hostname=sys.argv[1]) as tls:
+        issuer = dict(pair for entry in tls.getpeercert()['issuer'] for pair in entry)
+        sys.exit(0 if issuer.get('organizationName') == "Let's Encrypt" else 1)
+PY
+    then
       ok=1; break
     fi
     sleep 3
@@ -235,6 +250,10 @@ if [[ "$TLS_MODE" == "acme" ]]; then
   else
     echo "⚠ Let's Encrypt не выдал сертификат на IP. Последние сообщения Caddy:"
     journalctl -u caddy --since "-3 min" --no-pager | grep -iE "acme|error|fail" | tail -5 || true
+    if [[ ${REQUIRE_PUBLIC_TLS:-0} == 1 ]]; then
+      echo "Не удалось подтвердить доверенный HTTPS. Проверьте доступность порта 80 в панели VPS и повторите установку." >&2
+      exit 75
+    fi
     echo "→ Переключаюсь на собственный сертификат Caddy (браузер один раз покажет предупреждение)."
     echo "  Повторить попытку с Let's Encrypt позже: sudo bash $0 $*"
     write_caddyfile internal

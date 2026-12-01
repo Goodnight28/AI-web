@@ -309,6 +309,30 @@ fn host_request(app: &AppHandle, value: Value) {
                 .collect();
             reply(Ok(json!(values)));
         });
+    } else if method == "pick-ssh-key" {
+        let own = app.clone();
+        std::thread::spawn(move || {
+            let file = own
+                .dialog()
+                .file()
+                .set_title("Приватный SSH-ключ для VPS")
+                .blocking_pick_file()
+                .and_then(|p| p.into_path().ok());
+            reply(Ok(json!(file)));
+        });
+    } else if method == "restrict-ssh-key" {
+        let own = app.clone();
+        std::thread::spawn(move || {
+            let Some(file) = params.as_str() else {
+                return reply(Err("Не выбран файл ключа".into()));
+            };
+            let approved = own.dialog()
+                .message(format!("Файл {file} доступен другим пользователям. Разрешить чтение ключа только владельцу для подключения через SSH?"))
+                .title("Права доступа к SSH-ключу")
+                .buttons(tauri_plugin_dialog::MessageDialogButtons::OkCancelCustom("Ограничить доступ".into(), "Отмена".into()))
+                .blocking_show();
+            reply(Ok(json!(approved)));
+        });
     } else {
         let own = app.clone();
         let _ = app.run_on_main_thread(move || reply(host_main(&own, &method, params)));

@@ -4,6 +4,7 @@ import type { DesktopControl } from './desktop-config.ts';
 import type { DesktopPermissions } from './desktop.ts';
 import type { ChatState } from './chat-view.ts';
 import type { UpdateState } from './update-core.ts';
+import type { VpsSetupState } from './vps-setup.ts';
 
 export type Theme = 'light' | 'dark' | 'system';
 export type Section = 'overview' | 'folders' | 'mcps' | 'preferences';
@@ -28,6 +29,7 @@ export interface Snapshot {
   resolvedTheme: 'light' | 'dark'; connectionWanted: boolean; version: string;
   desktop: DesktopPermissions;
   chat: ChatState; workspace: Workspace; update: UpdateState;
+  vps: VpsSetupState;
 }
 export interface Bridge {
   initialAppearance: { theme: 'light' | 'dark' };
@@ -37,6 +39,9 @@ export interface Bridge {
   desktopPermission(kind: 'screen' | 'input' | 'refresh'): Promise<Snapshot>;
   workspace(value: Workspace): Promise<Snapshot>;
   site(url: string): Promise<Snapshot>;
+  vpsPickKey(): Promise<string | null>;
+  vpsInstall(target: { host: string; port: number; identityFile?: string }): Promise<Snapshot>;
+  vpsAccount(account: { username: string; password: string; code: string }): Promise<Snapshot>;
   chatReload(): Promise<Snapshot>;
   browserLogin(action: 'start' | 'open' | 'cancel'): Promise<Snapshot>;
   update(action: 'check' | 'download' | 'install'): Promise<Snapshot>;

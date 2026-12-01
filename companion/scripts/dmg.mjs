@@ -30,20 +30,22 @@ try {
   await run('/usr/bin/codesign', ['--force', '--deep', '--sign', '-', stagedApp]);
   await run('/usr/bin/codesign', ['--verify', '--deep', '--strict', stagedApp]);
   await fs.symlink('/Applications', path.join(staging, 'Applications'));
-  await fs.writeFile(path.join(staging, 'Установка.txt'), `AI-web ${version}\n\n0. Если запущен прежний AI-web Connect, завершите его через меню значка → Выйти.\n1. Перетащите AI-web в Applications (Программы).\n2. Откройте AI-web из Программ.\n3. Войдите в чаты AI-web. В разделе «Этот Mac» выберите SSH-профиль и папки проектов.\n\nПервый запуск\nЭта сборка пока не подписана Developer ID и не нотарифицирована Apple.\nЕсли macOS заблокировала запуск, откройте Системные настройки →\nКонфиденциальность и безопасность → Всё равно открыть.\nИнструкция Apple: https://support.apple.com/102445\n\nДля работы не нужно устанавливать Node.js, Electron или локальный Codex.\nДля запуска команд и MCP используются обычные права пользователя Mac.\n`);
+  await fs.writeFile(path.join(staging, 'Установка.txt'), `AI-web ${version}\n\n0. Если запущен прежний AI-web Connect, завершите его через меню значка → Выйти.\n1. Перетащите AI-web в Applications (Программы).\n2. Откройте AI-web из Программ.\n3. Выберите установку на чистый VPS или введите адрес готового AI-web. После входа откройте Настройки → Аккаунты и подключите выбранный сервис.\n\nПервый запуск\nЭта сборка пока не подписана Developer ID и не нотарифицирована Apple.\nЕсли macOS заблокировала запуск, откройте Системные настройки →\nКонфиденциальность и безопасность → Всё равно открыть.\nИнструкция Apple: https://support.apple.com/102445\n\nДля работы не нужно устанавливать Node.js, Electron или локальный Codex.\nДля запуска команд и MCP используются обычные права пользователя Mac.\n`);
   await run('/usr/bin/hdiutil', ['create', '-volname', productName, '-srcfolder', staging, '-ov', '-format', 'UDZO', output], { maxBuffer: 1024 * 1024 });
   await run('/usr/bin/hdiutil', ['verify', output]);
   const size = (await fs.stat(output)).size;
   const sha256 = createHash('sha256').update(await fs.readFile(output)).digest('hex');
-  await fs.mkdir(downloads, { recursive: true });
-  await fs.copyFile(output, path.join(downloads, filename + '.tmp'));
-  await fs.rename(path.join(downloads, filename + '.tmp'), path.join(downloads, filename));
   const metadata = { version, platform: 'darwin', arch: 'arm64', minimumSystemVersion: info.LSMinimumSystemVersion, filename, size, sha256, signing: 'ad-hoc', notarized: false };
-  const metadataFile = path.join(downloads, 'connect-mac-arm64.json');
-  await fs.writeFile(metadataFile + '.tmp', JSON.stringify(metadata, null, 2) + '\n');
-  await fs.rename(metadataFile + '.tmp', metadataFile);
-  await fs.writeFile(path.join(downloads, filename + '.sha256'), `${sha256}  ${filename}\n`);
-  console.log(JSON.stringify({ output, downloads, ...metadata }, null, 2));
+  if (!process.argv.includes('--local')) {
+    await fs.mkdir(downloads, { recursive: true });
+    await fs.copyFile(output, path.join(downloads, filename + '.tmp'));
+    await fs.rename(path.join(downloads, filename + '.tmp'), path.join(downloads, filename));
+    const metadataFile = path.join(downloads, 'connect-mac-arm64.json');
+    await fs.writeFile(metadataFile + '.tmp', JSON.stringify(metadata, null, 2) + '\n');
+    await fs.rename(metadataFile + '.tmp', metadataFile);
+    await fs.writeFile(path.join(downloads, filename + '.sha256'), `${sha256}  ${filename}\n`);
+  }
+  console.log(JSON.stringify({ output, ...metadata }, null, 2));
 } finally {
   await fs.rm(temporary, { recursive: true, force: true });
 }
