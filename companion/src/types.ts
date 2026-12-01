@@ -28,6 +28,7 @@ export interface Snapshot {
   resolvedTheme: 'light' | 'dark'; connectionWanted: boolean; version: string;
   desktop: DesktopPermissions;
   chat: ChatState; workspace: Workspace; update: UpdateState;
+  preferencesPage?: 'app' | 'accounts'; accounts?: ChatState;
 }
 export interface Bridge {
   initialAppearance: { theme: 'light' | 'dark' };
@@ -36,6 +37,7 @@ export interface Bridge {
   desktopControl(patch: { enabled?: boolean; input?: boolean }): Promise<Snapshot>;
   desktopPermission(kind: 'screen' | 'input' | 'refresh'): Promise<Snapshot>;
   workspace(value: Workspace): Promise<Snapshot>;
+  settingsPage(value: 'app' | 'accounts'): Promise<Snapshot>;
   site(url: string): Promise<Snapshot>;
   chatReload(): Promise<Snapshot>;
   browserLogin(action: 'start' | 'open' | 'cancel'): Promise<Snapshot>;

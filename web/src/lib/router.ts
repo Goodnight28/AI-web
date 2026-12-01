@@ -1,5 +1,6 @@
 import { useSyncExternalStore } from 'react';
 import type { Engine } from './types';
+import { openDesktopSettings } from './desktop';
 
 export type Route =
   | { name: 'home' }
@@ -89,6 +90,7 @@ export function onSamePage(fn: () => void) {
 
 /** `state` rides in history.state: survives reloads and back/forward, stays out of the URL. */
 export function navigate(path: string, replace = false, state: unknown = null) {
+  if (openDesktopSettings(path)) return;
   if (path === here() && state === null) {
     samePageListeners.forEach((fn) => fn());
     return;

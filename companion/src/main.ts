@@ -32,12 +32,14 @@ import { DESKTOP_MCP_ID, withDesktop } from './desktop-config.ts';
 import { ChatView } from './chat-view.ts';
 import { host, notify, serve, startPipe } from './host-rpc.ts';
 import { runtime } from './runtime.ts';
+import { AccountSettings } from './account-settings.ts';
 import { AppUpdater } from './updater.ts';
 import {
   DEFAULT_SITE,
   siteUrl,
   deepLink,
   browserLoginLink,
+  settingsLink,
 } from './site-policy.ts';
 import type { Workspace } from './types.ts';
 
@@ -52,6 +54,8 @@ let local: LocalComputer;
 let mcps: LocalMcps;
 let desktop: ReturnType<typeof createDesktop>;
 let chat: ChatView | undefined;
+let accounts: AccountSettings | undefined;
+let preferencesPage: 'app' | 'accounts' = 'app';
 let updater: AppUpdater;
 let workspace: Workspace = 'chat';
 const updateToken = process.env.AI_WEB_UPDATE_TOKEN;
@@ -92,6 +96,8 @@ const snapshot = (): Snapshot => ({
     ? { ...chat.status, browserLogin: chat.login?.state }
     : { state: 'setup', url: config?.webUrl ?? '', error: '' },
   update: updater?.state ?? { state: 'idle' },
+  preferencesPage,
+  accounts: accounts?.status ?? { state: 'setup', url: '', error: '' },
 });
 const desktopEnabled = () =>
   Boolean(
@@ -107,10 +113,12 @@ function showError(value: unknown) {
 function applyAppearance() {
   void host('appearance', {
     theme: config.appearance.theme,
+    resolvedTheme: resolvedTheme(),
     minimizeToMenu: config.appearance.minimizeToMenu,
   }).catch(showError);
 }
 function showWindow(section?: Section) {
+  if (section === 'preferences') preferencesPage = 'app';
   workspace = section
     ? section === 'preferences'
       ? 'preferences'
@@ -119,6 +127,18 @@ function showWindow(section?: Section) {
   if (section) notify('navigate', section);
   void host('show', {}).catch(showError);
   chat?.show(workspace === 'chat');
+  accounts?.show(workspace === 'preferences' && preferencesPage === 'accounts');
+  publish();
+}
+function showSettings(value: unknown) {
+  if (value !== 'app' && value !== 'accounts') throw new Error('Неизвестный раздел настроек');
+  preferencesPage = value;
+  workspace = 'preferences';
+  notify('navigate', 'preferences');
+  if (value === 'accounts') accounts?.open(config.webUrl);
+  chat?.show(false);
+  accounts?.show(value === 'accounts');
+  void host('show', {}).catch(showError);
   publish();
 }
 async function saveSettings() {
@@ -453,6 +473,7 @@ async function main() {
   const handle = (name: string, fn: (event: undefined, value: any) => any) =>
     handlers.set(name, (value) => fn(undefined, value));
   handle('computer:state', () => snapshot());
+  handle('computer:settings-page', (_event, value) => { showSettings(value); return snapshot(); });
   handle('computer:workspace', (_event, value) => {
     if (!['chat', 'mac', 'preferences'].includes(value))
       throw new Error('Неизвестный раздел');
@@ -469,6 +490,7 @@ async function main() {
     const next = siteUrl(value);
     config.webUrl = next;
     await saveSettings();
+    accounts?.reset();
     chat?.open(config.webUrl);
     publish();
     return snapshot();
@@ -659,17 +681,26 @@ async function main() {
     return snapshot();
   });
   handlers.set('native:theme', (value) => {
+    if (systemDark === (value === true)) return;
     systemDark = value === true;
+    applyAppearance();
     publish();
   });
   handlers.set('native:invalidate', () => desktop.controller.invalidate());
   handlers.set('native:chat', (value) => chat?.native(value));
+  handlers.set('native:settings-open', showSettings);
+  handlers.set('native:settings', (value) => {
+    if (value.login) { showWindow(); chat?.native(value); }
+    else accounts?.native(value);
+  });
   handlers.set('native:new-chat', () => {
     showWindow();
     chat?.open(config.webUrl, '/');
   });
   handlers.set('native:show', (section) => showWindow(section));
   handlers.set('native:link', (value) => {
+    const settings = settingsLink(value);
+    if (settings) { showSettings(settings); return; }
     const callback = browserLoginLink(value);
     if (callback) {
       if (chat?.login?.callback(callback)) showWindow();
@@ -688,6 +719,7 @@ async function main() {
     return fn(value);
   });
   chat = new ChatView(publish, () => showWindow('preferences'));
+  accounts = new AccountSettings(publish);
   chat.open(config.webUrl);
   await refreshManifest();
   applyAppearance();

@@ -1,14 +1,14 @@
 {
   "name": "ai-web-connect",
   "productName": "AI-web",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "private": true,
   "type": "module",
   "scripts": {
     "build": "node build.mjs",
     "start": "npm run build && tauri dev --no-watch",
     "typecheck": "tsc --noEmit",
-    "test": "node --test tests/policy-update.test.ts tests/desktop.test.ts ../server/src/computer-mcp-config.test.ts tests/browser-login.test.ts tests/tauri-login.test.ts",
+    "test": "node --test tests/policy-update.test.ts tests/desktop.test.ts ../server/src/computer-mcp-config.test.ts tests/browser-login.test.ts tests/tauri-login.test.ts tests/settings.test.ts",
     "dmg": "node scripts/dmg.mjs",
     "update:release": "node scripts/update-release.mjs",
     "release:mac": "npm run package && npm run dmg && npm run update:release",

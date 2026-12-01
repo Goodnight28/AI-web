@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { ComputerSettings } from './ComputerSettings';
+import { desktopMode, nativeTheme } from '../lib/desktop';
 import { api } from '../lib/api';
 import { fmtDateTime, relTime } from '../lib/format';
 import { loadBootstrap, useStore } from '../lib/store';
@@ -13,6 +14,8 @@ interface WebSession { id: string; ip: string; device: string; createdAt: number
 interface Account { installed: boolean; loggedIn: boolean; plan?: string }
 
 export function getTheme(): 'dark' | 'light' | 'system' {
+  const desktop = nativeTheme();
+  if (desktop) return desktop;
   try {
     return (localStorage.getItem('theme') as any) || 'system';
   } catch {
@@ -28,11 +31,12 @@ export function syncThemeColor() {
 }
 
 export function applyTheme(t: 'dark' | 'light' | 'system') {
+  t = nativeTheme() ?? t;
   if (t === 'system') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme', t);
   syncThemeColor();
   try {
-    localStorage.setItem('theme', t);
+    if (!nativeTheme()) localStorage.setItem('theme', t);
   } catch {
     /* ignore */
   }
@@ -95,7 +99,7 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
     catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); }
   }
   const others = sessions.filter((s) => !s.current).length;
-  return <div className="page">
+  return <div className={'page' + (desktopMode().settings ? ' desktop-settings-page' : '')}>
     <header className="chat-header"><div className="chat-header-main"><button className="icon-btn only-mobile" onClick={onMenu} aria-label="Меню"><IconMenu /></button><h2 className="chat-title">Настройки</h2></div></header>
     <div className="page-body narrow settings-page">
       <ComputerSettings />
@@ -115,7 +119,7 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
         })}<GeminiAccount /><GitHubAccount /></div>
         {browserReason && <p className="footnote settings-browser-note">{browserReason}</p>}
       </section>
-      <section className="settings-section" aria-labelledby="settings-appearance"><h3 id="settings-appearance">Оформление</h3><div className="settings-themes" role="group" aria-label="Тема оформления">{(['system', 'light', 'dark'] as const).map((t) => <button key={t} className={`settings-theme ${theme === t ? 'selected' : ''}`} aria-pressed={theme === t} onClick={() => { setTheme(t); applyTheme(t); }}><span className={`settings-theme-preview preview-${t}`} aria-hidden="true"><span className="theme-window"><span className="theme-dots"><i /><i /><i /></span><span className="theme-sidebar"><i /><i /><i /></span><span className="theme-content"><i /><i /><i /></span></span></span><span className="settings-theme-label">{t === 'system' ? 'Системная' : t === 'light' ? <><IconSun size={14} /> Светлая</> : <><IconMoon size={14} /> Тёмная</>}</span>{theme === t && <span className="settings-theme-check" aria-hidden="true">✓</span>}</button>)}</div></section>
+      {!desktopMode().desktop && <section className="settings-section" aria-labelledby="settings-appearance"><h3 id="settings-appearance">Оформление</h3><div className="settings-themes" role="group" aria-label="Тема оформления">{(['system', 'light', 'dark'] as const).map((t) => <button key={t} className={`settings-theme ${theme === t ? 'selected' : ''}`} aria-pressed={theme === t} onClick={() => { setTheme(t); applyTheme(t); }}><span className={`settings-theme-preview preview-${t}`} aria-hidden="true"><span className="theme-window"><span className="theme-dots"><i /><i /><i /></span><span className="theme-sidebar"><i /><i /><i /></span><span className="theme-content"><i /><i /><i /></span></span></span><span className="settings-theme-label">{t === 'system' ? 'Системная' : t === 'light' ? <><IconSun size={14} /> Светлая</> : <><IconMoon size={14} /> Тёмная</>}</span>{theme === t && <span className="settings-theme-check" aria-hidden="true">✓</span>}</button>)}</div></section>}
       <section className="settings-section" aria-labelledby="settings-devices"><h3 id="settings-devices">Устройства</h3><details className="settings-devices card"><summary><span className="settings-device-mark"><DevicesIcon /></span><span className="settings-device-heading"><strong>Активные устройства</strong><span>{sessionError ? 'Не удалось загрузить' : others ? `Это устройство и ещё ${others}` : 'Это устройство'}</span></span><IconChevron size={20} /></summary>
         {sessionError && <p className="settings-account-error">{sessionError}<button className="link-btn" onClick={() => void loadSessions()}>Повторить</button></p>}
         <ul className="web-sessions">{sessions.map((s) => <li key={s.id}><div><div className="ws-device">{s.device} {s.current && <span className="badge ok">это устройство</span>}</div><div className="muted small">{s.ip} · вход {fmtDateTime(s.createdAt)} · активность {relTime(s.lastSeenAt)}</div></div>{!s.current && <button className="btn btn-small" disabled={busy} onClick={() => void revoke(s.id)}>Завершить</button>}</li>)}</ul>
