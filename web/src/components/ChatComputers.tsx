@@ -25,16 +25,18 @@ export function ChatComputers({ id }: { id: string }) {
     setBusy(true); setError('');
     try {
       const result = await api.post<{ computer: ComputerBindingView }>(`/api/sessions/${id}/computer`, { ...value, revision: expectedRevision });
-      patchSession(id, { computer: result.computer, cwd: result.computer.cwd });
+      patchSession(id, { computer: result.computer, ...(result.computer.workspace === 'vps' ? {} : { cwd: result.computer.cwd }) });
       if (close) setOpen(false);
     } catch (error) { setError((error as Error).message); }
     finally { setBusy(false); }
   }
   return <>
     <div className="chat-computers" role="group" aria-label="Где выполнять действия">
-      <label htmlFor={`${controlId}-commands`}>Команды на<select id={`${controlId}-commands`} disabled={busy} value={selection.primaryComputerId} onChange={(event) => void save({ ...selection, primaryComputerId: event.target.value }, computer.revision ?? 0)}>{selection.targets.map((target) => <option key={target.computerId} value={target.computerId}>{name(target.computerId)}</option>)}</select></label>
-      <label htmlFor={`${controlId}-files`}>Файлы на<select id={`${controlId}-files`} disabled={busy} value={selection.fileComputerId} title={selection.targets.find((target) => target.computerId === selection.fileComputerId)?.cwd} onChange={(event) => void save({ ...selection, fileComputerId: event.target.value }, computer.revision ?? 0)}>{selection.targets.map((target) => <option key={target.computerId} value={target.computerId}>{name(target.computerId)}</option>)}</select></label>
-      <button type="button" className="btn btn-small" disabled={busy} onClick={() => { setDraft(computerSelection(computer)); setRevision(computer.revision ?? 0); setError(''); setOpen(true); }}>Компьютеры ({selection.targets.length})</button>
+      {computer.workspace === 'vps' ? <span className="computer-picker-hint">Файлы и команды на VPS</span> : <>
+        <label htmlFor={`${controlId}-commands`}>Команды на<select id={`${controlId}-commands`} disabled={busy} value={selection.primaryComputerId} onChange={(event) => void save({ ...selection, primaryComputerId: event.target.value }, computer.revision ?? 0)}>{selection.targets.map((target) => <option key={target.computerId} value={target.computerId}>{name(target.computerId)}</option>)}</select></label>
+        <label htmlFor={`${controlId}-files`}>Файлы на<select id={`${controlId}-files`} disabled={busy} value={selection.fileComputerId} title={selection.targets.find((target) => target.computerId === selection.fileComputerId)?.cwd} onChange={(event) => void save({ ...selection, fileComputerId: event.target.value }, computer.revision ?? 0)}>{selection.targets.map((target) => <option key={target.computerId} value={target.computerId}>{name(target.computerId)}</option>)}</select></label>
+      </>}
+      <button type="button" className="btn btn-small" disabled={busy} onClick={() => { setDraft(computerSelection(computer)); setRevision(computer.revision ?? 0); setError(''); setOpen(true); }}>{computer.workspace === 'vps' ? 'Компьютеры для MCP' : 'Компьютеры'} ({selection.targets.length})</button>
       {error && !open && <span className="chat-computers-error" role="alert">{error}</span>}
     </div>
     {open && <Modal title="Компьютеры этого чата" onClose={() => { if (!busy) setOpen(false); }} dismissible={!busy}>

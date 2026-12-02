@@ -85,17 +85,31 @@ export class ComputerManager {
     this.save(); this.changed();
   }
   describe(binding: ComputerBinding): ComputerBindingView {
-    return { ...binding, name: this.data.computers[binding.computerId]?.name ?? 'Компьютер', targets: bindingTargets(binding).map((target) => ({ ...target, name: this.data.computers[target.computerId]?.name ?? 'Компьютер', online: this.peers.has(target.computerId) && !this.data.computers[target.computerId]?.disabled, commands: Boolean(this.data.computers[target.computerId]?.commands) })) };
+    return { ...binding, name: this.data.computers[binding.computerId]?.name ?? 'Компьютер', targets: bindingTargets(binding).map((target) => ({ ...target, name: this.data.computers[target.computerId]?.name ?? 'Компьютер', online: this.peers.has(target.computerId) && !this.data.computers[target.computerId]?.disabled, commands: binding.workspace !== 'vps' && Boolean(this.data.computers[target.computerId]?.commands) })) };
   }
-  private checkTarget(manifest: ComputerManifest, target: ComputerTarget) {
+  private peerBinding(manifest: ComputerManifest, target: ComputerTarget, id: string, workspace?: 'vps'): ComputerBinding {
+    if (workspace === 'vps') {
+      if (manifest.rootlessMcp === true) return { ...target, id, workspace };
+      // Older Connect versions require a shared directory to start an MCP. The
+      // directory is only sent to that peer; the chat's tools and cwd stay on the VPS.
+      const root = manifest.roots[0];
+      if (!root) throw new ComputerError(409, manifest.name + ': обновите AI-web Connect для работы с MCP без общей папки');
+      return { ...target, id, workspace, rootId: root.id, cwd: root.path };
+    }
     if (!manifest.roots.some((root) => root.id === target.rootId)) throw new ComputerError(403, manifest.name + ': доступ к папке отключён');
-    if (!target.mcpIds.every((id) => manifest.mcps.some((mcp) => mcpIds(mcp).includes(id) && mcp.enabled && !mcp.error))) throw new ComputerError(403, manifest.name + ': выбран недоступный MCP');
+    return { ...target, id };
   }
   private async selection(value: any, id: string, previous?: ComputerBinding) {
+    const workspace = value?.workspace ?? previous?.workspace;
+    if (workspace !== undefined && workspace !== 'vps') throw new ComputerError(400, 'Неизвестный режим рабочей папки');
+    if (previous && workspace !== previous.workspace) throw new ComputerError(409, 'Для смены места работы создайте новый чат');
     const entries = Array.isArray(value?.targets) ? value.targets : [value];
     if (!entries.length || entries.length > 32) throw new ComputerError(400, 'Выберите от 1 до 32 компьютеров');
     const targets: ComputerTarget[] = entries.map((entry: any) => {
-      if (!entry || typeof entry.computerId !== 'string' || typeof entry.rootId !== 'string' || typeof entry.cwd !== 'string' || !path.posix.isAbsolute(entry.cwd) || !Array.isArray(entry.mcpIds) || !entry.mcpIds.every((id: unknown) => typeof id === 'string')) throw new ComputerError(400, 'Выберите компьютер, папку и MCP');
+      if (!entry || typeof entry.computerId !== 'string' || !Array.isArray(entry.mcpIds) || !entry.mcpIds.every((id: unknown) => typeof id === 'string')) throw new ComputerError(400, 'Выберите компьютер и MCP');
+      if (workspace === 'vps') {
+        if (entry.rootId !== '' || entry.cwd !== '') throw new ComputerError(400, 'Рабочая папка этого чата находится на VPS');
+      } else if (typeof entry.rootId !== 'string' || typeof entry.cwd !== 'string' || !path.posix.isAbsolute(entry.cwd)) throw new ComputerError(400, 'Выберите рабочую папку на компьютере');
       return { computerId: entry.computerId, rootId: entry.rootId, cwd: entry.cwd, mcpIds: [...new Set<string>(entry.mcpIds)] };
     });
     if (new Set(targets.map((target) => target.computerId)).size !== targets.length) throw new ComputerError(400, 'Компьютер выбран несколько раз');
@@ -107,23 +121,29 @@ export class ComputerManager {
       // An unchanged grant can remain in a chat while that Mac is asleep.
       const unchanged = previous && bindingTargets(previous).some((old) => targetKey(old) === targetKey(target));
       if (unchanged) return;
-      const manifest = this.manifest(target.computerId);
-      this.checkTarget(manifest, target);
+      const validate = () => {
+        const manifest = this.manifest(target.computerId);
+        if (!target.mcpIds.every((id) => manifest.mcps.some((mcp) => mcpIds(mcp).includes(id) && mcp.enabled && !mcp.error))) throw new ComputerError(403, manifest.name + ': выбран недоступный MCP');
+        return this.peerBinding(manifest, target, id, workspace);
+      };
+      const local = validate();
       const peer = this.peers.get(target.computerId)!;
-      await peer.request('validate', { binding: { id, ...target } }, 10000);
-      if (!this.owns(peer, target.computerId)) throw new ComputerError(409, manifest.name + ': соединение изменилось');
-      this.checkTarget(this.manifest(target.computerId), target);
+      await peer.request('validate', { binding: local }, 10000);
+      if (!this.owns(peer, target.computerId)) throw new ComputerError(409, 'Соединение с компьютером изменилось');
+      validate();
     }));
-    return { ...primary, targets, fileComputerId };
+    return { ...primary, targets, fileComputerId, ...(workspace ? { workspace: 'vps' as const } : {}) };
+  }
+  private storeNew(binding: ComputerBinding) {
+    const cwd = binding.workspace === 'vps' ? undefined : path.join(DATA_DIR, 'computer-chats', binding.id);
+    if (cwd) fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
+    this.data.computerBindings[binding.id] = binding;
+    this.save();
+    return { binding, cwd };
   }
   async create(value: any) {
     const id = randomUUID();
-    const binding: ComputerBinding = { id, revision: 0, ...await this.selection(value, id) };
-    const cwd = path.join(DATA_DIR, 'computer-chats', id);
-    fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
-    this.data.computerBindings[id] = binding;
-    this.save();
-    return { binding, cwd };
+    return this.storeNew({ id, revision: 0, ...await this.selection(value, id) });
   }
   async update(sessionId: string, value: any) {
     const previous = this.forSession(sessionId);
@@ -148,18 +168,14 @@ export class ComputerManager {
     const binding = this.binding(bindingId);
     // Retaining offline computers does not block forking a chat on another Mac.
     const id = randomUUID();
-    const selected = await this.selection({ targets: bindingTargets(binding), primaryComputerId: binding.computerId, fileComputerId: binding.fileComputerId }, id, binding);
-    const clone: ComputerBinding = { id, ...selected };
-    const cwd = path.join(DATA_DIR, 'computer-chats', id);
-    fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
-    this.data.computerBindings[id] = clone; this.save();
-    return { binding: clone, cwd };
+    const selected = await this.selection({ targets: bindingTargets(binding), primaryComputerId: binding.computerId, fileComputerId: binding.fileComputerId, workspace: binding.workspace }, id, binding);
+    return this.storeNew({ id, ...selected });
   }
   detach(bindingId: string) { delete this.binding(bindingId).sessionId; this.save(); }
   release(bindingId: string) {
-    this.binding(bindingId);
+    const binding = this.binding(bindingId);
     delete this.data.computerBindings[bindingId]; this.save();
-    if (/^[0-9a-f-]{36}$/.test(bindingId)) fs.rmSync(path.join(DATA_DIR, 'computer-chats', bindingId), { recursive: true, force: true });
+    if (binding.workspace !== 'vps' && /^[0-9a-f-]{36}$/.test(bindingId)) fs.rmSync(path.join(DATA_DIR, 'computer-chats', bindingId), { recursive: true, force: true });
   }
   private selected(binding: ComputerBinding, computerId: unknown, file = false): ComputerTarget {
     const id = computerId === undefined ? (file ? binding.fileComputerId ?? binding.computerId : binding.computerId) : computerId;
@@ -180,7 +196,7 @@ export class ComputerManager {
     const targets = bindingTargets(binding);
     // Keep generic schemas stable for an engine that cached tools/list before
     // another Mac was added. Execution still checks that Mac's live permissions.
-    const builtins = [...FILE_TOOLS, ...COMMAND_TOOLS].map((tool) => ({ ...tool, inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties, computerId: { type: 'string', description: 'ID from list_computers. Use the computer named by the user, or its current command/file default. No fallback to another Mac.' } } } }));
+    const builtins = binding.workspace === 'vps' ? [] : [...FILE_TOOLS, ...COMMAND_TOOLS].map((tool) => ({ ...tool, inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties, computerId: { type: 'string', description: 'ID from list_computers. Use the computer named by the user, or its current command/file default. No fallback to another Mac.' } } } }));
     return [...DISCOVERY_TOOLS, ...builtins, ...targets.flatMap((target) => this.mcps(binding, target).flatMap((mcp) => mcp.tools.map((tool) => ({ ...tool, name: this.forwardedName(binding, target, mcp.id, tool.name), description: '[' + (this.data.computers[target.computerId]?.name ?? target.computerId) + ' · ' + mcp.name + '] ' + (tool.description ?? tool.name) }))))];
   }
   pending(sessionId: string) { return [...this.approvals.values()].filter((item) => item.sessionId === sessionId).map((item) => item.request); }
@@ -236,7 +252,16 @@ export class ComputerManager {
   async call(bindingId: string, name: string, args: Record<string, unknown>, operationId: string): Promise<ToolResult> {
     const binding = this.binding(bindingId);
     if (!binding.sessionId) throw new ComputerError(403, 'Инструмент недоступен этому чату');
-    if (name === 'list_computers') return textResult({ computers: this.describe(binding).targets.map((target) => ({ ...target, mcps: this.mcps(binding, target).map((mcp) => ({ id: mcp.id, name: mcp.name, tools: mcp.tools.length })) })), defaults: { commands: binding.computerId, files: binding.fileComputerId ?? binding.computerId } });
+    if (name === 'list_computers') {
+      const onVps = binding.workspace === 'vps';
+      const computers = this.describe(binding).targets.map((target) => {
+        const info = onVps ? { computerId: target.computerId, name: target.name, online: target.online } : target;
+        const mcps = this.mcps(binding, target).map((mcp) => ({ id: mcp.id, name: mcp.name, tools: mcp.tools.length }));
+        return { ...info, mcps };
+      });
+      const defaults = onVps ? { commands: 'vps', files: 'vps' } : { commands: binding.computerId, files: binding.fileComputerId ?? binding.computerId };
+      return textResult({ computers, workspace: binding.workspace, defaults });
+    }
     if (name === 'list_mcp_tools') {
       const target = this.selected(binding, args.computerId);
       const mcps = this.mcps(binding, target).filter((mcp) => args.mcpId === undefined || (typeof args.mcpId === 'string' && mcpIds(mcp).includes(args.mcpId)));
@@ -245,6 +270,7 @@ export class ComputerManager {
     }
     const file = FILE_TOOLS.some((tool) => tool.name === name);
     const command = COMMAND_TOOLS.some((tool) => tool.name === name);
+    if (binding.workspace === 'vps' && (file || command)) throw new ComputerError(403, 'Файлы и команды этого чата находятся на VPS. Используйте инструменты рабочей папки сервера.');
     let target: ComputerTarget;
     let localName = name;
     let input = args;
@@ -270,36 +296,38 @@ export class ComputerManager {
       const latest = this.binding(bindingId);
       if (latest.sessionId !== binding.sessionId || !bindingTargets(latest).some((item) => targetKey(item) === selectedKey)) throw new ComputerError(403, 'Доступ к этому компьютеру или папке изменился');
       const manifest = this.manifest(target.computerId);
-      if (!manifest.roots.some((root) => root.id === target.rootId)) throw new ComputerError(403, 'Доступ к папке отключён на компьютере');
       if (command && !manifest.commands) throw new ComputerError(403, manifest.name + ': запуск команд отключён в Connect');
-      const local: ComputerBinding = { id: bindingId, sessionId: binding.sessionId, ...target };
+      const { id, ...destination } = this.peerBinding(manifest, target, bindingId, binding.workspace);
+      const local = { id, sessionId: binding.sessionId, ...destination };
       const tool = toolsFor(manifest, local).find((tool) => tool.name === localName);
       if (!tool) throw new ComputerError(403, 'Доступ к инструменту отключён на этом компьютере');
       return { manifest, local, tool };
     };
-    const { manifest, tool } = current();
+    const { manifest, tool, local } = current();
     const sessionId = binding.sessionId;
     const mode = this.mode(sessionId);
     const readOnly = tool.annotations?.readOnlyHint === true && !tool.annotations?.destructiveHint;
     const write = file && ['write_file', 'edit_file', 'create_directory'].includes(name);
     if (mode === 'plan' && !readOnly) throw new ComputerError(403, 'В режиме плана доступны инструменты чтения');
-    const rule = bindingId + ':' + selectedKey + ':' + localName + (name === 'run_command' ? ':' + String(input.command) : '');
+    const rule = bindingId + ':' + targetKey(local) + ':' + localName + (name === 'run_command' ? ':' + String(input.command) : '');
     const needsApproval = !readOnly && mode !== 'bypassPermissions' && mode !== 'auto' && !(mode === 'acceptEdits' && write) && !this.allowed.has(rule);
     if (needsApproval) {
       if (mode === 'dontAsk') throw new ComputerError(403, 'Действие требует подтверждения и запрещено текущим режимом');
       const toolName = name === 'run_command' ? 'Bash' : name === 'write_file' ? 'Write' : name === 'edit_file' ? 'Edit' : 'MCP';
       const preview = toolName === 'Edit' ? { file_path: input.path, old_string: input.oldText, new_string: input.newText } : toolName === 'Write' ? { file_path: input.path, content: input.content } : input;
-      const decision = await this.approval(sessionId, toolName, preview, manifest.name + ' · ' + target.cwd + ' · ' + (tool.description ?? name), true, target.computerId);
+      const decision = await this.approval(sessionId, toolName, preview, [manifest.name, target.cwd, tool.description ?? name].filter(Boolean).join(' · '), true, target.computerId);
       if (decision.decision === 'deny') throw new ComputerError(403, decision.message || 'Пользователь запретил действие');
       if (decision.decision === 'allow_always') this.allowed.add(rule);
     }
     if (this.interrupted.has(sessionId)) throw new ComputerError(409, 'Действие отменено');
     if (this.mode(sessionId) !== mode) throw new ComputerError(409, 'Режим разрешений изменился. Повторите запрос в текущем режиме.');
     const checked = current();
+    if (targetKey(checked.local) !== targetKey(local)) throw new ComputerError(409, 'Настройки папки на компьютере изменились. Повторите действие.');
     try {
       const result: ToolResult = await this.peers.get(target.computerId)!.request('execute', { operationId, binding: checked.local, tool: localName, arguments: input } satisfies Operation);
-      return { ...result, content: [...result.content, { type: 'text', text: 'Computer: ' + checked.manifest.name + ' (' + target.computerId + '). Project: ' + target.cwd }], _meta: { ...result._meta, computerId: target.computerId, computerName: checked.manifest.name, cwd: target.cwd } };
-    } catch (error) { throw new ComputerError(503, checked.manifest.name + ': ' + (error as Error).message + ' Операция ' + operationId + '. Перед повтором команды проверьте list_commands на этом Mac.'); }
+      const source = 'Computer: ' + checked.manifest.name + ' (' + target.computerId + ').' + (target.cwd ? ' Project: ' + target.cwd : '');
+      return { ...result, content: [...result.content, { type: 'text', text: source }], _meta: { ...result._meta, computerId: target.computerId, computerName: checked.manifest.name, ...(target.cwd ? { cwd: target.cwd } : {}) } };
+    } catch (error) { throw new ComputerError(503, checked.manifest.name + ': ' + (error as Error).message + ' Операция ' + operationId + '.' + (command ? ' Перед повтором команды проверьте list_commands на этом Mac.' : '')); }
   }
   stop() { for (const peer of this.peers.values()) peer.close(); for (const pending of this.approvals.values()) pending.resolve({ decision: 'deny' }); this.approvals.clear(); }
 }

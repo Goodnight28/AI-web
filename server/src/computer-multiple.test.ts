@@ -32,7 +32,14 @@ async function rig() {
   function register(machine: typeof machines[number], owner = manager) {
     let remote: ComputerPeer;
     const server = new ComputerPeer((message) => void remote.receive(message), async () => ({}));
-    remote = new ComputerPeer((message) => void server.receive(message), async (method, params) => method === 'validate' ? (await machine.local.project(params.binding), {}) : machine.local.execute(params));
+    remote = new ComputerPeer((message) => void server.receive(message), async (method, params) => {
+      if (method === 'validate') {
+        if (machine.manifest.rootlessMcp) await machine.local.validate(params.binding);
+        else await machine.local.project(params.binding); // Existing Connect releases require a shared root.
+        return {};
+      }
+      return machine.local.execute(params);
+    });
     machine.server = server; machine.remote = remote;
     owner.register({ protocolVersion: PROTOCOL_VERSION, manifest: machine.manifest }, server);
   }
@@ -68,6 +75,50 @@ test('one chat routes file and command defaults to different computers and expli
     assert.match(String(result.content.at(-1)?.text), /Mac mini/);
     await assert.rejects(r.call('write_file', { computerId: r.c.manifest.id, path: 'escape', content: 'no', expectedHash: null }), /не подключён/);
   } finally { await r.close(); }
+});
+
+test('VPS workspace exposes only selected MCPs on multiple Macs, including one with no shared directory', async () => {
+  const r = await rig(); const app = Fastify(); registerComputerRoutes(app, r.manager);
+  try {
+    r.a.manifest.roots = []; r.register(r.a);
+    const selection = { ...r.selection, workspace: 'vps', targets: r.selection.targets.map((target) => ({ ...target, rootId: '', cwd: '' })) };
+    await assert.rejects(r.manager.create(selection), /обновите AI-web Connect/);
+    r.a.manifest.rootlessMcp = true; r.register(r.a);
+    const { binding, cwd } = await r.manager.create(selection);
+    const sessionId = randomUUID(); r.manager.attach(binding.id, sessionId);
+    const call = (name: string, args: Record<string, unknown> = {}) => r.manager.call(binding.id, name, args, randomUUID());
+    assert.equal(cwd, undefined);
+    assert.equal(binding.workspace, 'vps');
+    await assert.rejects(fs.stat(path.join(directory, 'computer-chats', binding.id)), { code: 'ENOENT' });
+    const discovery = value(await call('list_computers'));
+    assert.deepEqual(discovery.defaults, { files: 'vps', commands: 'vps' });
+    assert.ok(discovery.computers.every((computer: ComputerTarget & { commands: boolean }) => !computer.commands && !computer.cwd && !computer.rootId));
+    const catalog = r.manager.tools(binding.id);
+    for (const name of ['read_file', 'write_file', 'run_command']) {
+      assert.ok(!catalog.some((tool) => tool.name === name));
+      await assert.rejects(call(name, { computerId: r.a.target.computerId }), /VPS/);
+      await assert.rejects(r.a.local.execute({ binding, operationId: randomUUID(), tool: name, arguments: {} }), /только MCP/);
+    }
+    const select = (computerId: string, toolName: string) => ({ computerId, mcpId: 'same-mcp', toolName, arguments: {} });
+    for (const machine of [r.a, r.b]) {
+      assert.equal(value(await call('call_mcp', select(machine.manifest.id, 'echo'))).name, machine.manifest.name);
+    }
+    const direct = catalog.find((tool) => tool.description?.includes('MacBook · Shared name') && tool.description.endsWith('echo'));
+    assert.equal(value(await call(direct!.name)).name, 'MacBook');
+    assert.equal((await app.inject({ url: '/api/sessions/' + sessionId + '/computer/file?path=private.txt' })).statusCode, 403);
+    r.mode('default');
+    const pending = call('call_mcp', select(r.a.manifest.id, 'change'));
+    assert.equal(r.manager.pending(sessionId).length, 1);
+    r.manager.respond(sessionId, r.manager.pending(sessionId)[0].id, { decision: 'deny' });
+    await assert.rejects(pending, /запретил/);
+    const limited = await r.manager.update(sessionId, { ...selection, targets: selection.targets.map((target) => ({ ...target, mcpIds: [] })) });
+    assert.equal(limited.workspace, 'vps');
+    await assert.rejects(call(direct!.name), /недоступен/);
+    await assert.rejects(call('call_mcp', select(r.b.manifest.id, 'echo')), /не подключён/);
+    const fork = await r.manager.clone(binding.id);
+    assert.equal(fork.binding.workspace, 'vps'); assert.equal(fork.cwd, undefined);
+    r.manager.release(fork.binding.id);
+  } finally { await app.close(); await r.close(); }
 });
 
 test('duplicate MCP names stay isolated and the stable MCP dispatcher works after adding a computer', async () => {

@@ -4,6 +4,7 @@ import { ENGINE_NAMES, chatEngine, compact, money, shortPath } from '../lib/form
 import { copyWithToast } from '../lib/markdown';
 import { toast } from '../lib/toast';
 import { filesUrl } from '../lib/files';
+import { usesComputerFiles } from '../lib/computers';
 import { navigate } from '../lib/router';
 import { openTerminal } from '../lib/terminals';
 import { ScrollingTitle } from './ScrollingTitle';
@@ -11,7 +12,7 @@ import type { RunnerState, SessionItem } from '../lib/types';
 import { IconArchive, IconClaude, IconCopy, IconEdit, IconFolder, IconMenu, IconMore, IconOpenAI, IconSparkle, IconTerminal, IconUnarchive } from './icons';
 
 export function ChatTabs({ id, tab }: { id: string; tab?: 'changes' | 'browser' }) {
-  const remote = useStore((s) => Boolean(s.sessions.get(id)?.computer));
+  const remote = useStore((s) => usesComputerFiles(s.sessions.get(id)?.computer));
   if (remote && !tab) return null;
   return (
     <nav className="chat-tabs" aria-label="Разделы чата">
@@ -71,6 +72,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
   const Mark = engine === 'gemini' ? IconSparkle : engine === 'codex' ? IconOpenAI : IconClaude;
   const cost = engine === 'gemini' ? null : session?.cost ?? runner?.lastResult?.costUsd ?? null;
   const computer = session?.computer;
+  const macFiles = usesComputerFiles(computer);
   const online = useStore((s) => computer ? s.computers.find((item) => item.id === computer.computerId)?.online : false);
 
   async function saveTitle() {
@@ -120,7 +122,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
             </h2>
           )}
           <div className="chat-sub">
-            {computer && <span className="badge" title={online ? 'Компьютер подключён' : 'Компьютер отключён'}>{computer.name}{(computer.targets?.length ?? 1) > 1 ? ` +${computer.targets.length - 1}` : online ? '' : ' · не в сети'}</span>}
+            {computer && <span className="badge" title={online ? 'Компьютер подключён' : 'Компьютер отключён'}>{computer.workspace === 'vps' && 'MCP · '}{computer.name}{(computer.targets?.length ?? 1) > 1 ? ` +${computer.targets.length - 1}` : online ? '' : ' · не в сети'}</span>}
             <span className="ellipsis" title={session?.cwd || runner?.cwd || ''}>{names[session?.cwd || runner?.cwd || ''] || shortPath(session?.cwd || runner?.cwd, home)}</span>
             {session?.live && (
               <span className="badge" title="Открыт в терминале">
@@ -170,7 +172,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
                   <IconTerminal size={14} /> Продолжить в терминале
                 </button>
               )}
-              {!computer && <button
+              {!macFiles && <button
                 role="menuitem"
                 onClick={() => {
                   setMenu(false);
@@ -179,7 +181,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
               >
                 <IconTerminal size={14} /> Терминал в папке чата
               </button>}
-              {!computer && (session?.cwd || runner?.cwd) && (
+              {!macFiles && (session?.cwd || runner?.cwd) && (
                 <button
                   role="menuitem"
                   onClick={() => {
