@@ -25,6 +25,8 @@ export interface ComputerManifest {
   platform: string;
   roots: ComputerRoot[];
   commands: boolean;
+  /** Connect can serve selected MCPs without a local project directory. */
+  rootlessMcp?: boolean;
   mcps: ComputerMcp[];
 }
 export interface ComputerInfo extends ComputerManifest { online: boolean; disabled: boolean; lastSeenAt: number }
@@ -36,13 +38,14 @@ export interface ComputerTarget {
 }
 export interface ComputerBinding extends ComputerTarget {
   id: string;
+  workspace?: 'vps';
   /** Absent in existing single-computer chats. The top-level target is the command default. */
   targets?: ComputerTarget[];
   fileComputerId?: string;
   revision?: number;
   sessionId?: string;
 }
-export interface ComputerSelection { targets: ComputerTarget[]; primaryComputerId: string; fileComputerId: string }
+export interface ComputerSelection { targets: ComputerTarget[]; primaryComputerId: string; fileComputerId: string; workspace?: 'vps' }
 export interface ComputerBindingView extends ComputerBinding {
   name: string;
   targets: Array<ComputerTarget & { name: string; online: boolean; commands: boolean }>;
@@ -144,7 +147,7 @@ export const COMMAND_TOOLS = [
   tool('stop_command', 'Stop a command and its child processes on the connected computer.', { commandId: { type: 'string' } }, ['commandId']),
 ];
 export const DISCOVERY_TOOLS = [
-  tool('list_computers', 'List the computers allowed in this chat, their project directories, online state, selected MCPs, and the current defaults for commands and files. Call this before choosing where to act. Use explicit computerId on file and command calls.', {}, [], true),
+  tool('list_computers', 'List the computers allowed in this chat, their online state and selected MCPs, and where project files and commands run. Use the computerId when invoking a tool on a particular computer.', {}, [], true),
   tool('list_mcp_tools', 'List selected MCP tools and their input schemas on a chat computer, including newly added computers. This only lists tools; it does not execute them.', { computerId: { type: 'string' }, mcpId: { type: 'string' } }, [], true),
   tool('call_mcp', 'Invoke a selected MCP tool on one specific chat computer. Discover computerId with list_computers and mcpId/toolName/input schema with list_mcp_tools. Pass the MCP tool input under arguments.', { computerId: { type: 'string' }, mcpId: { type: 'string' }, toolName: { type: 'string' }, arguments: { type: 'object', additionalProperties: true } }, ['computerId', 'mcpId', 'toolName', 'arguments']),
 ];
@@ -157,7 +160,8 @@ export function mcpToolName(serverId: string, toolName: string) {
 }
 export function toolsFor(manifest: ComputerManifest, binding: ComputerBinding): ComputerTool[] {
   const mcps = selectedMcps(manifest, binding);
-  return [...FILE_TOOLS, ...(manifest.commands ? COMMAND_TOOLS : []), ...mcps.flatMap((mcp) => mcp.tools.map((item) => ({
+  const projectTools = binding.workspace === 'vps' ? [] : [...FILE_TOOLS, ...(manifest.commands ? COMMAND_TOOLS : [])];
+  return [...projectTools, ...mcps.flatMap((mcp) => mcp.tools.map((item) => ({
     ...item, name: mcpToolName(mcp.id, item.name), description: '[' + mcp.name + '] ' + (item.description || item.name),
   })))];
 }

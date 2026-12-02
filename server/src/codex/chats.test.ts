@@ -694,7 +694,7 @@ test('лента: первая история — reset ждавшим; заме
   assert.deepEqual(out, []);
 });
 
-test('connected computer uses the generic MCP before thread/start and persists binding only for this chat', async () => {
+for (const workspace of [undefined, 'vps'] as const) test(`connected computer uses the generic MCP for a ${workspace ?? 'Mac'} project and persists settings only for this chat`, async () => {
   const binding = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
   const r = rig([[
     { expect: { method: 'thread/start' }, reply: { result: { thread: { id: T } } } },
@@ -702,13 +702,16 @@ test('connected computer uses the generic MCP before thread/start and persists b
   ]]);
   const bound: string[] = [];
   try {
-    await openCodexChat({ ...r.deps, bindComputer: (id, session) => bound.push(id + ':' + session) }, { cwd: r.tmp, settings: { computerBinding: binding, permissionMode: 'default' }, content: 'Read the Mac project' });
+    await openCodexChat({ ...r.deps, bindComputer: (id, session) => bound.push(id + ':' + session) }, { cwd: r.tmp, settings: { computerBinding: binding, computerWorkspace: workspace, permissionMode: 'default' }, content: 'Read the project' });
     await waitFor(() => r.methods(1).includes('turn/start'), 'turn/start');
     const start = r.proto(1).find((item) => item.method === 'thread/start');
     assert.deepEqual(start.params.config['mcp_servers.computer'].args.slice(-3), ['computer', 'mcp', binding]);
-    assert.match(start.params.config.developer_instructions, /not the project/);
+    assert.equal(start.params.cwd, r.tmp);
+    assert.match(start.params.config.developer_instructions, workspace === 'vps' ? /native working directory on the VPS/ : /not the project/);
     assert.deepEqual(bound, [binding + ':' + T]);
     assert.equal(r.st.data.sessionSettings[T].computerBinding, binding);
+    assert.equal(r.st.data.sessionSettings[T].computerWorkspace, workspace);
     assert.equal(r.st.data.codexDefaults?.computerBinding, undefined);
+    assert.equal(r.st.data.codexDefaults?.computerWorkspace, undefined);
   } finally { r.done(); }
 });

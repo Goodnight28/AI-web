@@ -55,7 +55,7 @@ test('Gemini API → ACP → computer MCP → selected Mac enforces routing, per
     machine.peer?.close(); machine.ws?.terminate();
     const ws = machine.ws = new WebSocket('ws://localhost/computer/connect', { createConnection: () => net.createConnection(path.join(data, 'control.sock')) });
     const peer = machine.peer = new ComputerPeer(message => ws.send(JSON.stringify(message)), async (method, params) => {
-      if (method === 'validate') { await machine.local.project(params.binding); return {}; }
+      if (method === 'validate') { await machine.local.validate(params.binding); return {}; }
       if (method === 'execute') return machine.local.execute(params);
       if (method === 'disconnect') { ws.close(); return {}; }
       throw new Error('Unknown fixture method');
@@ -154,8 +154,47 @@ test('Gemini API → ACP → computer MCP → selected Mac enforces routing, per
     assert.equal(value((await turn([{ name: 'read_file', arguments: { path: 'seed.txt' } }]))[0]).content, 'C');
     assert.equal((await records()).filter(row => row.method === 'session/load').at(-1).params.mcpServers[0].args.at(-1), binding);
 
+    // A folderless Mac can provide MCP while the agent works in an ordinary VPS project.
+    const project = path.join(directory, 'vps-project');
+    await fs.mkdir(project);
+    c.manifest.roots = []; c.manifest.commands = false; c.manifest.rootlessMcp = true;
+    await register(c);
+    const vpsComputer = { workspace: 'vps', targets: [{ computerId: c.manifest.id, rootId: '', cwd: '', mcpIds: ['shared'] }], primaryComputerId: c.manifest.id, fileComputerId: c.manifest.id };
+    const remoteEcho = { name: 'call_mcp', arguments: { computerId: c.manifest.id, mcpId: 'shared', toolName: 'echo', arguments: { source: 'vps' } } };
+    const hybrid = { engine: 'gemini', computer: vpsComputer, text: JSON.stringify({ nativeMarker: 'in VPS project', actions: [remoteEcho] }) };
+    await api('/api/sessions', hybrid, 400);
+    await api('/api/sessions', { ...hybrid, cwd: path.join(project, 'missing') }, 400);
+    await fs.writeFile(caps, JSON.stringify({ resume: true, systemPrompt: true }));
+    id = (await api('/api/sessions', { ...hybrid, cwd: project })).id;
+    const vpsChat = await finished(id);
+    assert.equal(vpsChat.runner.lastResult.isError, false);
+    assert.equal(vpsChat.session.cwd, project); assert.equal(vpsChat.runner.cwd, project);
+    assert.equal(vpsChat.settings.computerWorkspace, 'vps');
+    assert.equal(vpsChat.session.computer.workspace, 'vps');
+    assert.equal(value((await answer(id))[0]).mac, 'C');
+    assert.equal(await fs.readFile(path.join(project, 'native-marker.txt'), 'utf8'), 'in VPS project');
+    assert.equal((await api('/api/sessions')).sessions.find((chat: any) => chat.id === id)?.cwd, project);
+    const vpsSetup = (await records()).filter(row => row.method === 'session/new').at(-1);
+    assert.equal(vpsSetup.params.cwd, project);
+    assert.match(vpsSetup.params.systemPrompt.content[0].text, /native working directory on the VPS/);
+    const vpsTools = (await records()).filter(row => row.method === 'fixture/tools').at(-1).names;
+    assert.ok(vpsTools.includes('call_mcp')); assert.ok(!vpsTools.includes('run_command') && !vpsTools.includes('read_file'));
+    assert.equal((await savedState()).geminiDefaults.computerWorkspace, undefined);
+    await stop(); await fs.writeFile(caps, JSON.stringify({ resume: true, systemPrompt: false }));
+    await start(); for (const machine of machines) await register(machine);
+    assert.equal((await api('/api/sessions/' + id)).session.cwd, project);
+    await api('/api/sessions/' + id + '/send', { text: JSON.stringify({ nativeMarker: 'after restart', actions: [remoteEcho] }) });
+    assert.equal((await finished(id)).runner.lastResult.isError, false);
+    assert.equal(value((await answer(id))[0]).mac, 'C');
+    assert.equal(await fs.readFile(path.join(project, 'native-marker.txt'), 'utf8'), 'after restart');
+    const vpsResume = (await records()).filter(row => row.method === 'session/resume').at(-1);
+    assert.equal(vpsResume.params.cwd, project);
+    const vpsPrompt = (await records()).filter(row => row.method === 'session/prompt').at(-1);
+    assert.match(vpsPrompt.params.prompt[0].text, /native working directory on the VPS/);
+
     const beforeFailure = await savedState(); await fs.writeFile(caps, JSON.stringify({ failOpen: true }));
-    await api('/api/sessions', { engine: 'gemini', computer: selection, text: '{"actions":[]}' }, 409);
+    await api('/api/sessions', { engine: 'gemini', computer: target(a), text: '{"actions":[]}' }, 409);
+    await api('/api/sessions', { ...hybrid, cwd: project }, 409);
     const afterFailure = await savedState();
     assert.deepEqual(Object.keys(afterFailure.computerBindings).sort(), Object.keys(beforeFailure.computerBindings).sort());
     assert.deepEqual(Object.keys(afterFailure.geminiChats).sort(), Object.keys(beforeFailure.geminiChats).sort());

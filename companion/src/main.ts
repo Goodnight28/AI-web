@@ -225,6 +225,7 @@ async function refreshManifest() {
         id: settings.id,
         name: settings.name,
         platform: 'macos',
+        rootlessMcp: true,
         roots: settings.roots,
         commands: settings.commands,
         mcps: items,
@@ -296,7 +297,7 @@ async function connect() {
     },
     async (method, params) => {
       if (method === 'validate') {
-        await local.project(params.binding);
+        await local.validate(params.binding);
         return {};
       }
       if (method === 'execute') return local.execute(params as Operation);
@@ -432,6 +433,7 @@ async function main() {
     id: config.id,
     name: config.name,
     platform: 'macos',
+    rootlessMcp: true,
     roots: config.roots,
     commands: config.commands,
     mcps: [],

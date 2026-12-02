@@ -10,7 +10,7 @@ import { Composer } from './Composer';
 import { encodeAttachments } from '../lib/attachments';
 import { FolderPicker } from './FolderPicker';
 import { ComputerPicker, type ComputerChoice } from './ComputerPicker';
-import { defaultTarget } from '../lib/computers';
+import { defaultTarget, usesComputerFiles } from '../lib/computers';
 import { ContextMeter, ModelEffortPicker, ModePicker } from './ChatControls';
 import { GoalStrip, useGoal } from './GoalControl';
 import { Switch } from './Switch';
@@ -43,6 +43,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
   });
   const [engine, setEngine] = useState<Engine>('claude');
   const [computer, setComputer] = useState<ComputerChoice>();
+  const macFiles = usesComputerFiles(computer);
   const [model, setModel] = useState<string | undefined>();
   const [effort, setEffort] = useState<EffortLevel | undefined>();
   const [mode, setMode] = useState<PermissionMode>('bypassPermissions');
@@ -125,7 +126,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
   // Folders by the chat last started in them, not the last one that wrote.
   const recent = useMemo(() => {
     const seen = new Map<string, number>();
-    for (const s of sessions.values()) if (s.cwd && !s.computer) seen.set(s.cwd, Math.max(seen.get(s.cwd) || 0, s.createdAt));
+    for (const s of sessions.values()) if (s.cwd && !usesComputerFiles(s.computer)) seen.set(s.cwd, Math.max(seen.get(s.cwd) || 0, s.createdAt));
     return [...seen.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([p]) => p);
   }, [sessions]);
 
@@ -139,7 +140,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
   }
 
   async function send(text: string, attachments: File[], newGoal?: GoalPatch): Promise<boolean> {
-    const dir = defaultTarget(computer)?.cwd ?? cwd.trim().replace(/^~(?=\/|$)/, boot?.home || '~');
+    const dir = macFiles ? defaultTarget(computer)?.cwd ?? '' : cwd.trim().replace(/^~(?=\/|$)/, boot?.home || '~');
     if (!dir) {
       toast('Укажите рабочую папку', 'error');
       return false;
@@ -156,7 +157,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
         fast: (engine === 'codex' ? fast && supportsFast : fast) || undefined,
         engine,
         computer,
-        worktree: !computer && separateBranch ? { branch: branchName.trim() || undefined } : undefined,
+        worktree: !macFiles && separateBranch ? { branch: branchName.trim() || undefined } : undefined,
         goal: engine === 'codex' && newGoal ? { objective: newGoal.objective } : undefined,
         text,
         uuid: msgUuid,
@@ -164,7 +165,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
         files,
       });
       handoff.pending = { sessionId: r.id, uuid: msgUuid, text, ...preview };
-      if (!computer) rememberNewChat(engine, dir, { model, effort, permissionMode: mode, fast: engine === 'codex' ? fast && supportsFast : fast });
+      if (!macFiles) rememberNewChat(engine, dir, { model, effort, permissionMode: mode, fast: engine === 'codex' ? fast && supportsFast : fast });
       navigate(`/s/${r.id}`);
       return true;
     } catch (err) {
@@ -194,7 +195,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
               <p>С чего начнём?</p>
             </div>
           )}
-          <ComputerPicker value={computer} onChange={(value) => { setComputer(value); setBrowse(false); setCommands([]); }} />
+          <ComputerPicker value={computer} onChange={(value) => { setComputer(value); if (usesComputerFiles(value)) setBrowse(false); setCommands([]); }} />
           {engines.length > 1 && (
             <div className="field engine-field">
               <span>Движок</span>
@@ -213,8 +214,8 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
               {engine === 'gemini' && !gemini?.loggedIn && <p className="engine-hint">Войдите через Google. <button className="link-btn" onClick={() => navigate('/settings')}>Настройки Gemini</button></p>}
             </div>
           )}
-          {!computer && <div className="field">
-            <label htmlFor="new-chat-cwd"><IconFolder size={14} /> Рабочая папка</label>
+          {!macFiles && <div className="field">
+            <label htmlFor="new-chat-cwd"><IconFolder size={14} /> {computer?.workspace === 'vps' ? 'Рабочая папка на VPS' : 'Рабочая папка'}</label>
             <div className="cwd-row">
               <input id="new-chat-cwd" ref={cwdInput} list="cwd-suggestions" value={cwd} onChange={(e) => setCwd(e.target.value)} spellCheck={false} placeholder="/home/dev/Projects/…" />
               <button className={`btn${browse ? ' on' : ''}`} onClick={() => setBrowse(!browse)} aria-expanded={browse}>
@@ -225,8 +226,8 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
               {(boot?.projects || []).map((p) => <option key={p} value={p} />)}
             </datalist>
           </div>}
-          {browse && !computer && <FolderPicker value={cwd} onPick={pickDir} onClose={() => setBrowse(false)} />}
-          {!browse && !computer && recent.length > 0 && (
+          {browse && !macFiles && <FolderPicker value={cwd} onPick={pickDir} onClose={() => setBrowse(false)} />}
+          {!browse && !macFiles && recent.length > 0 && (
             <div className="recent-dirs">
               {recent.map((p) => (
                 <button key={p} className={`chip-btn${p === cwd ? ' on' : ''}`} onClick={() => setCwd(p)} title={p}>
@@ -235,7 +236,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
               ))}
             </div>
           )}
-          {!browse && !computer && (
+          {!browse && !macFiles && (
             <section className="new-chat-worktree">
               <div className="worktree-choice">
                 <span>Новый чат в отдельной ветке</span>
@@ -259,9 +260,9 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
         onSend={(text, files) => send(text, files)}
         onCreateGoal={patch => send(patch.objective!, [], patch)}
         running={false}
-        commands={computer ? [] : commands}
+        commands={macFiles ? [] : commands}
         onNeedCommands={() => {
-          if (!computer && !commands.length && cwd)
+          if (!macFiles && !commands.length && cwd)
             api
               .get<{ commands: SlashCommand[] }>(`/api/commands?engine=${engine}&cwd=${encodeURIComponent(cwd)}`)
               // a late answer must not bring in the commands of the engine switched away from

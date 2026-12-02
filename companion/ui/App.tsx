@@ -114,8 +114,9 @@ function App() {
   }, 0);
   const enabled = Boolean(busy && busy !== 'appearance');
   const savedHost = snapshot.settings.host;
-  const headline = connected ? draft.roots.length ? 'Всё готово к работе' : 'Добавьте папку проекта' : connecting ? 'Подключаем ваш Mac' : savedHost ? 'Доступ приостановлен' : 'Подключите этот Mac';
-  const subtitle = connected ? draft.roots.length ? 'Ваш Mac доступен в чатах AI-web.' : 'Соединение работает. Выберите, с какими файлами можно работать.' : connecting ? 'Устанавливаем защищённое соединение с AI-web.' : savedHost ? snapshot.connectionWanted ? 'Соединение потеряно. Connect повторяет подключение.' : 'Подключитесь, чтобы продолжить работу в чатах.' : 'Настройте сервер, затем выберите папки и локальные MCP.';
+  const ready = draft.roots.length > 0 || toolCount > 0;
+  const headline = connected ? ready ? 'Всё готово к работе' : 'Выберите папки или MCP' : connecting ? 'Подключаем ваш Mac' : savedHost ? 'Доступ приостановлен' : 'Подключите этот Mac';
+  const subtitle = connected ? ready ? 'Ваш Mac доступен в чатах AI-web.' : 'Добавьте папку для проекта на Mac или включите MCP для чата на VPS.' : connecting ? 'Устанавливаем защищённое соединение с AI-web.' : savedHost ? snapshot.connectionWanted ? 'Соединение потеряно. Connect повторяет подключение.' : 'Подключитесь, чтобы продолжить работу в чатах.' : 'Настройте сервер, затем выберите папки и локальные MCP.';
   const status = connected ? 'Подключено' : connecting ? 'Подключаемся' : snapshot.connectionWanted ? 'Повторяем подключение' : 'Не подключено';
   const nav = [
     { id: 'overview', name: 'Подключение', icon: 'link' },

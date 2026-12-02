@@ -102,7 +102,8 @@ export class LocalMcps {
       transport = await this.builtins[config.id](binding);
     } else if (config.command) {
       const env = Object.fromEntries(Object.entries(environment).filter((entry): entry is [string, string] => typeof entry[1] === 'string'));
-      transport = new StdioClientTransport({ command: expand(config.command, environment), args: (config.args ?? []).map((arg) => expand(arg, environment)), cwd: config.cwd ? expand(config.cwd, environment) : binding.cwd, env, stderr: 'pipe' });
+      const localDirectory = binding.workspace === 'vps' ? (path.isAbsolute(config.source) ? config.source : os.homedir()) : binding.cwd;
+      transport = new StdioClientTransport({ command: expand(config.command, environment), args: (config.args ?? []).map((arg) => expand(arg, environment)), cwd: config.cwd ? expand(config.cwd, environment) : localDirectory, env, stderr: 'pipe' });
       transport.stderr?.on('data', () => {});
     } else if (config.url) {
       const headers = Object.fromEntries(Object.entries(config.headers ?? {}).map(([key, value]) => [key, expand(value, environment)]));

@@ -8,6 +8,8 @@ export type PermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions' | '
 
 export interface SessionSettings {
   computerBinding?: string;
+  /** A bound chat with a VPS project uses its connected computers only for MCPs. */
+  computerWorkspace?: 'vps';
   model?: string;
   effort?: EffortLevel;
   permissionMode?: PermissionMode;

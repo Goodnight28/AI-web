@@ -75,6 +75,14 @@ export class LocalComputer {
     return project;
   }
 
+  async validate(binding: ComputerBinding) {
+    if (binding.workspace !== 'vps') {
+      await this.project(binding);
+      return;
+    }
+    if (binding.computerId !== this.manifest().id) throw new Error('Запрос предназначен другому компьютеру');
+  }
+
   private async file(binding: ComputerBinding, value: unknown = '.', create = false) {
     const project = await this.project(binding);
     const requested = path.resolve(project, string(value, 'path'));
@@ -92,7 +100,8 @@ export class LocalComputer {
 
   async execute(operation: Operation): Promise<ToolResult> {
     if (!/^[0-9a-f-]{36}$/.test(operation.operationId)) return Promise.reject(new Error('Неверный идентификатор операции'));
-    await this.project(operation.binding);
+    if (operation.binding.workspace === 'vps' && !operation.tool.startsWith('mcp_')) throw new Error('Для этого чата на компьютере доступны только MCP');
+    await this.validate(operation.binding);
     if (COMMAND_TOOLS.some((item) => item.name === operation.tool) && !this.manifest().commands) throw new Error('Доступ к командам отключён на компьютере');
     if (operation.tool.startsWith('mcp_') && !resolveMcpTool(this.manifest(), operation.binding, operation.tool)) throw new Error('MCP отключён');
     const key = operation.binding.id + ':' + operation.operationId;
