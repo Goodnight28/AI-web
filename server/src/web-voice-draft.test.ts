@@ -29,7 +29,7 @@ test('voice recognition belongs to its draft across composer remounts', { skip: 
     let finish: ((fail?: boolean) => void) | undefined;
     await page.route('**/api/bootstrap?*', (r: any) => r.fulfill({ json: { models: [{}], activity: {}, voice: true } }));
     await page.route('**/api/transcribe/warm', (r: any) => r.fulfill({ json: {} }));
-    await page.route('**/api/transcribe', async (r: any) => {
+    await page.route(/\/api\/transcribe(\?|$)/, async (r: any) => {
       const fail = await new Promise<boolean>((resolve) => { finish = (fail = false) => resolve(fail); });
       await r.fulfill({ status: fail ? 500 : 200, json: fail ? { error: 'Test recognition failed' } : { text: 'голосом' } });
     });
@@ -55,7 +55,7 @@ test('voice recognition belongs to its draft across composer remounts', { skip: 
       const stop = page.getByRole('button', { name: 'Закончить запись', exact: true });
       await stop.waitFor();
       await page.waitForTimeout(100);
-      const sent = page.waitForRequest('**/api/transcribe');
+      const sent = page.waitForRequest(/\/api\/transcribe(\?|$)/);
       await stop.click();
       await sent;
       await page.waitForFunction(() => Boolean(document.querySelector('.mic-btn:disabled .spinner')));

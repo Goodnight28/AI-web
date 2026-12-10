@@ -1,8 +1,11 @@
 import { api } from './api';
 import { useSyncExternalStore } from 'react';
+import { findCut } from './voice-chunker';
+import { createVoiceSession, packChunk, type VoiceSession } from './voice-session';
 
 // Voice input: the sound is recorded in the browser as raw 16 kHz mono PCM (the server's Whisper takes that
-// as is, so it doesn't depend on which format this browser's MediaRecorder would produce) and sent on stop.
+// as is, so it doesn't depend on which format this browser's MediaRecorder would produce). Phrases that are
+// already over (a pause follows) are sent to the server while the recording goes on; on stop only the rest is left.
 
 const RATE = 16000;
 /** the server accepts one recording this long */
@@ -12,10 +15,21 @@ export interface Recording {
   /** loudness 0..1 of the latest moments, newest last */
   levels: number[];
   startedAt: number;
-  /** stop recording; the sound as 16 kHz mono int16 */
+  /** recognition of the chunks sent during the recording */
+  session: VoiceSession;
+  /** stop recording; the part not sent as a chunk yet, 16 kHz mono int16: give it to `transcribe` */
   stop: () => Int16Array<ArrayBuffer>;
   /** stop and throw the sound away */
   cancel: () => void;
+}
+
+/** how often (in audio callbacks, about 43 ms each) the recording is checked for a pause */
+const CUT_CHECK_EVERY = 6;
+
+async function sendChunk(pcm: Int16Array, prev: string): Promise<string> {
+  const { url, body } = packChunk(pcm, prev);
+  const r = await api.postBinary<{ text: string }>(url, body);
+  return r.text.trim();
 }
 
 function micError(err: unknown): Error {
@@ -51,6 +65,9 @@ export async function startRecording(onLimit: () => void): Promise<Recording> {
   let phase = 0;
   const levels: number[] = [];
   let limitHit = false;
+  const session = createVoiceSession(sendChunk);
+  let cutFrom = 0;
+  let callbacks = 0;
 
   const source = ctx.createMediaStreamSource(stream);
   // ScriptProcessor is deprecated, but works the same in every browser, iOS included; it needs no separate worker file
@@ -74,6 +91,13 @@ export async function startRecording(onLimit: () => void): Promise<Recording> {
     const db = 20 * Math.log10(Math.sqrt(sum / input.length) || 1e-6);
     levels.push(Math.max(0, Math.min(1, (db + 50) / 45)));
     if (levels.length > 200) levels.shift();
+    if (++callbacks % CUT_CHECK_EVERY === 0) {
+      const cut = findCut(samples, cutFrom, length);
+      if (cut !== null) {
+        session.add(samples.slice(cutFrom, cut));
+        cutFrom = cut;
+      }
+    }
     if (length >= samples.length && !limitHit) {
       limitHit = true;
       onLimit();
@@ -92,11 +116,15 @@ export async function startRecording(onLimit: () => void): Promise<Recording> {
   return {
     levels,
     startedAt: Date.now(),
+    session,
     stop: () => {
       release();
-      return samples.slice(0, length);
+      return samples.slice(cutFrom, length);
     },
-    cancel: release,
+    cancel: () => {
+      session.cancel();
+      release();
+    },
   };
 }
 
@@ -117,11 +145,11 @@ export function useTranscribing(key?: string) {
   return useSyncExternalStore(subscribe, () => Boolean(key && pending.has(key)));
 }
 
-/** Whisper on the server; '' when there was no speech. */
-export async function transcribe(pcm: Int16Array<ArrayBuffer>, key?: string): Promise<string> {
+/** Whisper on the server: waits for the chunks already sent and recognizes the rest; '' when there was no speech. */
+export async function transcribe(session: VoiceSession, tail: Int16Array<ArrayBuffer>, key?: string): Promise<string> {
   const existing = key && pending.get(key);
   if (existing) return existing;
-  const request = api.postBinary<{ text: string }>('/api/transcribe', pcm).then(r => r.text.trim());
+  const request = session.finish(tail);
   if (key) {
     pending.set(key, request);
     listeners.forEach(notify => notify());

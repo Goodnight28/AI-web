@@ -4,7 +4,7 @@ set -euo pipefail
 TEST_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 TEST_TMP="$(mktemp -d)"
 trap 'rm -rf "$TEST_TMP"' EXIT
-mkdir -p "$TEST_TMP/bin" "$TEST_TMP/root"
+mkdir -p "$TEST_TMP/bin" "$TEST_TMP/root/etc/security/limits.d"
 export TEST_LOG="$TEST_TMP/log"
 export TEST_USER_HOME="$TEST_TMP/user-home"
 mkdir -p "$TEST_USER_HOME/.local/bin"
@@ -42,10 +42,11 @@ STUB
 chmod +x "$TEST_TMP/bin/"*
 export PATH="$TEST_TMP/bin:$PATH"
 # Substitute only filesystem destinations; the production script has no test-mode switches.
-sed "s|/etc/systemd/system|$TEST_TMP/root/etc/systemd/system|g" "$TEST_REPO/deploy/enable-whisper-priority.sh" > "$TEST_TMP/install.sh"
+sed -e "s|/etc/systemd/system|$TEST_TMP/root/etc/systemd/system|g" -e "s|/etc/security/limits.d|$TEST_TMP/root/etc/security/limits.d|g" "$TEST_REPO/deploy/enable-whisper-priority.sh" > "$TEST_TMP/install.sh"
 
 bash "$TEST_TMP/install.sh" dev > "$TEST_TMP/output"
 grep -qx 'LimitNICE=40' "$TEST_TMP/root/etc/systemd/system/user@1000.service.d/claude-web-whisper-priority.conf"
+grep -qx 'dev - nice -20' "$TEST_TMP/root/etc/security/limits.d/claude-web-whisper-priority.conf"
 grep -qx 'prlimit --pid 1234 --nice=40:40' "$TEST_LOG"
 grep -qx 'systemctl daemon-reload' "$TEST_LOG"
 grep -qx "runuser -u dev -- env XDG_RUNTIME_DIR=/run/user/1000 $TEST_USER_HOME/.local/bin/claude-web restart" "$TEST_LOG"
