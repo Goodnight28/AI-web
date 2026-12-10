@@ -6,6 +6,7 @@ import { useStore } from '../lib/store';
 import { toast } from '../lib/toast';
 import type { SlashCommand } from '../lib/types';
 import { startRecording, transcribe, useTranscribing, warmUp, type Recording } from '../lib/voice';
+import { joinText, VoiceSessionError } from '../lib/voice-session';
 import { readDraft, useDraft, writeDraft } from '../lib/drafts';
 import type { DraftQuote } from '../lib/quotes';
 import { IconAttach, IconFile, IconMic, IconReply, IconSend, IconStopLarge, IconX } from './icons';
@@ -36,10 +37,6 @@ const coarse = typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse
 const queueKey = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? '⌘Enter' : 'Ctrl+Enter';
 const LONG_PRESS_MS = 450;
 const LONG_PRESS_SLOP = 12; // px a finger may drift during the hold
-
-function joinText(a: string, b: string) {
-  return a && !/\s$/.test(a) ? `${a} ${b}` : a + b;
-}
 
 function QuoteCommentInput({
   quoteId,
@@ -254,21 +251,24 @@ export function Composer({
     rec.current = null;
     const key = keyRef.current;
     const target = voiceGoal.current;
-    const pcm = r.stop();
+    const tail = r.stop();
     setVoice('transcribing');
-    try {
-      const said = await transcribe(pcm, key);
-      if (!said) toast('Речь не распознана');
-      else {
-        if (!target && key) writeDraft(key, joinText(readDraft(key), said));
-        if (mounted.current && key === keyRef.current) {
-          if (target) target.control.setDraft(d => d?.key === target.key ? { ...d, objective: joinText(d.objective, said) } : d);
-          else if (!key) setText(prev => joinText(prev, said));
-          if (!coarse) ta.current?.focus();
-        }
+    const insert = (said: string) => {
+      if (!target && key) writeDraft(key, joinText(readDraft(key), said));
+      if (mounted.current && key === keyRef.current) {
+        if (target) target.control.setDraft(d => d?.key === target.key ? { ...d, objective: joinText(d.objective, said) } : d);
+        else if (!key) setText(prev => joinText(prev, said));
+        if (!coarse) ta.current?.focus();
       }
+    };
+    try {
+      const said = await transcribe(r.session, tail, key);
+      if (!said) toast('Речь не распознана');
+      else insert(said);
     } catch (err) {
-      toast(err instanceof ApiError ? err.message : 'Не удалось распознать речь', 'error');
+      if (err instanceof VoiceSessionError && err.partial) insert(err.partial); // what was recognized before the failure is not lost
+      const cause = err instanceof VoiceSessionError ? err.cause : err;
+      toast(cause instanceof ApiError ? cause.message : 'Не удалось распознать речь', 'error');
     } finally {
       if (mounted.current && key === keyRef.current) setVoice('idle');
     }
