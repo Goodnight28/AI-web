@@ -1,18 +1,22 @@
+import { ComputerPicker, type ComputerChoice } from './ComputerPicker';
+import { defaultTarget, usesComputerFiles } from '../lib/computers';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../lib/api';
 import { rememberNewChat, useStore } from '../lib/store';
 import { navigate, onSamePage, useRoute } from '../lib/router';
 import { pickModel, settingsForModel } from '../lib/engine';
 import { handoff, toast } from '../lib/toast';
-import { engineData, shortPath, uuid as makeUuid } from '../lib/format';
+import { ENGINE_NAMES, engineData, shortPath, uuid as makeUuid } from '../lib/format';
 import type { Bootstrap, EffortLevel, Engine, PermissionMode, SlashCommand } from '../lib/types';
-import { Composer, type Attachment } from './Composer';
+import { Composer } from './Composer';
+import { encodeAttachments } from '../lib/attachments';
 import { FolderPicker } from './FolderPicker';
 import { ContextMeter, ModelEffortPicker, ModePicker } from './ChatControls';
 import { GoalStrip, useGoal } from './GoalControl';
 import { Switch } from './Switch';
 import type { GoalPatch } from '../lib/goal';
 import { IconFolder, IconMenu, IconSparkle } from './icons';
+import { useMacModels } from '../lib/mac';
 
 /** Claude's starting values: the last new chat, falling back to Claude Code's settings.json. */
 function claudeStart(boot: Bootstrap) {
@@ -34,11 +38,15 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
   const sessions = useStore((s) => s.sessions);
   const names = useStore((s) => s.projectNames);
   const [cwd, setCwd] = useState(() => {
+    if (handoff.newChatMac) return '';
     const h = handoff.newChatCwd;
     handoff.newChatCwd = undefined;
     return h || '';
   });
   const [engine, setEngine] = useState<Engine>('claude');
+  const [computer, setComputer] = useState<ComputerChoice>();
+  const [mac, setMac] = useState(false);
+  const [macCwd, setMacCwd] = useState<string>();
   const [model, setModel] = useState<string | undefined>();
   const [effort, setEffort] = useState<EffortLevel | undefined>();
   const [mode, setMode] = useState<PermissionMode>('bypassPermissions');
@@ -49,25 +57,21 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
   const [branchName, setBranchName] = useState('');
   const cwdInput = useRef<HTMLInputElement>(null);
   const codex = boot?.codex;
-  const models = engineData(boot, engine).models;
+  const gemini = boot?.gemini;
+  const engines = (['claude', 'codex', 'gemini'] as const).filter((name) => name === 'claude' || boot?.[name]?.configured);
+  const macModels = useMacModels(mac);
+  const models = mac ? macModels.models : engineData(boot, engine).models;
+  const macFiles = usesComputerFiles(computer);
+  const activeCwd = macFiles ? defaultTarget(computer)?.cwd ?? '' : mac ? macCwd ?? boot?.codexMac?.cwd ?? '' : cwd;
   const resolved = models.find((m) => m.value === model)?.resolvedModel || model;
   // Codex keeps no per-model default effort of its own: the server picks it.
   const defaultEffort = engine === 'claude' ? (((resolved && boot?.defaults.modelSettings[resolved]?.effortLevel) || boot?.defaults.effortLevel) as EffortLevel | undefined) : undefined;
   const supportsFast = (pickModel(models, model, resolved) || (engine === 'codex' ? models.find((m) => m.isDefault) || models[0] : undefined))?.supportsFastMode === true;
-  const engineRef = useRef(engine);
-  engineRef.current = engine;
+  const commandKey = `${engine}:${mac}:${activeCwd}`;
+  const commandKeyRef = useRef(commandKey);
+  commandKeyRef.current = commandKey;
+  const serverEngine = useRef<Engine>('claude');
   const inited = useRef(false);
-
-  // Home and /new share this form, and navigating to /new again keeps it mounted.
-  useEffect(() => {
-    const applyFolder = () => {
-      if (handoff.newChatCwd === undefined) return;
-      setCwd(handoff.newChatCwd);
-      handoff.newChatCwd = undefined;
-    };
-    applyFolder();
-    return onSamePage(applyFolder);
-  }, [route]);
 
   // Prefill from the last new chat, falling back to Claude Code's settings.json.
   useEffect(() => {
@@ -76,14 +80,36 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
     const last = boot.lastUsed || {};
     setCwd((c) => c || last.cwd || boot.home);
     if (last.engine === 'codex' && boot.codex?.configured) pickEngine('codex');
+    else if (last.engine === 'gemini' && boot.gemini?.configured) pickEngine('gemini');
     else pickEngine('claude');
   }, [boot]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Home and /new share this form, and navigating to /new again keeps it mounted.
+  useEffect(() => {
+    const applyFolder = () => {
+      if (handoff.newChatCwd === undefined || (handoff.newChatMac && !boot)) return;
+      if (handoff.newChatMac) {
+        if (boot?.codexMac) {
+          pickComputer(true);
+          setMacCwd(handoff.newChatCwd);
+        } else toast('Подключение Mac не настроено', 'error');
+      } else {
+        if (mac) pickComputer(false);
+        setCwd(handoff.newChatCwd);
+      }
+      handoff.newChatCwd = undefined;
+      handoff.newChatMac = undefined;
+    };
+    applyFolder();
+    return onSamePage(applyFolder);
+  }, [route, mac, boot]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Values of one engine mean nothing to the other: a switch starts from that engine's own.
   function pickEngine(e: Engine) {
     if (!boot) return;
+    serverEngine.current = e;
     setEngine(e);
-    setCommands([]);
+    setCommands(undefined);
     setFast(false);
     if (e === 'claude') {
       const c = claudeStart(boot);
@@ -92,9 +118,8 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
       setMode(c.mode);
       setFast(c.fast);
     } else {
-      const modes = boot.codex?.modes || [];
-      const last = boot.codexLastUsed || {};
-      const available = engineData(boot, 'codex').models;
+      const { models: available, modes } = engineData(boot, e);
+      const last = (e === 'gemini' ? boot.geminiLastUsed : boot.codexLastUsed) || {};
       const m = available.find((m) => m.value === last.model) || available.find((m) => m.isDefault) || available[0];
       setModel(m?.value);
       setEffort(last.effort && m?.supportedEffortLevels?.includes(last.effort) ? last.effort : undefined);
@@ -103,10 +128,25 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
     }
   }
 
+  function pickComputer(next: boolean) {
+    if (next === mac) return;
+    setMac(next);
+    setComputer(undefined);
+    setBrowse(false);
+    setCommands(undefined);
+    if (next) {
+      setEngine('codex');
+      setModel(undefined);
+      setEffort(undefined);
+      setFast(false);
+      setMode('default');
+    } else pickEngine(serverEngine.current);
+  }
+
   // A model of Codex has its own effort levels and fast mode: what the new one lacks would make creation fail with 400.
   function pickModelValue(value: string) {
     setModel(value);
-    if (engine !== 'codex') return;
+    if (engine === 'claude') return;
     const m = models.find((x) => x.value === value);
     if (!m) return;
     const settings = settingsForModel(models, value, { effort, fast });
@@ -114,14 +154,14 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
     setFast(Boolean(settings.fast));
   }
 
-  const [commands, setCommands] = useState<SlashCommand[]>([]);
+  const [commands, setCommands] = useState<{ key: string; items: SlashCommand[] }>();
 
   // Folders by the chat last started in them, not the last one that wrote.
   const recent = useMemo(() => {
     const seen = new Map<string, number>();
-    for (const s of sessions.values()) if (s.cwd) seen.set(s.cwd, Math.max(seen.get(s.cwd) || 0, s.createdAt));
+    for (const s of sessions.values()) if (s.cwd && !usesComputerFiles(s.computer) && (s.target === 'mac') === mac) seen.set(s.cwd, Math.max(seen.get(s.cwd) || 0, s.createdAt));
     return [...seen.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([p]) => p);
-  }, [sessions]);
+  }, [sessions, mac]);
 
   function pickDir(p: string) {
     setCwd(p);
@@ -132,14 +172,15 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
     });
   }
 
-  async function send(text: string, images: Attachment[], newGoal?: GoalPatch): Promise<boolean> {
-    const dir = cwd.trim().replace(/^~(?=\/|$)/, boot?.home || '~');
+  async function send(text: string, attachments: File[], newGoal?: GoalPatch): Promise<boolean> {
+    const dir = macFiles ? activeCwd : mac ? activeCwd.trim() : cwd.trim().replace(/^~(?=\/|$)/, boot?.home || '~');
     if (!dir) {
       toast('Укажите рабочую папку', 'error');
       return false;
     }
     const msgUuid = makeUuid();
     try {
+      const { images, files, preview } = await encodeAttachments(attachments);
       const r = await api.post<{ id: string }>('/api/sessions', {
         cwd: dir,
         model,
@@ -148,14 +189,17 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
         // Codex validates fast mode against the chosen or default model.
         fast: (engine === 'codex' ? fast && supportsFast : fast) || undefined,
         engine,
-        worktree: separateBranch ? { branch: branchName.trim() || undefined } : undefined,
+        computer,
+        target: mac ? 'mac' : undefined,
+        worktree: !mac && !macFiles && separateBranch ? { branch: branchName.trim() || undefined } : undefined,
         goal: engine === 'codex' && newGoal ? { objective: newGoal.objective } : undefined,
         text,
         uuid: msgUuid,
-        images: images.map((i) => ({ mediaType: i.mediaType, data: i.data })),
+        images,
+        files,
       });
-      handoff.pending = { sessionId: r.id, uuid: msgUuid, text, images: images.map((i) => i.preview) };
-      rememberNewChat(engine, dir, { model, effort, permissionMode: mode, fast: engine === 'codex' ? fast && supportsFast : fast });
+      handoff.pending = { sessionId: r.id, uuid: msgUuid, text, ...preview };
+      if (!mac && !macFiles) rememberNewChat(engine, dir, { model, effort, permissionMode: mode, fast: engine === 'codex' ? fast && supportsFast : fast });
       navigate(`/s/${r.id}`);
       return true;
     } catch (err) {
@@ -185,46 +229,64 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
               <p>С чего начнём?</p>
             </div>
           )}
-          {codex?.configured && (
+          <ComputerPicker value={computer} onChange={(value) => { if (mac) pickComputer(false); setComputer(value); if (usesComputerFiles(value)) setBrowse(false); setCommands(undefined); }} />
+          {boot?.codexMac && !computer && (
+            <div className="field engine-field">
+              <span>Компьютер</span>
+              <div className="seg" role="group" aria-label="Компьютер">
+                <button className={!mac ? 'on' : ''} aria-pressed={!mac} onClick={() => pickComputer(false)}>Сервер</button>
+                <button className={mac ? 'on' : ''} aria-pressed={mac} onClick={() => pickComputer(true)}>Mac · прежнее подключение</button>
+              </div>
+              {mac && <p className="engine-hint" role="status">
+                {macModels.pending ? 'Подключаемся к Codex на Mac…' : macModels.error || 'Codex подключён. MCP берутся из настроек Mac.'}
+                {macModels.error && <> <button className="link-btn" onClick={macModels.retry}>Повторить</button></>}
+              </p>}
+            </div>
+          )}
+          {!mac && engines.length > 1 && (
             <div className="field engine-field">
               <span>Движок</span>
               <div className="seg" role="group" aria-label="Движок">
-                {(['claude', 'codex'] as const).map((e) => (
+                {engines.map((e) => (
                   <button key={e} className={engine === e ? 'on' : ''} aria-pressed={engine === e} onClick={() => engine !== e && pickEngine(e)}>
-                    {e === 'claude' ? 'Claude' : 'Codex'}
+                    {ENGINE_NAMES[e]}
                   </button>
                 ))}
               </div>
-              {engine === 'codex' && !codex.loggedIn && !codex.pending && (
+              {engine === 'codex' && !codex?.loggedIn && !codex?.pending && (
                 <p className="engine-hint">
                   Вход в Codex не выполнен. <button className="link-btn" onClick={() => navigate('/settings')}>Войти в Codex</button>
                 </p>
               )}
+              {engine === 'gemini' && !gemini?.loggedIn && <p className="engine-hint">Войдите через Google. <button className="link-btn" onClick={() => navigate('/settings')}>Настройки Gemini</button></p>}
             </div>
           )}
-          <div className="field">
-            <label htmlFor="new-chat-cwd"><IconFolder size={14} /> Рабочая папка</label>
+          {!macFiles && <div className="field">
+            <label htmlFor="new-chat-cwd"><IconFolder size={14} /> {computer?.workspace === 'vps' ? 'Рабочая папка на VPS' : 'Рабочая папка'}</label>
             <div className="cwd-row">
-              <input id="new-chat-cwd" ref={cwdInput} list="cwd-suggestions" value={cwd} onChange={(e) => setCwd(e.target.value)} spellCheck={false} placeholder="/home/dev/Projects/…" />
-              <button className={`btn${browse ? ' on' : ''}`} onClick={() => setBrowse(!browse)} aria-expanded={browse}>
+              <input id="new-chat-cwd" ref={cwdInput} list={mac ? undefined : 'cwd-suggestions'} value={activeCwd}
+                onChange={(e) => mac ? setMacCwd(e.target.value) : setCwd(e.target.value)} spellCheck={false}
+                placeholder={mac ? '/Users/…/Projects/…' : '/home/dev/Projects/…'} />
+              {!mac && <button className={`btn${browse ? ' on' : ''}`} onClick={() => setBrowse(!browse)} aria-expanded={browse}>
                 <IconFolder size={15} /> Обзор
-              </button>
+              </button>}
             </div>
             <datalist id="cwd-suggestions">
               {(boot?.projects || []).map((p) => <option key={p} value={p} />)}
             </datalist>
           </div>
-          {browse && <FolderPicker value={cwd} onPick={pickDir} onClose={() => setBrowse(false)} />}
-          {!browse && recent.length > 0 && (
+          }
+          {browse && !macFiles && <FolderPicker value={cwd} onPick={pickDir} onClose={() => setBrowse(false)} />}
+          {!browse && !macFiles && recent.length > 0 && (
             <div className="recent-dirs">
               {recent.map((p) => (
-                <button key={p} className={`chip-btn${p === cwd ? ' on' : ''}`} onClick={() => setCwd(p)} title={p}>
+                <button key={p} className={`chip-btn${p === activeCwd ? ' on' : ''}`} onClick={() => mac ? setMacCwd(p) : setCwd(p)} title={p}>
                   {names[p] || shortPath(p, boot?.home)}
                 </button>
               ))}
             </div>
           )}
-          {!browse && (
+          {!browse && !mac && !macFiles && (
             <section className="new-chat-worktree">
               <div className="worktree-choice">
                 <span>Новый чат в отдельной ветке</span>
@@ -245,16 +307,17 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
       </div>
       <Composer
         draftKey="draft:new"
-        onSend={(text, images) => send(text, images)}
+        mac={mac}
+        onSend={(text, files) => send(text, files)}
         onCreateGoal={patch => send(patch.objective!, [], patch)}
         running={false}
-        commands={commands}
+        commands={commands?.key === commandKey ? commands.items : []}
         onNeedCommands={() => {
-          if (!commands.length && cwd)
+          if (!macFiles && commands?.key !== commandKey && activeCwd)
             api
-              .get<{ commands: SlashCommand[] }>(`/api/commands?engine=${engine}&cwd=${encodeURIComponent(cwd)}`)
+              .get<{ commands: SlashCommand[] }>(`/api/commands?engine=${engine}&cwd=${encodeURIComponent(activeCwd)}${mac ? '&target=mac' : ''}`)
               // a late answer must not bring in the commands of the engine switched away from
-              .then((r) => engineRef.current === engine && setCommands(r.commands))
+              .then((r) => commandKeyRef.current === commandKey && setCommands({ key: commandKey, items: r.commands }))
               .catch(() => {});
         }}
         autoFocus
@@ -274,6 +337,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
               fast={fast}
               onFast={(fast, model) => { if (model) setModel(model); setFast(fast); }}
               engine={engine}
+              availableModels={mac ? models : undefined}
             />
             <ModePicker value={mode} onChange={setMode} engine={engine} />
           </>

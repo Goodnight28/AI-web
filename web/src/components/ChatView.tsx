@@ -1,6 +1,7 @@
 import { forwardRef, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 import { api, ApiError } from '../lib/api';
+import { encodeAttachments } from '../lib/attachments';
 import { socket } from '../lib/ws';
 import { patchSession, rememberCodexSettings, toLocalTime, toServerTime, useStore } from '../lib/store';
 import { navigate } from '../lib/router';
@@ -12,6 +13,7 @@ import { EngineContext, effortLevelsFor } from '../lib/engine';
 import { chatEngine, ENGINE_NAMES, engineData, uuid as makeUuid } from '../lib/format';
 import { useFileLinks } from '../lib/files';
 import type {
+  ChatFile,
   ClientItem,
   Engine,
   PermissionMode,
@@ -27,11 +29,16 @@ import { CapacityBanner } from './CapacityBanner';
 import { ActivityGroup } from './ActivityGroup';
 import { SubagentsPanel } from './SubagentsPanel';
 import { toolSummary } from './ToolCard';
-import { Composer, LOCAL_COMMANDS, type Attachment } from './Composer';
+import { Composer, LOCAL_COMMANDS } from './Composer';
+import { ChatFiles } from './ChatFiles';
 import { QueuePanel } from './QueuePanel';
 import { PermissionCard } from './PermissionCard';
+import { ComputerPermissions } from './ComputerPermissions';
+import { ComputerFilePreview } from './ComputerFilePreview';
+import { ChatComputers } from './ChatComputers';
 import { ChatHeader } from './ChatHeader';
 import { ContextMeter, ModelEffortPicker, ModePicker } from './ChatControls';
+import { useMacModels } from '../lib/mac';
 import { GoalStrip, useGoal } from './GoalControl';
 import { IconDown, IconTerminal } from './icons';
 
@@ -56,6 +63,7 @@ interface PendingMsg {
   /** previews of our own attachments; messages known only from the server carry a count */
   images: string[];
   imageCount?: number;
+  files?: (ChatFile | { name: string })[];
   /** server clock */
   at: number;
   /** the server accepted it */
@@ -139,6 +147,7 @@ const Footer = memo(function Footer({ context }: { context?: FooterCtx }) {
                 {p.images.map((src, k) => <img key={k} src={src} alt="" />)}
               </div>
             )}
+            <ChatFiles files={p.files} sessionId={c.sessionId} />
             {p.text && <div className="user-text">{p.text}</div>}
             <div className="row-time">
               {p.imageCount ? `${p.imageCount} изобр. · ` : ''}
@@ -148,6 +157,7 @@ const Footer = memo(function Footer({ context }: { context?: FooterCtx }) {
         </div>
       ))}
       {r && r.pending.map((p) => <PermissionCard key={p.id} sessionId={c.sessionId} req={p} cwd={c.cwd} engine={c.engine} />)}
+      <ComputerPermissions id={c.sessionId} cwd={c.cwd} engine={c.engine} />
       {r && (busy || r.status === 'requires_action' || r.compacting) && (
         <div className="status-line">
           {r.status === 'requires_action' && !r.compacting ? <span className="dot dot-warn" /> : <span className="spinner" />}
@@ -320,6 +330,8 @@ function useStickToBottom() {
 export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   const session = useStore((s) => s.sessions.get(id));
   const boot = useStore((s) => s.bootstrap);
+  const mac = session?.target === 'mac';
+  const macModels = useMacModels(mac);
   const [data, setData] = useState<ChatData>(EMPTY);
   const dataRef = useRef<ChatData>(EMPTY);
   const results = useRef(new Map<string, ToolResult>());
@@ -329,7 +341,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   const [settings, setSettings] = useState<SessionSettings>({});
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [pending, setPending] = useState<PendingMsg[]>([]);
-  const [commands, setCommands] = useState<SlashCommand[]>([]);
+  const [commandList, setCommandList] = useState<{ key: string; commands: SlashCommand[] }>();
   const [positioned, setPositioned] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const virtuoso = useRef<VirtuosoHandle>(null);
@@ -452,6 +464,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     loadingTail.current++;
     try {
       const w = await api.get<WindowResult>(`/api/sessions/${id}/messages?tail=${PAGE}`);
+      setLoadError(null);
       results.current.clear();
       addResults(w.toolResults);
       commit({ items: w.items, start: w.start, total: w.total, epoch: w.epoch, loaded: true, missing: Boolean(w.missing) });
@@ -515,11 +528,11 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     setSettingsLoaded(false);
     setPositioned(false);
     setLoadError(null);
-    setCommands([]);
+    setCommandList(undefined);
     stick.current = true;
     const h = handoff.pending;
     if (h && h.sessionId === id) {
-      setPending([{ uuid: h.uuid, text: h.text, images: h.images, at: toServerTime(Date.now()), acked: true }]);
+      setPending([{ uuid: h.uuid, text: h.text, images: h.images, files: h.files, at: toServerTime(Date.now()), acked: true }]);
       handoff.pending = undefined;
     } else setPending([]);
 
@@ -557,10 +570,13 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         case 'tool_results':
           addResults(msg.results);
           break;
-        case 'reset':
-          if (!dataRef.current.loaded || msg.epoch !== dataRef.current.epoch) void loadTail();
-          else void fetchAfter();
+        case 'reset': {
+          const reload = !dataRef.current.loaded || msg.epoch !== dataRef.current.epoch ? loadTail() : fetchAfter();
+          void reload.catch((err: Error) => {
+            if (!cancelled && !dataRef.current.loaded) setLoadError(err.message);
+          });
           break;
+        }
         case 'runner':
           wsRunnerSeen = true;
           setRunner(msg.state);
@@ -718,18 +734,19 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     const own = new Set(pending.map((p) => p.uuid));
     const fromServer: PendingMsg[] = (runner?.inflight || [])
       .filter((m) => !own.has(m.uuid))
-      .map((m) => ({ uuid: m.uuid, text: m.text, images: [], imageCount: m.images, at: m.at, acked: true }));
+      .map((m) => ({ uuid: m.uuid, text: m.text, images: [], imageCount: m.images, files: m.files, at: m.at, acked: true }));
     return fromServer.concat(pending).filter((p) => !isPersisted(p, data.items));
   }, [pending, runner?.inflight, data.items]);
 
   // What a (re)started process will actually use: explicit choice, else Claude Code's own defaults.
-  const engine = chatEngine(runner) === 'codex' ? 'codex' : chatEngine(session);
+  const engine = chatEngine(session ?? runner);
+  const models = mac ? macModels.models : engineData(boot, engine).models;
   const goal = useGoal(engine === 'codex' ? id : undefined, runner?.goal, runner?.goalError);
   const effective = useMemo(() => {
     // Claude Code's settings.json says nothing about Codex chats.
     const d = engine === 'claude' ? boot?.defaults : undefined;
     const model = runner?.settings.model ?? settings.model ?? d?.model;
-    const resolved = engineData(boot, engine).models.find((m) => m.value === model)?.resolvedModel || model;
+    const resolved = models.find((m) => m.value === model)?.resolvedModel || model;
     const effort =
       runner?.settings.effort ??
       settings.effort ??
@@ -739,7 +756,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     const defaultEffort = ((resolved && d?.modelSettings[resolved]?.effortLevel) || d?.effortLevel) as SessionSettings['effort'];
     const fast = runner?.settings.fast ?? settings.fast ?? false;
     return { model, effort, permissionMode, defaultEffort, fast, resolved: runner?.model || resolved };
-  }, [runner, settings, boot, engine]);
+  }, [runner, settings, boot, engine, models]);
 
   // Prompt cache: alive for its TTL after the last API call (counted from the call's first entry).
   const cache = useMemo((): { ttl?: number; expiresAt?: number } => {
@@ -764,6 +781,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   // Context as of the latest API call. Right after a compaction there is no call yet:
   // estimate it as the kept messages plus the system prompt + tools part.
   const context = useMemo((): { tokens?: number; estimate: boolean } => {
+    if (engine === 'gemini') return { tokens: runner?.context?.used ?? session?.contextTokens, estimate: false };
     for (let k = data.items.length - 1; k >= 0; k--) {
       const it = data.items[k];
       if (it.kind === 'system' && it.subtype === 'compact_boundary') {
@@ -784,7 +802,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
       // Codex: the server drops an effort / fast mode the new model does not have — show what is in force
       if (engine === 'codex' && r.settings) {
         setSettings(r.settings);
-        rememberCodexSettings(r.settings);
+        if (!mac) rememberCodexSettings(r.settings);
       }
     } catch (err) {
       // the server refused (400: not valid for this engine/model): show what is really in force
@@ -793,14 +811,16 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     }
   }
 
+  const cwd = session?.cwd || runner?.cwd || null;
+  const commandKey = `${engine}:${mac}:${cwd ?? ''}`;
+  const commands = commandList?.key === commandKey ? commandList.commands : undefined;
   const loadCommands = useCallback(() => {
-    if (commands.length) return;
-    const cwd = session?.cwd || runner?.cwd;
+    if (commands?.length) return;
     api
-      .get<{ commands: SlashCommand[] }>(`/api/commands?engine=${engine}&cwd=${encodeURIComponent(cwd || '')}`)
-      .then((r) => setCommands(r.commands))
+      .get<{ commands: SlashCommand[] }>(`/api/commands?engine=${engine}&cwd=${encodeURIComponent(cwd || '')}${mac ? '&target=mac' : ''}`)
+      .then((r) => setCommandList({ key: commandKey, commands: r.commands }))
       .catch(() => {});
-  }, [commands.length, session?.cwd, runner?.cwd, engine]);
+  }, [commandKey, commands?.length, cwd, engine, mac]);
 
   async function archive(archived: boolean) {
     await api.post(`/api/sessions/${id}/archive`, { archived });
@@ -837,7 +857,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         toast(`Модель: ${arg}`, 'ok');
         return true;
       case 'effort': {
-        const levels = effortLevelsFor(engine, engineData(boot, engine).models, effective.model, effective.resolved, boot?.efforts);
+        const levels = effortLevelsFor(engine, models, effective.model, effective.resolved, boot?.efforts);
         if (!levels.includes(arg)) {
           toast(`Effort: ${levels.join(', ') || 'недоступен для этой модели'}`);
           return false;
@@ -877,26 +897,28 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     }
   }
 
-  async function send(text: string, images: Attachment[], queue = false): Promise<boolean> {
-    if (text.startsWith('/') && !images.length) {
+  async function send(text: string, attachments: File[], queue = false): Promise<boolean> {
+    if (text.startsWith('/') && !attachments.length) {
       const handled = await handleLocal(text);
       if (handled !== null) return handled;
     }
     const msgUuid = makeUuid();
-    // A queued message shows up in the queue list (it comes back in the runner state), not in the chat.
-    if (!queue) setPending((p) => [...p, { uuid: msgUuid, text, images: images.map((i) => i.preview), at: toServerTime(Date.now()) }]);
-    stick.current = true;
     try {
+      const { images, files, preview } = await encodeAttachments(attachments);
+      // The queue panel gets waiting messages from the runner state.
+      if (!queue) setPending((p) => [...p, { uuid: msgUuid, text, ...preview, at: toServerTime(Date.now()) }]);
+      stick.current = true;
       const r = await api.post<{ id: string; forked?: boolean }>(`/api/sessions/${id}/send`, {
         text,
         uuid: msgUuid,
         queue: queue || undefined,
-        images: images.map((i) => ({ mediaType: i.mediaType, data: i.data })),
+        images,
+        files,
         fork: session?.live ? true : undefined,
       });
       setPending((p) => p.map((x) => (x.uuid === msgUuid ? { ...x, acked: true } : x)));
       if (r.forked) {
-        handoff.pending = { sessionId: r.id, uuid: msgUuid, text, images: images.map((i) => i.preview) };
+        handoff.pending = { sessionId: r.id, uuid: msgUuid, text, ...preview };
         toast('Создана копия чата — оригинал открыт в терминале', 'info', 5000);
         navigate(`/s/${r.id}`);
       }
@@ -917,7 +939,6 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     }
   }
 
-  const cwd = session?.cwd || runner?.cwd || null;
   const [body, setBody] = useState<HTMLDivElement | null>(null);
   useFileLinks(body, cwd);
   const lastItem = visibleItems[visibleItems.length - 1];
@@ -971,15 +992,23 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     return (
       <div className="chat">
         <ChatHeader id={id} onMenu={onMenu} session={session} onArchive={archive} onRename={rename} runner={runner} />
-        <div className="empty-chat">{loadError}</div>
+        <div className="empty-chat">
+          {loadError}
+          {mac && <> <button className="link-btn" onClick={() => {
+            macModels.retry();
+            void loadTail().catch((error: Error) => setLoadError(error.message));
+          }}>Повторить</button></>}
+        </div>
       </div>
     );
   }
 
   return (
     <div className="chat-layout">
+    <ComputerFilePreview sessionId={id} />
     <div className="chat">
       <ChatHeader id={id} onMenu={onMenu} session={session} onArchive={archive} onRename={rename} runner={runner} />
+      <ChatComputers id={id} />
       <EngineContext.Provider value={engine}>
       <div className="chat-body" data-loading={!positioned || undefined} ref={setBody} onClickCapture={preserveDisclosure}>
         {/* Mount with both history and the live snapshot so the initial scroll sees the entire tail. */}
@@ -1050,11 +1079,12 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
       </EngineContext.Provider>
       <Composer
         draftKey={`draft:${id}`}
+        mac={mac}
         onSend={send}
         onStop={running ? interrupt : undefined}
         running={running}
         goal={engine === 'codex' ? goal : undefined}
-        commands={commands}
+        commands={commands ?? []}
         onNeedCommands={loadCommands}
         controls={
           <>
@@ -1070,6 +1100,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
               fastState={runner?.fast}
               onFast={(fast, model) => void updateSettings({ fast, ...(model ? { model } : {}) })}
               engine={engine}
+              availableModels={mac ? models : undefined}
             />
             <ModePicker loading={!settingsLoaded && !runner} value={effective.permissionMode} onChange={(permissionMode) => void updateSettings({ permissionMode })} engine={engine} />
           </>

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { CODEX_HOME_DIR } from '../config.ts';
 import type { ChatRunner, UserContent } from '../engine.ts';
+import { splitChatFiles } from '../chat-attachments.ts';
 import type { InflightMessage, PendingRequest, PermissionDecision, RunnerOptions, RunnerState, RunnerStatus } from '../runner.ts';
 import type { EffortLevel, PermissionMode } from '../state.ts';
 import type { AppServer } from './appserver.ts';
@@ -75,7 +76,60 @@ function cancelFor(method: string): unknown {
 }
 
 const MAX_DIFF = 20000;
+const MAX_LIVE_TOOL_OUTPUT = 64_000;
 const CAPACITY_DELAYS = [15, 30, 60, 120, 240, 480];
+
+function asObject(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : { value };
+}
+
+function liveTodosOf(text: string) {
+  return text
+    .split('\n')
+    .map((l) => l.replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '').trim())
+    .filter(Boolean)
+    .map((content) => ({ content, status: 'pending', activeForm: content }));
+}
+
+/** Extract structured tool input from a Codex `item/started` payload when available. */
+function toolInputOf(item: any, blockName?: string): Record<string, unknown> | undefined {
+  switch (item?.type) {
+    case 'commandExecution':
+      return typeof item.command === 'string' && item.command ? { command: item.command } : undefined;
+    case 'fileChange': {
+      const changes: any[] = Array.isArray(item.changes) ? item.changes : [];
+      if (!changes.length) return undefined;
+      if (blockName === 'Write') return { file_path: changes[0].path, content: String(changes[0].diff ?? '') };
+      const { old: oldText, new: newText } = changesOldNew(changes);
+      return {
+        file_path: changes[0]?.path ?? '',
+        old_string: oldText,
+        new_string: newText,
+        files: changes.map((c) => ({ path: c.path, kind: c.kind?.type, ...(c.kind?.move_path ? { move_path: c.kind.move_path } : {}) })),
+      };
+    }
+    case 'mcpToolCall':
+    case 'dynamicToolCall':
+      return item.arguments !== undefined ? asObject(item.arguments) : undefined;
+    case 'webSearch': {
+      const a = item.action;
+      const query = item.query || a?.query || (Array.isArray(a?.queries) ? a.queries.join(' · ') : '') || a?.url || '';
+      return query ? { query } : undefined;
+    }
+    case 'plan':
+      return typeof item.text === 'string' && item.text.trim() ? { todos: liveTodosOf(item.text) } : undefined;
+    case 'collabAgentToolCall':
+      return item.tool || item.prompt
+        ? { description: String(item.tool ?? ''), prompt: String(item.prompt ?? ''), ...(item.model ? { subagent_type: item.model } : {}) }
+        : undefined;
+    case 'subAgentActivity':
+      return item.kind || item.agentPath || item.agentThreadId
+        ? { description: `${item.kind ?? ''}: ${item.agentPath || item.agentThreadId || ''}`, prompt: '' }
+        : undefined;
+    default:
+      return undefined;
+  }
+}
 
 type Goal = import('./gen/v2/ThreadGoal.ts').ThreadGoal;
 type GoalUpdate = import('./goals.ts').GoalUpdate;
@@ -329,7 +383,7 @@ export class CodexRunner implements ChatRunner {
     const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : (content as any[]);
     return {
       uuid,
-      text: blocks.filter((b) => b?.type === 'text').map((b) => b.text).join('\n'),
+      ...splitChatFiles(blocks.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')),
       images: blocks.filter((b) => b?.type === 'image').length,
       at,
     };
@@ -419,6 +473,10 @@ export class CodexRunner implements ChatRunner {
     if (text.trim() || !blocks.some((b) => b.type === 'image')) input.push({ type: 'text', text, text_elements: [] });
     for (const b of blocks) {
       if (b.type !== 'image') continue;
+      if (this.server.isMac) {
+        input.push({ type: 'image', url: `data:${b.source.media_type};base64,${b.source.data}` });
+        continue;
+      }
       fs.mkdirSync(this.tmpDir, { recursive: true, mode: 0o700 });
       const file = path.join(this.tmpDir, `${randomUUID()}.${IMAGE_EXT[b.source.media_type] ?? 'img'}`);
       fs.writeFileSync(file, Buffer.from(b.source.data, 'base64'), { mode: 0o600 });
@@ -469,7 +527,7 @@ export class CodexRunner implements ChatRunner {
       await this.ensureLoaded();
       if (cancelled()) return;
       if (capacityRevision !== undefined) this.capacityDispatchUuid = null;
-      if (msg.text.trim() === '/compact' && !msg.images) {
+      if (msg.text.trim() === '/compact' && !msg.images && !msg.files) {
         this.state.compacting = true;
         this.emitState();
         try {
@@ -499,6 +557,8 @@ export class CodexRunner implements ChatRunner {
         threadId: this.sessionId,
         clientUserMessageId: msg.uuid,
         input,
+        // An already loaded thread can retain its old directory when resumed.
+        cwd: this.cwd,
         model: s.model,
         effort: s.effort,
         approvalPolicy,
@@ -879,6 +939,9 @@ export class CodexRunner implements ChatRunner {
       case 'item/commandExecution/outputDelta':
         this.delta(p.itemId, { type: 'tool_use', name: 'Bash' }, p.delta);
         return;
+      case 'item/plan/delta':
+        this.delta(p.itemId, { type: 'tool_use', name: 'TodoWrite' }, p.delta);
+        return;
       case 'item/mcpToolCall/progress': {
         const block = this.state.stream?.blocks.find((b) => b.i === this.blockIndex.get(p.itemId));
         if (block && /image_?gen/i.test(block.name || '') && typeof p.message === 'string') this.delta(p.itemId, { type: block.type, name: block.name }, `${p.message}\n`);
@@ -1021,7 +1084,7 @@ export class CodexRunner implements ChatRunner {
     if (item?.type === 'agentMessage') this.lastText = '';
     if (item?.type === 'fileChange' && Array.isArray(item.changes)) this.fileChanges.set(item.id, item.changes);
     const b = blockOf(item);
-    if (b) this.ensureBlock(item.id, b);
+    if (b) this.ensureBlock(item.id, b, toolInputOf(item, b.name));
   }
 
   private onItemCompleted(item: any) {
@@ -1033,14 +1096,14 @@ export class CodexRunner implements ChatRunner {
 
   // ---- streaming: coalesce deltas and flush ~25 times a second ----
 
-  private ensureBlock(itemId: string, b: { type: string; name?: string }): number {
+  private ensureBlock(itemId: string, b: { type: string; name?: string }, input?: unknown): number {
     let i = this.blockIndex.get(itemId);
     if (i !== undefined) return i;
     i = this.blockIndex.size;
     this.blockIndex.set(itemId, i);
     this.state.stream ??= { msgId: this.turnId ?? itemId, blocks: [] };
-    this.state.stream.blocks.push({ i, itemId, type: b.type, name: b.name, text: '' });
-    this.queue({ k: 'block', i, itemId, type: b.type, name: b.name });
+    this.state.stream.blocks.push({ i, itemId, type: b.type, name: b.name, text: '', ...(input !== undefined ? { input } : {}) });
+    this.queue({ k: 'block', i, itemId, type: b.type, name: b.name, ...(input !== undefined ? { input } : {}) });
     return i;
   }
 
@@ -1048,7 +1111,17 @@ export class CodexRunner implements ChatRunner {
     if (typeof t !== 'string' || !t || typeof itemId !== 'string') return;
     const i = this.ensureBlock(itemId, b);
     const blk = this.state.stream?.blocks.find((x) => x.i === i);
-    if (blk) blk.text += t;
+    if (blk) {
+      blk.text += t;
+      if (blk.type === 'tool_use' && blk.text.length > MAX_LIVE_TOOL_OUTPUT) {
+        blk.text = blk.text.slice(-MAX_LIVE_TOOL_OUTPUT);
+      }
+      if (blk.type === 'tool_use' && blk.name === 'TodoWrite') {
+        const input = { todos: liveTodosOf(blk.text) };
+        blk.input = input;
+        this.queue({ k: 'patch', i, input });
+      }
+    }
     const last = this.streamQueue[this.streamQueue.length - 1];
     if (last && last.k === 'd' && last.i === i) last.t = (last.t as string) + t;
     else this.queue({ k: 'd', i, t });

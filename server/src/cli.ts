@@ -1,16 +1,19 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import readline from 'node:readline';
+import { Writable } from 'node:stream';
 import QRCode from 'qrcode';
 import {
   AUTH_FILE,
   LOCK_FILE,
   REVOKE_FILE,
   STATE_FILE,
+  checkTelegramRole,
   ensureDirs,
   loadConfig,
   readJson,
   saveConfig,
+  saveTelegramBinding,
   writeJsonSync,
 } from './config.ts';
 import { generateTotpSecret, hashPassword, otpauthUri, totpAt, currentStep } from './crypto.ts';
@@ -18,17 +21,25 @@ import { tgCall } from './telegram.ts';
 import type { AuthFile } from './auth.ts';
 import { scheduleCli } from './schedule-cli.ts';
 import { browserCli } from './browser-cli.ts';
+import { computerCli } from './computer/cli.ts';
+import { createFirstAccount } from './first-account.ts';
 
 // Made on the first question: `schedule` reads its prompt from stdin.
 let rlInstance: readline.Interface | null = null;
 let muted = false;
 function rl(): readline.Interface {
   if (rlInstance) return rlInstance;
-  const r = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-  const origWrite = (r as any)._writeToOutput?.bind(r);
-  (r as any)._writeToOutput = (s: string) => {
-    if (!muted || s.includes('\n') || s.includes('\r')) origWrite?.(muted ? '\n' : s);
-  };
+  const output = new Writable({
+    write(chunk, _encoding, callback) {
+      if (!muted) process.stdout.write(chunk);
+      callback();
+    },
+  });
+  Object.defineProperty(output, 'columns', { get: () => process.stdout.columns });
+  const resize = () => output.emit('resize');
+  const r = readline.createInterface({ input: process.stdin, output, terminal: true, historySize: 0 });
+  process.stdout.on('resize', resize);
+  r.once('close', () => process.stdout.off('resize', resize));
   return (rlInstance = r);
 }
 
@@ -41,9 +52,12 @@ function ask(q: string, def?: string): Promise<string> {
 async function askHidden(q: string): Promise<string> {
   process.stdout.write(`${q}: `);
   muted = true;
-  const a = await new Promise<string>((resolve) => rl().question('', resolve));
-  muted = false;
-  return a;
+  try {
+    return await new Promise<string>((resolve) => rl().question('', resolve));
+  } finally {
+    muted = false;
+    process.stdout.write('\n');
+  }
 }
 
 async function askPassword(): Promise<string> {
@@ -126,14 +140,13 @@ async function askBotToken(): Promise<{ token: string; me: any } | null> {
 }
 
 async function telegramSetup() {
-  const cfg = loadConfig();
   console.log('\n1. Откройте @BotFather в Telegram, отправьте /newbot и получите токен.');
   const bot = await askBotToken();
   if (!bot) return;
+  checkTelegramRole(loadConfig(), 'telegram', bot.token);
   const m = await waitForPairCode(bot.token, bot.me.username);
   if (!m) return console.log('Не дождался кода. Запустите `claude-web telegram` ещё раз.');
-  cfg.telegram = { botToken: bot.token, chatId: String(m.chat.id) };
-  saveConfig(cfg);
+  saveTelegramBinding('telegram', { botToken: bot.token, chatId: String(m.chat.id), username: bot.me.username });
   await tgCall(bot.token, 'sendMessage', {
     chat_id: m.chat.id,
     text: '✅ Бот привязан к Claude Web. Сюда будут приходить уведомления о входах.',
@@ -142,20 +155,18 @@ async function telegramSetup() {
 }
 
 async function chatbotSetup() {
-  const cfg = loadConfig();
   console.log('\nЧат-бот: сюда приходят ответы Claude, отсюда можно писать в чаты. Нужен отдельный бот, не тот, что для входов.');
   console.log('1. В @BotFather отправьте /newbot и получите токен.');
   console.log('2. Там же, в настройках бота (Mini App @BotFather), включите темы (Threaded Mode): каждый чат станет отдельной темой.');
   const bot = await askBotToken();
   if (!bot) return;
-  if (bot.token === cfg.telegram.botToken) return console.log('Это бот уведомлений о входах. Для чатов создайте отдельного.');
+  checkTelegramRole(loadConfig(), 'chatBot', bot.token);
   if (!bot.me.has_topics_enabled) {
     console.log('⚠ У бота не включены темы. Без них всё пойдёт в один чат с подписью, какой это чат. Включить можно и позже.');
   }
   const m = await waitForPairCode(bot.token, bot.me.username);
   if (!m) return console.log('Не дождался кода. Запустите `claude-web chatbot` ещё раз.');
-  cfg.chatBot = { botToken: bot.token, chatId: String(m.chat.id) };
-  saveConfig(cfg);
+  saveTelegramBinding('chatBot', { botToken: bot.token, chatId: String(m.chat.id), username: bot.me.username });
   await tgCall(bot.token, 'sendMessage', {
     chat_id: m.chat.id,
     text:
@@ -168,6 +179,14 @@ async function chatbotSetup() {
 async function main() {
   const cmd = process.argv[2];
   switch (cmd) {
+    case 'setup-first': {
+      if (process.stdin.isTTY) throw new Error('Первичная настройка запускается мастером AI-web.');
+      if (await createFirstAccount(process.stdin) === 'exists') {
+        console.error('Учётная запись уже настроена.');
+        process.exitCode = 3;
+      }
+      break;
+    }
     case 'setup': {
       const cfg = loadConfig();
       console.log('Настройка Claude Web\n');
@@ -177,8 +196,7 @@ async function main() {
       writeAuth({ username, passwordHash: await hashPassword(password), totpSecret });
       revokeAll();
       const origin = await ask('Адрес сайта (как вы будете открывать его в браузере)', cfg.publicOrigins[0]);
-      cfg.publicOrigins = [origin.replace(/\/+$/, '')];
-      saveConfig(cfg);
+      saveConfig({ ...loadConfig(), publicOrigins: [origin.replace(/\/+$/, '')] });
       console.log('\n✔ Логин, пароль и 2FA сохранены.');
       if (!cfg.telegram.botToken && (await ask('Настроить уведомления в Telegram сейчас? (y/n)', 'y')).toLowerCase().startsWith('y')) {
         await telegramSetup();
@@ -204,7 +222,6 @@ async function main() {
     }
     case 'telegram':
       await telegramSetup();
-      console.log('Перезапустите сервис: systemctl --user restart claude-web');
       break;
     case 'chatbot':
       await chatbotSetup();
@@ -230,6 +247,9 @@ async function main() {
     }
     case 'schedule':
       await scheduleCli(process.argv.slice(3));
+      break;
+    case 'computer':
+      await computerCli(process.argv.slice(3));
       break;
     case 'browser':
       await browserCli(process.argv.slice(3));

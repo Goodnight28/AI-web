@@ -1,20 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ApiError } from '../lib/api';
+import { isInlineImage, MAX_ATTACHMENTS } from '../lib/attachments';
+import { bytes, uuid } from '../lib/format';
 import { useStore } from '../lib/store';
 import { toast } from '../lib/toast';
 import type { SlashCommand } from '../lib/types';
 import { startRecording, transcribe, useTranscribing, warmUp, type Recording } from '../lib/voice';
 import { readDraft, useDraft, writeDraft } from '../lib/drafts';
-import { IconImage, IconMic, IconSend, IconStopLarge, IconX } from './icons';
+import { IconAttach, IconFile, IconMic, IconSend, IconStopLarge, IconX } from './icons';
 import type { GoalPatch } from '../lib/goal';
 import { GoalControl, GoalEditorHeader, GoalError, type GoalController } from './GoalControl';
 import { VoiceWave } from './VoiceWave';
 
-export interface Attachment {
+interface Attachment {
   id: string;
-  mediaType: string;
-  data: string; // base64
-  preview: string; // object URL
+  file: File;
+  preview?: string; // object URL
 }
 
 export const LOCAL_COMMANDS: SlashCommand[] = [
@@ -34,21 +35,9 @@ const coarse = typeof matchMedia !== 'undefined' && matchMedia('(pointer: coarse
 const queueKey = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? '⌘Enter' : 'Ctrl+Enter';
 const LONG_PRESS_MS = 450;
 const LONG_PRESS_SLOP = 12; // px a finger may drift during the hold
-const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
 
 function joinText(a: string, b: string) {
   return a && !/\s$/.test(a) ? `${a} ${b}` : a + b;
-}
-
-async function fileToAttachment(file: File): Promise<Attachment | null> {
-  if (!/^image\/(png|jpeg|gif|webp)$/.test(file.type) || file.size > MAX_IMAGE_BYTES) return null;
-  const data = await new Promise<string>((resolve, reject) => {
-    const r = new FileReader();
-    r.onload = () => resolve(String(r.result).split(',')[1] || '');
-    r.onerror = reject;
-    r.readAsDataURL(file);
-  });
-  return { id: Math.random().toString(36).slice(2), mediaType: file.type, data, preview: URL.createObjectURL(file) };
 }
 
 export function Composer({
@@ -65,9 +54,10 @@ export function Composer({
   meter,
   goal,
   onCreateGoal,
+  mac,
 }: {
   /** `queue`: wait for the end of the current turn instead of joining it */
-  onSend: (text: string, images: Attachment[], queue?: boolean) => Promise<boolean>;
+  onSend: (text: string, files: File[], queue?: boolean) => Promise<boolean>;
   onStop?: () => void;
   running: boolean;
   commands: SlashCommand[];
@@ -82,6 +72,7 @@ export function Composer({
   meter?: React.ReactNode;
   goal?: GoalController;
   onCreateGoal?: (patch: GoalPatch) => Promise<boolean>;
+  mac?: boolean;
 }) {
   const [text, setText] = useDraft(draftKey);
   const goalDraft = goal?.draft;
@@ -91,7 +82,12 @@ export function Composer({
     else setText(value);
   }
   const voiceGoal = useRef<{ control: GoalController; key: number } | null>(null);
-  const [images, setImages] = useState<Attachment[]>([]);
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const maxMB = mac ? 10 : 20;
+  const maxBytes = maxMB * 1024 * 1024;
+  const attachmentBytes = attachments.reduce((sum, item) => sum + item.file.size, 0);
+  const attachmentsTooLarge = attachmentBytes > maxBytes;
+  const previews = useRef(new Set<string>());
   const [sel, setSel] = useState(0);
   const [sending, setSending] = useState(false);
   const [sendMenu, setSendMenu] = useState(false);
@@ -127,6 +123,13 @@ export function Composer({
   useEffect(() => {
     setSendMenu(false);
   }, [draftKey]);
+  useEffect(() => {
+    const urls = previews.current;
+    return () => {
+      urls.forEach((url) => URL.revokeObjectURL(url));
+      urls.clear();
+    };
+  }, []);
   useEffect(() => () => window.clearTimeout(press.current.timer), []);
 
   useEffect(() => {
@@ -225,14 +228,15 @@ export function Composer({
       finally { setSending(false); }
       return;
     }
-    if ((!t && !images.length) || sending || voice === 'starting' || voice === 'recording') return;
+    if ((!t && !attachments.length) || attachmentsTooLarge || sending || voice === 'starting' || voice === 'recording') return;
     setSending(true);
     try {
-      const ok = await onSend(t, images, queue && running);
+      const ok = await onSend(t, attachments.map((item) => item.file), queue && running);
       if (ok) {
         setText('');
-        images.forEach((i) => URL.revokeObjectURL(i.preview));
-        setImages([]);
+        previews.current.forEach((url) => URL.revokeObjectURL(url));
+        previews.current.clear();
+        setAttachments([]);
       }
     } finally {
       setSending(false);
@@ -297,33 +301,46 @@ export function Composer({
     void submit(queue);
   }
 
-  async function addFiles(files: FileList | File[]) {
+  function addFiles(files: FileList | File[]) {
+    if (goalDraft || sending) return;
     const out: Attachment[] = [];
-    for (const f of Array.from(files).slice(0, 8)) {
-      const a = await fileToAttachment(f);
-      if (a) out.push(a);
+    let size = attachmentBytes;
+    let sizeExceeded = false;
+    for (const file of Array.from(files)) {
+      if (attachments.length + out.length >= MAX_ATTACHMENTS) {
+        toast('К сообщению можно прикрепить до 8 файлов', 'error');
+        break;
+      }
+      if (size + file.size > maxBytes) {
+        sizeExceeded = true;
+        continue;
+      }
+      size += file.size;
+      const preview = isInlineImage(file) ? URL.createObjectURL(file) : undefined;
+      if (preview) previews.current.add(preview);
+      out.push({ id: uuid(), file, preview });
     }
-    if (out.length) setImages((prev) => [...prev, ...out].slice(0, 8));
+    if (sizeExceeded) toast(`Общий размер вложений — до ${maxMB} МБ`, 'error');
+    if (out.length) setAttachments([...attachments, ...out]);
   }
 
   function onPaste(e: React.ClipboardEvent) {
-    const files = Array.from(e.clipboardData.files || []).filter((f) => f.type.startsWith('image/'));
-    if (files.length) {
+    if (e.clipboardData.files.length && !goalDraft) {
       e.preventDefault();
-      if (goalDraft) return;
-      void addFiles(files);
+      addFiles(e.clipboardData.files);
     }
   }
 
-  const hasContent = Boolean(inputText.trim()) || (!goalDraft && images.length > 0);
+  const hasContent = Boolean(inputText.trim()) || (!goalDraft && attachments.length > 0);
 
   return (
     <div
       className="composer-wrap"
-      onDragOver={(e) => e.preventDefault()}
+      onDragOver={(e) => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }}
       onDrop={(e) => {
+        if (!e.dataTransfer.files.length) return;
         e.preventDefault();
-        if (!goalDraft && e.dataTransfer.files.length) void addFiles(e.dataTransfer.files);
+        addFiles(e.dataTransfer.files);
       }}
     >
       {notice}
@@ -351,24 +368,39 @@ export function Composer({
       )}
       <div className={`composer${goalDraft ? ' composer-goal' : ''}`}>
         {goal && <GoalEditorHeader control={goal} />}
-        {!goalDraft && images.length > 0 && (
+        {!goalDraft && attachments.length > 0 && (
           <div className="attachments">
-            {images.map((img) => (
-              <div key={img.id} className="attachment">
-                <img src={img.preview} alt="" />
+            {attachments.map(({ id, file, preview }) => (
+              <div key={id} className={preview ? 'attachment' : 'attachment attachment-file'} title={file.name}>
+                {preview ? <img src={preview} alt={file.name} /> : (
+                  <>
+                    <IconFile size={16} />
+                    <span className="attachment-label">
+                      <span className="ellipsis">{file.name}</span>
+                      <span className="attachment-size">{bytes(file.size)}</span>
+                    </span>
+                  </>
+                )}
                 <button
-                  className="attachment-x"
+                  className={preview ? 'attachment-x' : 'icon-btn attachment-remove'}
+                  disabled={sending}
                   onClick={() => {
-                    URL.revokeObjectURL(img.preview);
-                    setImages(images.filter((i) => i.id !== img.id));
+                    if (preview) {
+                      URL.revokeObjectURL(preview);
+                      previews.current.delete(preview);
+                    }
+                    setAttachments((items) => items.filter((item) => item.id !== id));
                   }}
-                  aria-label="Убрать"
+                  aria-label={`Убрать «${file.name}»`}
                 >
-                  <IconX size={11} />
+                  <IconX size={preview ? 11 : 14} />
                 </button>
               </div>
             ))}
           </div>
+        )}
+        {!goalDraft && attachmentsTooLarge && (
+          <div className="attachment-error" role="status">Общий размер вложений — до {maxMB} МБ</div>
         )}
         <textarea
           ref={el => { ta.current = el; if (goal) goal.inputRef.current = el; }}
@@ -384,17 +416,16 @@ export function Composer({
           spellCheck
         />
         <div className="composer-bar">
-          <button className="icon-btn composer-attach" disabled={Boolean(goalDraft)} onClick={() => fileInput.current?.click()} aria-label="Прикрепить изображение" title="Прикрепить изображение">
-            <IconImage />
+          <button className="icon-btn composer-attach" disabled={Boolean(goalDraft) || sending} onClick={() => fileInput.current?.click()} aria-label="Прикрепить файлы" title="Прикрепить файлы">
+            <IconAttach size={18} />
           </button>
           <input
             ref={fileInput}
             type="file"
-            accept="image/png,image/jpeg,image/gif,image/webp"
             multiple
             hidden
             onChange={(e) => {
-              if (e.target.files) void addFiles(e.target.files);
+              if (e.target.files) addFiles(e.target.files);
               e.target.value = '';
             }}
           />
@@ -445,11 +476,11 @@ export function Composer({
                     setSendMenu(true);
                   }
                 }}
-                disabled={sending || Boolean(goalDraft && (goal?.saving || voice !== 'idle')) || !hasContent}
+                disabled={sending || (goalDraft ? goal?.saving || voice !== 'idle' : attachmentsTooLarge) || !hasContent}
                 aria-label={goalDraft ? goalDraft.editing ? 'Сохранить цель' : 'Запустить цель' : running ? 'Отправить сразу' : 'Отправить'}
                 title={coarse ? undefined : goalDraft ? goalDraft.editing ? 'Сохранить цель' : 'Запустить цель' : running ? `Отправить сразу (Enter) · в очередь — ${queueKey}` : 'Отправить (Enter) · перенос — Shift+Enter'}
               >
-                <IconSend size={18} />
+                {sending && !goalDraft ? <span className="spinner" /> : <IconSend size={18} />}
               </button>
               {sendMenu && (
                 <>

@@ -1,0 +1,40 @@
+[package]
+name = "ai-web-desktop"
+version = "2.1.0"
+edition = "2021"
+rust-version = "1.85"
+
+[[bin]]
+name = "AI-web"
+path = "src/main.rs"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "=2.12.7", features = ["tray-icon", "image-png", "unstable", "macos-private-api"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-deep-link = "2"
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+tauri-plugin-autostart = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["sync", "time"] }
+sha2 = "0.10"
+url = "2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-foundation = "0.3"
+objc2-app-kit = "0.3"
+objc2-web-kit = "0.3"
+block2 = "0.6"
+
+[features]
+smoke-test = []
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"

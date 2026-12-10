@@ -332,3 +332,481 @@ test('a persisted send cannot reappear as pending after more than 100 newer hist
   assert.equal(isPersisted({ ...pending, text: 'hello', at: at + 60000 }, [{ ...command, command: undefined, text: 'hello' }, ...later]), false, 'an old identical prompt does not acknowledge a new send');
   assert.equal(isPersisted(pending, later), false, 'unseen sends still remain visible');
 });
+
+test('file:// and local markdown hrefs decode paths, fragments, and reject unsafe schemes', async () => {
+  const { extractFileHref, filesUrl } = await moduleOf('filePreview');
+  assert.deepEqual(extractFileHref('file:///var/lib/ai-web/Projects/app/architecture_plan.md'), {
+    path: '/var/lib/ai-web/Projects/app/architecture_plan.md',
+    isFileUri: true,
+  });
+  assert.deepEqual(extractFileHref('file:///var/lib/ai-web/My%20Docs/plan%20(v2).md#L10-L20'), {
+    path: '/var/lib/ai-web/My Docs/plan (v2).md',
+    isFileUri: true,
+    line: 10,
+    endLine: 20,
+  });
+  assert.deepEqual(extractFileHref('file://localhost/opt/ai-web/app/README.md#roadmap'), {
+    path: '/opt/ai-web/app/README.md',
+    isFileUri: true,
+    hash: 'roadmap',
+  });
+  assert.deepEqual(extractFileHref('file:/tmp/c%23_notes.md?v=1#L5'), {
+    path: '/tmp/c#_notes.md',
+    isFileUri: true,
+    line: 5,
+  });
+  assert.deepEqual(extractFileHref('file:///fixture/c%23_notes.md#L1'), {
+    path: '/fixture/c#_notes.md',
+    isFileUri: true,
+    line: 1,
+  });
+  assert.deepEqual(extractFileHref('file:///fixture/c%23_notes.md#section-1'), {
+    path: '/fixture/c#_notes.md',
+    isFileUri: true,
+    hash: 'section-1',
+  });
+  assert.deepEqual(extractFileHref('file:///fixture/notes%3A2.md'), {
+    path: '/fixture/notes:2.md',
+    isFileUri: true,
+  });
+  assert.deepEqual(extractFileHref('file:///tmp/%D0%BF%D0%BB%D0%B0%D0%BD.md'), {
+    path: '/tmp/план.md',
+    isFileUri: true,
+  });
+  assert.deepEqual(extractFileHref('architecture_plan.md'), { path: 'architecture_plan.md', isFileUri: false });
+  assert.deepEqual(extractFileHref('./src/index.ts#L42'), { path: './src/index.ts', isFileUri: false, line: 42 });
+  assert.deepEqual(extractFileHref('README.md:42'), { path: 'README.md', isFileUri: false, line: 42 });
+  assert.deepEqual(extractFileHref('app.ts:10-20'), { path: 'app.ts', isFileUri: false, line: 10, endLine: 20 });
+  assert.deepEqual(extractFileHref('app.ts:10:5'), { path: 'app.ts', isFileUri: false, line: 10 });
+  assert.deepEqual(extractFileHref('~/notes.md'), { path: '~/notes.md', isFileUri: false });
+  assert.equal(filesUrl('/fixture/c#_notes.md', 1), '/files/fixture/c%23_notes.md?line=1');
+
+  for (const rejected of [
+    '',
+    '#heading',
+    '//evil.example/file.md',
+    'https://github.com/Goodnight28/AI-web',
+    'http://127.0.0.1:8787/',
+    'mailto:user@example.com',
+    'javascript:alert(1)',
+    'data:text/html,<script>alert(1)</script>',
+    'conversation://a4936c93-3a64-4b48-ad62-85d782bd40e7',
+  ]) {
+    assert.equal(extractFileHref(rejected), null, `must reject ${rejected}`);
+  }
+});
+
+test('path ref parsing handles line ranges, columns, heading anchors, spaces, and strict inline code', async () => {
+  const { parsePathRef, resolvePath } = await moduleOf('filePreview');
+  assert.deepEqual(parsePathRef('/var/lib/ai-web/My Docs/plan (v2).md#L10-L25', { explicit: true }), {
+    path: '/var/lib/ai-web/My Docs/plan (v2).md',
+    line: 10,
+    endLine: 25,
+  });
+  assert.deepEqual(parsePathRef('/fixture/c#_notes.md#L1', { explicit: true }), {
+    path: '/fixture/c#_notes.md',
+    line: 1,
+  });
+  assert.deepEqual(parsePathRef('src/index.ts:42:7'), { path: 'src/index.ts', line: 42 });
+  assert.deepEqual(parsePathRef('src/index.ts:42-55'), { path: 'src/index.ts', line: 42, endLine: 55 });
+  assert.deepEqual(parsePathRef('architecture_plan.md#поэтапный-roadmap', { explicit: true }), {
+    path: 'architecture_plan.md',
+    hash: 'поэтапный-roadmap',
+  });
+  assert.deepEqual(parsePathRef('Makefile', { explicit: true }), { path: 'Makefile' });
+  assert.equal(parsePathRef('hello'), null, 'bare words in inline code are not paths');
+  assert.equal(parsePathRef('a b.md'), null, 'inline code with spaces is not auto-linked');
+  assert.equal(parsePathRef('--flag.ts'), null);
+  assert.equal(resolvePath('/opt/ai-web/app/README.md', null, undefined), '/opt/ai-web/app/README.md');
+  assert.equal(resolvePath('architecture_plan.md', null, undefined), null);
+  assert.equal(resolvePath('architecture_plan.md', '/var/lib/ai-web/Projects/demo', undefined), '/var/lib/ai-web/Projects/demo/architecture_plan.md');
+  assert.equal(resolvePath('~/plan.md', null, '/var/lib/ai-web'), '/var/lib/ai-web/plan.md');
+});
+
+test('file preview modes, tabs, width clamping, and heading slugs behave predictably', async () => {
+  const {
+    EMPTY_PREVIEW,
+    clampPreviewWidth,
+    closePreviewTab,
+    defaultPreviewMode,
+    headingSlug,
+    maxPreviewWidth,
+    openPreviewTab,
+    previewKindFor,
+  } = await moduleOf('filePreview');
+
+  assert.equal(previewKindFor('/tmp/architecture_plan.md', true), 'md');
+  assert.equal(previewKindFor('/tmp/README.MARKDOWN', true), 'md');
+  assert.equal(previewKindFor('/tmp/diagram.svg', true), 'svg');
+  assert.equal(previewKindFor('/tmp/index.ts', true), null);
+  assert.equal(previewKindFor('/tmp/architecture_plan.md', false), null);
+
+  assert.equal(defaultPreviewMode('/tmp/architecture_plan.md', true), 'preview');
+  assert.equal(defaultPreviewMode('/tmp/architecture_plan.md', true, { line: 12 }), 'code');
+  assert.equal(defaultPreviewMode('/tmp/architecture_plan.md', true, { find: 'roadmap' }), 'code');
+  assert.equal(defaultPreviewMode('/tmp/index.ts', true), 'code');
+
+  let state = openPreviewTab(EMPTY_PREVIEW, '/a/plan.md');
+  assert.equal(state.active, '/a/plan.md');
+  assert.equal(state.tabs.length, 1);
+
+  state = openPreviewTab(state, '/a/index.ts', { line: 10, endLine: 20 });
+  assert.equal(state.active, '/a/index.ts');
+  assert.equal(state.tabs.length, 2);
+
+  state = openPreviewTab(state, '/a/index.ts', { line: 85 });
+  assert.equal(state.tabs.length, 2, 'reopening the same file updates its tab in place');
+  assert.equal(state.tabs[1].line, 85);
+  assert.equal(state.tabs[1].endLine, undefined);
+  assert.equal(state.tabs[1].rev, 2);
+
+  state = closePreviewTab(state, '/a/index.ts');
+  assert.equal(state.active, '/a/plan.md');
+  assert.equal(state.tabs.length, 1);
+
+  state = closePreviewTab(state, '/a/plan.md');
+  assert.deepEqual(state, EMPTY_PREVIEW);
+
+  assert.equal(clampPreviewWidth(200, 1200), 320);
+  assert.equal(clampPreviewWidth(1100, 1200), 860);
+  assert.equal(clampPreviewWidth(520, 1200), 520);
+  // With a 270px sibling panel at 1440px viewport (1152px chat-layout), chat keeps >= 340px.
+  assert.equal(maxPreviewWidth(1152, 270), 542);
+  assert.equal(clampPreviewWidth(900, 1152, 270), 542);
+  assert.equal(1152 - 270 - clampPreviewWidth(900, 1152, 270), 340);
+
+  assert.equal(headingSlug('1. Поэтапный roadmap (v2)'), '1-поэтапный-roadmap-v2');
+});
+
+test('live thinking and tool terminal output appear in displayItems and transition cleanly to persisted history', async () => {
+  const { displayItems, parsePartialToolInput, retainStream } = await moduleOf('chatDisplay');
+  const { buildRows } = await moduleOf('chatRows');
+
+  // Claude partial JSON tool input preview while streaming.
+  assert.deepEqual(parsePartialToolInput('{"command":"npm test -- --watch'), { command: 'npm test -- --watch' });
+  assert.deepEqual(parsePartialToolInput('{"file_path":"/tmp/a.ts","old_string":"a\\nb"}'), { file_path: '/tmp/a.ts', old_string: 'a\nb' });
+  assert.equal(parsePartialToolInput('{"com'), undefined);
+
+  // Live thinking + live Bash with ANSI terminal output (Codex / Gemini).
+  const stream = {
+    msgId: 'turn-live',
+    model: 'gemini-2.5-pro',
+    blocks: [
+      { i: 0, itemId: 'turn-live:b0', type: 'thinking', text: 'Analyzing project' },
+      { i: 1, itemId: 'cmd-1', type: 'tool_use', name: 'Bash', input: { command: 'git status' }, status: 'in_progress', text: '\x1b[32mOn branch main\x1b[0m\n' },
+      { i: 2, itemId: 'empty-thought', type: 'thinking', text: '  \n  ' },
+    ],
+  };
+  const liveItems = displayItems([], stream);
+  assert.equal(liveItems.length, 2, 'whitespace-only live thinking creates no row');
+  assert.equal(liveItems[0].streaming, true);
+  assert.deepEqual(liveItems[0].blocks, [{ type: 'thinking', text: 'Analyzing project' }]);
+  assert.equal(liveItems[1].streaming, true);
+  assert.deepEqual(liveItems[1].blocks, [{
+    type: 'tool_use',
+    id: 'cmd-1',
+    name: 'Bash',
+    input: { command: 'git status' },
+    liveOutput: 'On branch main\n',
+    status: 'in_progress',
+  }]);
+  const liveRows = buildRows(liveItems);
+  assert.equal(liveRows.length, 1);
+  assert.equal(liveRows[0].kind, 'group');
+
+  // When thinking persists and Bash continues streaming, the group keeps its exact identity.
+  const persistedThought = { seq: 0, uuid: 'turn-live:b0', itemId: 'turn-live:b0', kind: 'assistant', msgId: 'turn-live', blockIndex: 0, blocks: [{ type: 'thinking', text: 'Analyzing project' }] };
+  const midItems = displayItems([persistedThought], stream);
+  assert.equal(midItems.length, 2);
+  assert.equal(midItems[0].streaming, undefined);
+  assert.equal(midItems[1].streaming, true);
+  const midRows = buildRows(midItems, liveRows);
+  assert.equal(midRows[0].key, liveRows[0].key);
+
+  // When Bash persists too, retainStream releases the stream and the group key remains stable.
+  const persistedBash = { seq: 1, uuid: 'cmd-1', itemId: 'cmd-1', kind: 'assistant', msgId: 'turn-live', blockIndex: 1, blocks: [{ type: 'tool_use', id: 'cmd-1', name: 'Bash', input: { command: 'git status' } }] };
+  assert.ok(retainStream(stream, null, [persistedThought])?.ended, 'unpersisted live tool stays retained briefly');
+  assert.equal(retainStream(stream, null, [persistedThought, persistedBash]), null);
+  const finalRows = buildRows(displayItems([persistedThought, persistedBash], null), midRows);
+  assert.equal(finalRows[0].key, liveRows[0].key);
+
+  // Claude: tool_use with inputJson is not treated as terminal output, and deduplicates by tool_use.id without apiBlockIndex.
+  const claudeStream = {
+    msgId: 'claude-msg',
+    blocks: [
+      { i: 0, type: 'thinking', text: 'Claude thought' },
+      { i: 1, itemId: 'toolu_abc', type: 'tool_use', name: 'Bash', text: '{"command":"ls -la"}', inputJson: true },
+    ],
+  };
+  const claudeLive = displayItems([], claudeStream);
+  assert.equal(claudeLive[1].blocks[0].liveOutput, undefined);
+  assert.deepEqual(claudeLive[1].blocks[0].input, { command: 'ls -la' });
+  const claudeLiveRows = buildRows(claudeLive);
+  const claudeSaved = [
+    { seq: 0, uuid: 'u-think', kind: 'assistant', msgId: 'claude-msg', blocks: [{ type: 'thinking', text: 'Claude thought' }] },
+    { seq: 1, uuid: 'u-tool', kind: 'assistant', msgId: 'claude-msg', blocks: [{ type: 'tool_use', id: 'toolu_abc', name: 'Bash', input: { command: 'ls -la' } }] },
+  ];
+  assert.equal(displayItems(claudeSaved, claudeStream).length, 2, 'no duplicate Claude thinking or tool_use after persistence');
+  assert.equal(retainStream(claudeStream, null, claudeSaved), null);
+  const claudeSavedRows = buildRows(displayItems(claudeSaved, null), claudeLiveRows);
+  assert.equal(claudeSavedRows[0].key, claudeLiveRows[0].key, 'Claude group stays expanded after stream clears');
+});
+
+test('quote normalization, markdown composition, and parsing round-trip cleanly', async () => {
+  const {
+    MAX_QUOTE_CHARS,
+    composeQuotedMessage,
+    normalizeQuoteText,
+    quotePreviewLine,
+    splitMessageQuotes,
+  } = await moduleOf('quotes');
+
+  assert.equal(normalizeQuoteText('   \r\n  hello\u00a0world  \n\n '), 'hello world');
+  assert.equal(normalizeQuoteText('   \n\t  '), '');
+  assert.equal(
+    normalizeQuoteText('\n    if (ok) {\n      run();\n    }\n\n\n\n    done();\n'),
+    'if (ok) {\n  run();\n}\n\ndone();',
+  );
+  const huge = 'a'.repeat(MAX_QUOTE_CHARS + 50);
+  const capped = normalizeQuoteText(huge);
+  assert.equal(capped.length, MAX_QUOTE_CHARS);
+  assert.ok(capped.endsWith('…'));
+
+  const single = composeQuotedMessage([{ text: 'Retry up to 480s' }], 'Make it 120s instead');
+  assert.equal(single, '> Retry up to 480s\n\nMake it 120s instead');
+  assert.deepEqual(splitMessageQuotes(single), {
+    entries: [{ quote: 'Retry up to 480s', comment: 'Make it 120s instead' }],
+    quotes: ['Retry up to 480s'],
+    body: '',
+  });
+
+  const singleWithComment = composeQuotedMessage([{ text: 'Retry up to 480s', comment: 'Cap at 120s' }], '');
+  assert.equal(singleWithComment, '> Retry up to 480s\n\nCap at 120s');
+  assert.deepEqual(splitMessageQuotes(singleWithComment), {
+    entries: [{ quote: 'Retry up to 480s', comment: 'Cap at 120s' }],
+    quotes: ['Retry up to 480s'],
+    body: '',
+  });
+
+  const singleWithCommentAndBody = composeQuotedMessage(
+    [{ text: 'Retry up to 480s', comment: 'Cap at 120s' }],
+    'Also update docs',
+  );
+  assert.equal(singleWithCommentAndBody, '> Retry up to 480s\n\nCap at 120s\n\n---\n\nAlso update docs');
+  assert.deepEqual(splitMessageQuotes(singleWithCommentAndBody), {
+    entries: [{ quote: 'Retry up to 480s', comment: 'Cap at 120s' }],
+    quotes: ['Retry up to 480s'],
+    body: 'Also update docs',
+  });
+
+  const multilineCode = 'function f() {\n  return 1;\n}\n\n// comment';
+  const encodedCode = composeQuotedMessage([{ text: multilineCode, comment: 'Simplify this' }], '');
+  assert.deepEqual(splitMessageQuotes(encodedCode), {
+    entries: [{ quote: multilineCode, comment: 'Simplify this' }],
+    quotes: [multilineCode],
+    body: '',
+  });
+
+  const nestedQuote = '> original note\nfollow-up';
+  const encodedNested = composeQuotedMessage([{ text: nestedQuote, comment: 'Keep this' }], '');
+  assert.deepEqual(splitMessageQuotes(encodedNested), {
+    entries: [{ quote: nestedQuote, comment: 'Keep this' }],
+    quotes: [nestedQuote],
+    body: '',
+  });
+
+  // Multiple quotes each with their own separate comment (and optional multi-paragraph comment + general body).
+  const paired = composeQuotedMessage(
+    [
+      { text: 'First point', comment: 'Fix typo here\n\nAnd add type' },
+      { text: 'Second point', comment: 'Persist to disk' },
+    ],
+    '',
+  );
+  assert.equal(paired, '> First point\n\nFix typo here\n\nAnd add type\n\n> Second point\n\nPersist to disk');
+  assert.deepEqual(splitMessageQuotes(paired), {
+    entries: [
+      { quote: 'First point', comment: 'Fix typo here\n\nAnd add type' },
+      { quote: 'Second point', comment: 'Persist to disk' },
+    ],
+    quotes: ['First point', 'Second point'],
+    body: '',
+  });
+
+  const pairedWithGeneral = composeQuotedMessage(
+    [
+      { text: 'First point', comment: 'Comment 1' },
+      { text: 'Second point', comment: 'Comment 2' },
+    ],
+    'Cover both with tests',
+  );
+  assert.equal(
+    pairedWithGeneral,
+    '> First point\n\nComment 1\n\n> Second point\n\nComment 2\n\n---\n\nCover both with tests',
+  );
+  assert.deepEqual(splitMessageQuotes(pairedWithGeneral), {
+    entries: [
+      { quote: 'First point', comment: 'Comment 1' },
+      { quote: 'Second point', comment: 'Comment 2' },
+    ],
+    quotes: ['First point', 'Second point'],
+    body: 'Cover both with tests',
+  });
+
+  // Multiple uncommented quotes + shared general body.
+  const multiShared = composeQuotedMessage([{ text: 'First point' }, { text: 'Second point' }], 'Compare both');
+  assert.equal(multiShared, '> First point\n\n> Second point\n\n---\n\nCompare both');
+  assert.deepEqual(splitMessageQuotes(multiShared), {
+    entries: [
+      { quote: 'First point', comment: '' },
+      { quote: 'Second point', comment: '' },
+    ],
+    quotes: ['First point', 'Second point'],
+    body: 'Compare both',
+  });
+
+  // Mixed: first quote uncommented, second quote commented, no general body.
+  const mixed = composeQuotedMessage(
+    [{ text: 'Context quote' }, { text: 'Target quote', comment: 'Change this' }],
+    '',
+  );
+  assert.deepEqual(splitMessageQuotes(mixed), {
+    entries: [
+      { quote: 'Context quote', comment: '' },
+      { quote: 'Target quote', comment: 'Change this' },
+    ],
+    quotes: ['Context quote', 'Target quote'],
+    body: '',
+  });
+
+  // A `---` inside an earlier quote's comment does not prematurely end quote parsing.
+  const dividerInsideFirst = '> Q1\n\nPart A\n\n---\n\nPart B\n\n> Q2\n\nComment 2';
+  assert.deepEqual(splitMessageQuotes(dividerInsideFirst), {
+    entries: [
+      { quote: 'Q1', comment: 'Part A\n\n---\n\nPart B' },
+      { quote: 'Q2', comment: 'Comment 2' },
+    ],
+    quotes: ['Q1', 'Q2'],
+    body: '',
+  });
+
+  const quoteOnly = composeQuotedMessage([{ text: 'Attached with image' }], '');
+  assert.deepEqual(splitMessageQuotes(quoteOnly), {
+    entries: [{ quote: 'Attached with image', comment: '' }],
+    quotes: ['Attached with image'],
+    body: '',
+  });
+
+  // Ordinary messages and ambiguous markdown must remain unsplit.
+  for (const plain of [
+    'Обычное сообщение',
+    'Строка выше\n> цитата не в начале',
+    '>>output.log\n\nчто это?',
+    '> без пустой строки\nпродолжение',
+    '>   \n\nпустая цитата',
+  ]) {
+    assert.deepEqual(splitMessageQuotes(plain), { entries: [], quotes: [], body: plain }, `must keep plain: ${plain}`);
+  }
+
+  assert.equal(quotePreviewLine('  line 1\n\n  line 2  ', 10), 'line 1 li…');
+});
+
+test('quote popover positioning flips near top, clamps horizontally, and hides off-screen', async () => {
+  const { computePopoverPosition } = await moduleOf('quotes');
+  const bounds = { top: 60, bottom: 700, left: 300, right: 1100 };
+  const size = { width: 120, height: 34 };
+
+  // Normal selection with plenty of room above.
+  assert.deepEqual(
+    computePopoverPosition({ top: 300, bottom: 324, left: 500, right: 660, width: 160, height: 24 }, bounds, size),
+    { x: 220, y: 198, placement: 'above' },
+  );
+
+  // Near top of chat-body: flips below selection.
+  assert.deepEqual(
+    computePopoverPosition({ top: 70, bottom: 94, left: 500, right: 660, width: 160, height: 24 }, bounds, size),
+    { x: 220, y: 42, placement: 'below' },
+  );
+
+  // Taller than viewport: pins cleanly inside top edge.
+  assert.deepEqual(
+    computePopoverPosition({ top: 10, bottom: 900, left: 500, right: 660, width: 160, height: 890 }, bounds, size),
+    { x: 220, y: 10, placement: 'inside' },
+  );
+
+  // Clamps left and right inside bounds.
+  assert.equal(
+    computePopoverPosition({ top: 200, bottom: 220, left: 302, right: 320, width: 18, height: 20 }, bounds, size)?.x,
+    10,
+  );
+  assert.equal(
+    computePopoverPosition({ top: 200, bottom: 220, left: 1080, right: 1098, width: 18, height: 20 }, bounds, size)?.x,
+    670,
+  );
+
+  // Scrolled completely out of view returns null.
+  assert.equal(
+    computePopoverPosition({ top: 10, bottom: 50, left: 500, right: 600, width: 100, height: 40 }, bounds, size),
+    null,
+  );
+  assert.equal(
+    computePopoverPosition({ top: 720, bottom: 750, left: 500, right: 600, width: 100, height: 30 }, bounds, size),
+    null,
+  );
+});
+
+test('draft quote store isolates chats, deduplicates, enforces limit, and preserves snapshot identity', async (t) => {
+  const mem = new Map<string, string>();
+  (globalThis as any).localStorage = {
+    getItem: (k: string) => mem.get(k) ?? null,
+    setItem: (k: string, v: string) => mem.set(k, v),
+    removeItem: (k: string) => mem.delete(k),
+  };
+  t.after(() => { delete (globalThis as any).localStorage; });
+
+  const {
+    MAX_QUOTES,
+    addDraftQuote,
+    clearDraftQuotes,
+    readDraftQuotes,
+    removeDraftQuote,
+    updateDraftQuoteComment,
+  } = await moduleOf('quotes');
+
+  const keyA = 'draft:chat-a';
+  const keyB = 'draft:chat-b';
+
+  const snap1 = readDraftQuotes(keyA);
+  const snap2 = readDraftQuotes(keyA);
+  assert.equal(snap1, snap2, 'useSyncExternalStore snapshots must be referentially stable');
+  assert.deepEqual(snap1, []);
+
+  assert.equal(addDraftQuote(keyA, '   ').status, 'empty');
+  const first = addDraftQuote(keyA, 'First excerpt');
+  assert.equal(first.status, 'added');
+  assert.equal(addDraftQuote(keyA, '  First excerpt\n').status, 'duplicate');
+  assert.equal(readDraftQuotes(keyA).length, 1);
+  assert.equal(readDraftQuotes(keyB).length, 0, 'quotes stay isolated per chat');
+
+  updateDraftQuoteComment(keyA, first.quote!.id, 'Comment on first');
+  assert.equal(readDraftQuotes(keyA)[0].comment, 'Comment on first');
+  assert.ok(mem.get(`quotes:${keyA}`)?.includes('Comment on first'), 'per-quote comment persists to storage');
+  updateDraftQuoteComment(keyA, first.quote!.id, '');
+  assert.equal(readDraftQuotes(keyA)[0].comment, undefined);
+
+  const snapAfterAdd1 = readDraftQuotes(keyA);
+  const snapAfterAdd2 = readDraftQuotes(keyA);
+  assert.equal(snapAfterAdd1, snapAfterAdd2);
+
+  for (let i = 2; i <= MAX_QUOTES; i++) {
+    assert.equal(addDraftQuote(keyA, `Quote ${i}`).status, 'added');
+  }
+  assert.equal(addDraftQuote(keyA, 'One too many').status, 'limit');
+  assert.equal(readDraftQuotes(keyA).length, MAX_QUOTES);
+
+  removeDraftQuote(keyA, first.quote!.id);
+  assert.equal(readDraftQuotes(keyA).length, MAX_QUOTES - 1);
+  clearDraftQuotes(keyA);
+  assert.deepEqual(readDraftQuotes(keyA), []);
+  assert.equal(mem.has(`quotes:${keyA}`), false);
+});

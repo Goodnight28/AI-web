@@ -1,0 +1,31 @@
+.computer-picker-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.computer-picker-heading strong { font-size: 14px; }
+.computer-picker-hint { color: var(--text-2); font-size: 13px; line-height: 1.5; margin: 0; overflow-wrap: anywhere; }
+.computer-choice { border: 1px solid var(--border); border-radius: 10px; background: var(--surface); overflow: hidden; }
+.computer-choice.selected { border-color: var(--accent); }
+.computer-choice-toggle { display: flex; align-items: center; gap: 12px; min-height: 56px; padding: 12px 14px; cursor: pointer; }
+.computer-choice-toggle input, .computer-mcp-choice input { flex: 0 0 18px; width: 18px; height: 18px; accent-color: var(--accent); }
+.computer-choice-toggle strong { display: block; font-size: 14px; overflow-wrap: anywhere; }
+.computer-choice-toggle small { display: block; color: var(--muted); font-size: 12px; margin-top: 3px; }
+.computer-choice-options { display: grid; gap: 8px; border-top: 1px solid var(--border); padding: 12px 14px 14px; }
+.computer-choice-options > label { font-size: 13px; color: var(--text-2); }
+.computer-choice-mcps summary { cursor: pointer; font-size: 13px; padding: 6px 0; }
+.computer-choice-mcps .computer-mcp-choice { font-size: 13px; padding: 8px 0; }
+.computer-choice-mcps small { font-size: 12px; }
+.computer-defaults { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; padding-top: 4px; }
+.computer-defaults > label { display: grid; gap: 6px; color: var(--text-2); font-size: 13px; }
+.computer-defaults > p { grid-column: 1 / -1; }
+.chat-computers { flex-shrink: 0; display: flex; align-items: flex-end; flex-wrap: wrap; gap: 12px; padding: 10px 20px; border-bottom: 1px solid var(--border); background: var(--surface); }
+.chat-computers > label { display: grid; gap: 4px; flex: 1 1 150px; min-width: 0; max-width: 260px; font-size: 12px; color: var(--text-2); }
+.chat-computers select { min-width: 0; width: 100%; min-height: 36px; color: var(--text); }
+.chat-computers > .btn { min-height: 36px; }
+.chat-computers-error { flex: 1 0 100%; color: var(--danger); font-size: 13px; }
+.computer-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 20px; }
+.tool-computer { max-width: 25%; color: var(--muted); font-size: 11px; }
+@media (max-width: 600px) {
+  .chat-computers { gap: 8px; padding: 10px 12px; }
+  .chat-computers > label { flex: 1 1 calc(50% - 8px); max-width: none; }
+  .chat-computers select, .computer-picker select { min-height: 44px; font-size: 16px; }
+  .chat-computers > .btn { min-height: 40px; }
+  .computer-defaults { grid-template-columns: minmax(0, 1fr); }
+}

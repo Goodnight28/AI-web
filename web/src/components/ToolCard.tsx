@@ -2,6 +2,8 @@ import { memo, useState } from 'react';
 import { api } from '../lib/api';
 import { lineDiff } from '../lib/diff';
 import { openFile } from '../lib/files';
+import { useStore } from '../lib/store';
+import { computerSelection } from '../lib/computers';
 import { highlight, renderMarkdown, handleMarkdownClick } from '../lib/markdown';
 import type { ClientBlock, ToolResult } from '../lib/types';
 import { IconBot, IconCheck, IconChevron, IconEdit, IconFile, IconGlobe, IconList, IconSearch, IconTerminal, IconTool, IconAlert } from './icons';
@@ -25,6 +27,11 @@ function langFromPath(p: string) {
 
 export function toolSummary(name: string, input: any, cwd?: string | null): { icon: React.ReactNode; label: string; detail: string } {
   const i = input || {};
+  const computerTool = /^mcp__computer__(.+)$/.exec(name)?.[1];
+  if (computerTool) {
+    const titles: Record<string, string> = { list_computers: 'Компьютеры чата', list_mcp_tools: 'MCP на Mac', call_mcp: 'Вызов MCP · Mac', read_file: 'Чтение файла · Mac', write_file: 'Запись файла · Mac', edit_file: 'Правка файла · Mac', create_directory: 'Новая папка · Mac', list_directory: 'Файлы · Mac', search_files: 'Поиск · Mac', run_command: 'Команда · Mac', list_commands: 'Команды · Mac', read_command_output: 'Вывод команды · Mac', write_command_input: 'Ввод команды · Mac', stop_command: 'Остановка команды · Mac' };
+    return { icon: computerTool.includes('command') ? <IconTerminal size={14} /> : <IconFile size={14} />, label: titles[computerTool] ?? `MCP · ${computerTool}`, detail: firstLine(str(i.command || i.query || (i.path ? relPath(str(i.path), cwd) : i.commandId))) };
+  }
   switch (name) {
     case 'Bash':
       return { icon: <IconTerminal size={14} />, label: 'Bash', detail: firstLine(str(i.command)) };
@@ -106,13 +113,13 @@ function Todos({ todos }: { todos: any[] }) {
 }
 
 /** The file a tool touched, with a way to open it whole in the file manager. */
-function FileLink({ path, cwd, line, find, note }: { path: string; cwd?: string | null; line?: number; find?: string; note?: string }) {
+function FileLink({ path, cwd, line, find, note, computerId }: { path: string; cwd?: string | null; line?: number; find?: string; note?: string; computerId?: string }) {
   return (
     <div className="tool-file">
       <IconFile size={13} />
       <span className="tool-file-path ellipsis">{relPath(path, cwd)}{note}</span>
       {path.startsWith('/') && (
-        <button className="link-btn" onClick={() => openFile(path, { line, find: find || undefined })}>
+        <button className="link-btn" onClick={() => openFile(path, { line, find: find || undefined, computerId })}>
           Открыть файл →
         </button>
       )}
@@ -122,6 +129,19 @@ function FileLink({ path, cwd, line, find, note }: { path: string; cwd?: string 
 
 function InputDetails({ name, input, cwd }: { name: string; input: any; cwd?: string | null }) {
   const i = input || {};
+  const computerTool = /^mcp__computer__(.+)$/.exec(name)?.[1];
+  if (computerTool) {
+    if (computerTool === 'run_command') return <Code text={str(i.command)} lang="bash" />;
+    if (['read_file', 'write_file', 'edit_file'].includes(computerTool)) {
+      const file = str(i.path);
+      const absolute = file.startsWith('/') ? file : cwd ? cwd + '/' + file : file;
+      return <>
+        <FileLink path={absolute} cwd={cwd} computerId={i.computerId} />
+        {computerTool === 'write_file' && <Code text={str(i.content)} lang={langFromPath(file)} />}
+        {computerTool === 'edit_file' && <Diff oldText={str(i.oldText)} newText={str(i.newText)} />}
+      </>;
+    }
+  }
   switch (name) {
     case 'Bash':
       return (
@@ -234,7 +254,11 @@ export const ToolCard = memo(function ToolCard({
   const [open, setOpen] = useState(false);
   const [fullInput, setFullInput] = useState<any>(null);
   const input = fullInput ?? block.input;
-  const { icon, label, detail } = toolSummary(name, input, cwd);
+  const computer = useStore((state) => state.sessions.get(sessionId)?.computer);
+  const target = computer && typeof input?.computerId === 'string' ? computerSelection(computer).targets.find((target) => target.computerId === input.computerId) : undefined;
+  const targetName = useStore((state) => target ? state.computers.find((computer) => computer.id === target.computerId)?.name : undefined);
+  const targetCwd = target?.cwd ?? cwd;
+  const { icon, label, detail } = toolSummary(name, input, targetCwd);
   const pending = !result && running;
   const isTodo = name === 'TodoWrite';
 
@@ -250,6 +274,7 @@ export const ToolCard = memo(function ToolCard({
         <IconChevron size={12} className="chev" />
         <span className="tool-icon">{icon}</span>
         <span className="tool-name">{label}</span>
+        {name.startsWith("mcp__computer__") && targetName && <span className="tool-computer ellipsis" title={targetName}>{targetName}</span>}
         <span className="tool-detail ellipsis">{detail}</span>
         <span className="tool-status">
           {pending ? <span className="spinner" /> : result?.isError ? <IconAlert size={13} /> : result ? <IconCheck size={13} /> : null}
@@ -258,7 +283,7 @@ export const ToolCard = memo(function ToolCard({
       {isTodo && !open && <Todos todos={input?.todos || []} />}
       {open && (
         <div className="tool-body">
-          <InputDetails name={name} input={input} cwd={cwd} />
+          <InputDetails name={name} input={input} cwd={targetCwd} />
           {block.truncated && !fullInput && (
             <button className="link-btn" onClick={loadFullInput}>Входные данные обрезаны — показать полностью</button>
           )}

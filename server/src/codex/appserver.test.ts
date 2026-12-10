@@ -4,6 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { WebSocketServer } from 'ws';
 import { AppServer } from './appserver.ts';
 
 const FAKE = path.join(import.meta.dirname, 'fake-appserver.ts');
@@ -58,6 +60,36 @@ test('request получает результат по id; ошибка reject',
   } finally {
     done();
   }
+});
+
+test('Mac: запросы идут через Unix-сокет, при обрыве незавершённые запросы отклоняются', { timeout: 10_000 }, async (t) => {
+  const dir = fs.mkdtempSync('/tmp/cw-mac-test-');
+  const socketPath = path.join(dir, 'mac.sock');
+  const http = createServer();
+  const ws = new WebSocketServer({ server: http });
+  const srv = new AppServer({ socketPath, codexPath: '/missing-codex', codexHome: dir });
+  t.after(() => {
+    srv.stop();
+    for (const client of ws.clients) client.terminate();
+    ws.close();
+    http.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  ws.on('connection', (client) => client.on('message', (raw) => {
+    const { id, method, params } = JSON.parse(raw.toString());
+    if (method === 'initialize') client.send(JSON.stringify({ id, result: { platformOs: 'macos' } }));
+    if (method === 'fs/getMetadata') client.send(JSON.stringify({ id, result: { path: params.path, isDirectory: true } }));
+    if (method === 'disconnect') client.terminate();
+  }));
+  http.listen(socketPath);
+  await once(http, 'listening');
+  await srv.start();
+  assert.equal(srv.isMac, true);
+  assert.deepEqual(await srv.request('fs/getMetadata', { path: '/Users/example/project' }), { path: '/Users/example/project', isDirectory: true });
+  await assert.rejects(srv.request('disconnect'), /app-server завершился/);
+  assert.equal(srv.running, false);
+  await srv.start();
+  assert.equal(srv.running, true);
 });
 
 test('уведомление доходит до подписчика; отписка работает', async () => {

@@ -5,7 +5,7 @@ type Deps = {
   archived(id: string): boolean;
   runner(id: string): ChatRunner | undefined;
   isCodex(id: string): boolean;
-  server(): Server | null;
+  server(id: string): Server | null;
 };
 
 /** Detach idle archived sessions without affecting saved history or in-flight work. */
@@ -29,7 +29,7 @@ export class ArchiveCleanup {
   private async run(id: string): Promise<void> {
     const d = this.deps;
     if (!d.archived(id) || !d.isCodex(id)) return;
-    const server = d.server();
+    const server = d.server(id);
     if (!server || this.detached.get(id) === server) return;
     const safe = (r: ChatRunner | undefined) => !r || (r.engine === 'codex' && !r.busy && !r.hasBackgroundWork && !r.hasQueue && !r.state.pending.length && !r.state.compacting && !r.state.capacityRetry);
     const before = d.runner(id);
@@ -39,7 +39,7 @@ export class ArchiveCleanup {
     if (read?.thread?.status?.type !== 'idle') return;
     const goal = await server.request('thread/goal/get', { threadId: id }, 5000);
     if (!goal || !('goal' in goal) || goal.goal?.status === 'active') return;
-    if (!d.archived(id) || d.server() !== server || d.runner(id) !== before || !safe(before)) return;
+    if (!d.archived(id) || d.server(id) !== server || d.runner(id) !== before || !safe(before)) return;
     before?.close();
     await server.request('thread/unsubscribe', { threadId: id }, 5000);
     this.detached.set(id, server);

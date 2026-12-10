@@ -12,6 +12,24 @@ interface WorkSession {
   closing?: Promise<void>;
 }
 
+function viewportDimension(value: number | undefined, fallback: number, min: number, max: number) {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(min, Math.min(max, Math.round(value))) : fallback;
+}
+
+function webAddress(value: unknown): string {
+  const invalid = () => new LoginBrowserError(400, 'Введите адрес сайта в формате https://example.com.');
+  if (typeof value !== 'string' || Buffer.byteLength(value) > 64 * 1024 || /[\x00-\x1f\x7f-\x9f\\]/u.test(value)) throw invalid();
+  const address = value.trim();
+  let url = address;
+  if (!/^https?:\/\/[^/?#]/i.test(address)) {
+    const host = address.split(/[/?#]/, 1)[0];
+    if (!/^(?:localhost|[^:@\s]+\.[^:@\s]+|\[[0-9a-f:.]+\])(?::\d+)?$/iu.test(host)) throw invalid();
+    url = 'https://' + address;
+  }
+  if (!URL.canParse(url)) throw invalid();
+  return url;
+}
+
 /** There is one persistent Chromium profile for this single-account server. */
 export class WorkBrowser {
   private session?: WorkSession;
@@ -37,7 +55,7 @@ export class WorkBrowser {
     return s?.owner === owner && s.runtime && !s.closing ? { id: s.id } : undefined;
   }
 
-  async start(owner: string, size: BrowserSize) {
+  async start(owner: string, size: Partial<BrowserSize>) {
     let s = this.session;
     if (s && (!this.isAlive(s.owner) || s.closing)) {
       await this.close(s);
@@ -46,9 +64,9 @@ export class WorkBrowser {
     if (this.stopped || !this.isAlive(owner)) throw new LoginBrowserError(503, 'Сессия браузера недоступна');
     if (s && s.owner !== owner) throw new LoginBrowserError(409, 'Браузер открыт в другом сеансе AI-web');
     if (!s) {
-      const width = Math.max(360, Math.min(1440, Math.round(size.width)));
-      const height = Math.max(480, Math.min(1800, Math.round(size.height)));
-      const starting = this.createRuntime({ width, height }).then(async (runtime) => {
+      const width = viewportDimension(size.width, 1200, 320, 3840);
+      const height = viewportDimension(size.height, 800, 240, 2160);
+      const starting = this.createRuntime({ width, height, devicePixelRatio: size.devicePixelRatio }).then(async (runtime) => {
         try {
           await runtime.open('about:blank');
           return runtime;
@@ -112,15 +130,51 @@ export function registerWorkBrowserRoutes(app: FastifyInstance, options: Browser
     if (!available.available) return reply.code(503).send({ error: available.reason || 'Браузер недоступен' });
     const body = (req.body ?? {}) as Partial<BrowserSize>;
     try {
-      return await manager.start(owner(req), {
-        width: typeof body.width === 'number' && Number.isFinite(body.width) ? body.width : 1200,
-        height: typeof body.height === 'number' && Number.isFinite(body.height) ? body.height : 800,
-      });
+      return await manager.start(owner(req), body);
     } catch (e) { return browserRouteError(reply, e); }
   });
   app.get(base + '/:id/connection', async (req, reply) => {
     try { return { password: manager.connection(idOf(req), owner(req)).password }; }
     catch (e) { return browserRouteError(reply, e); }
+  });
+  app.post(base + '/:id/navigate', async (req, reply) => {
+    const id = idOf(req);
+    const login = owner(req);
+    try {
+      const runtime = manager.connection(id, login);
+      const url = webAddress((req.body as { url?: unknown } | null)?.url);
+      if (!runtime.navigate) throw new LoginBrowserError(503, 'Открытие вкладки недоступно.');
+      await runtime.navigate(url);
+      manager.connection(id, login);
+      return { ok: true };
+    } catch (e) { return browserRouteError(reply, e); }
+  });
+  app.post(base + '/:id/paste', async (req, reply) => {
+    const id = idOf(req);
+    const login = owner(req);
+    try {
+      const runtime = manager.connection(id, login);
+      const text = (req.body as { text?: unknown } | null)?.text;
+      if (typeof text !== 'string' || !text.length || text.includes('\0')) throw new LoginBrowserError(400, 'Для вставки нужен текст.');
+      if (Buffer.byteLength(text) > 256 * 1024) throw new LoginBrowserError(413, 'Слишком много текста. Вставьте его по частям.');
+      if (!runtime.setClipboard) throw new LoginBrowserError(503, 'Для вставки текста обновите установку Chromium на сервере.');
+      await runtime.setClipboard(text);
+      manager.connection(id, login);
+      return { ok: true };
+    } catch (e) { return browserRouteError(reply, e); }
+  });
+  app.post(base + '/:id/clipboard', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    const id = idOf(req);
+    const login = owner(req);
+    try {
+      const runtime = manager.connection(id, login);
+      if (!runtime.readClipboard) throw new LoginBrowserError(503, 'Для копирования обновите установку Chromium на сервере.');
+      const text = await runtime.readClipboard();
+      manager.connection(id, login); // The login may have been revoked during the read.
+      if (!text) throw new LoginBrowserError(422, 'В буфере Chromium нет текста. Сначала скопируйте текст внутри браузера.');
+      return { text };
+    } catch (e) { return browserRouteError(reply, e); }
   });
   app.post(base + '/:id/close', async (req, reply) => {
     try { await manager.end(idOf(req), owner(req)); return { ok: true }; }

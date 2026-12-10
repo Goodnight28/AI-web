@@ -13,10 +13,12 @@ import {
 } from '@anthropic-ai/claude-agent-sdk';
 import type { Config } from './config.ts';
 import type { ChatRunner, Engine, RunnerFactory, UserContent } from './engine.ts';
-import type { EffortLevel, PermissionMode, SessionSettings } from './state.ts';
+import { splitChatFiles, type ChatFile } from './chat-attachments.ts';
+import type { EffortLevel, GeminiContext, PermissionMode, SessionSettings } from './state.ts';
 import { claudeAgentEvent, type SubagentInfo } from './subagent-state.ts';
 import { VISUALIZATION_INSTRUCTIONS } from './visualization.ts';
 import { AGENT_BROWSER_INSTRUCTIONS } from './agent-browser.ts';
+import { claudeComputerOptions, computerInstructions } from './computer/config.ts';
 
 export type RunnerStatus = 'starting' | 'idle' | 'running' | 'requires_action' | 'closed' | 'error';
 
@@ -37,11 +39,17 @@ export interface PendingRequest {
 
 export interface StreamBlock {
   i: number;
-  /** Codex item identity, independent of snapshot block numbering. */
+  /** Codex item identity, Gemini toolCallId/block id, or Claude tool_use id. */
   itemId?: string;
   type: string;
   name?: string;
   text: string;
+  /** Structured tool input available while a tool is running (Codex/Gemini). */
+  input?: unknown;
+  /** True when `text` accumulates partial JSON arguments (Claude `input_json_delta`), not tool output. */
+  inputJson?: boolean;
+  /** Live execution status for tools before persistence. */
+  status?: 'pending' | 'in_progress' | 'completed' | 'failed';
 }
 
 export interface StreamSnapshot {
@@ -56,6 +64,7 @@ export interface InflightMessage {
   uuid: string;
   text: string;
   images: number;
+  files?: ChatFile[];
   at: number;
 }
 
@@ -75,6 +84,7 @@ export interface RunnerState {
   queued: InflightMessage[];
   settings: SessionSettings;
   model?: string;
+  context?: GeminiContext;
   subagents?: SubagentInfo[];
   pending: PendingRequest[];
   compacting: boolean;
@@ -180,6 +190,7 @@ export class Runner implements ChatRunner {
   readonly sessionId: string;
   readonly cwd: string;
   private q: Query;
+  private readonly done: Promise<void>;
   private input = new InputQueue();
   private abort = new AbortController();
   private pendingMap = new Map<string, PendingEntry>();
@@ -220,6 +231,7 @@ export class Runner implements ChatRunner {
       prompt: this.input,
       options: {
         cwd: opts.cwd,
+        ...claudeComputerOptions(s.computerBinding),
         resume: opts.resume,
         forkSession: opts.fork || undefined,
         sessionId: opts.resume && !opts.fork ? undefined : opts.sessionId,
@@ -231,7 +243,7 @@ export class Runner implements ChatRunner {
         includePartialMessages: true,
         systemPrompt: {
           type: 'preset', preset: 'claude_code',
-          append: `${VISUALIZATION_INSTRUCTIONS}\n\n${AGENT_BROWSER_INSTRUCTIONS} This chat's ID is ${this.sessionId}.`,
+          append: `${VISUALIZATION_INSTRUCTIONS}\n\n${AGENT_BROWSER_INSTRUCTIONS} This chat's ID is ${this.sessionId}.\n${s.computerBinding ? computerInstructions(s.computerWorkspace) : ''}`,
         },
         tools: { type: 'preset', preset: 'claude_code' },
         pathToClaudeCodeExecutable: fs.existsSync(opts.config.claudePath) ? opts.config.claudePath : undefined,
@@ -246,7 +258,7 @@ export class Runner implements ChatRunner {
         },
       },
     });
-    void this.loop();
+    this.done = this.loop();
     if (s.fast) this.checkFastSoon();
   }
 
@@ -289,6 +301,9 @@ export class Runner implements ChatRunner {
     input: Record<string, unknown>,
     o: Parameters<NonNullable<import('@anthropic-ai/claude-agent-sdk').Options['canUseTool']>>[2],
   ): Promise<PermissionResult> {
+    if (this.state.settings.computerBinding && toolName.startsWith('mcp__computer__') && this.state.settings.permissionMode !== 'auto') {
+      return Promise.resolve({ behavior: 'allow', updatedInput: input });
+    }
     return new Promise((resolve) => {
       const id = randomUUID();
       const req: PendingRequest = {
@@ -355,7 +370,7 @@ export class Runner implements ChatRunner {
     const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : (content as any[]);
     return {
       uuid,
-      text: blocks.filter((b) => b?.type === 'text').map((b) => b.text).join('\n'),
+      ...splitChatFiles(blocks.filter((b) => b?.type === 'text').map((b) => b.text).join('\n')),
       images: blocks.filter((b) => b?.type === 'image').length,
       at,
     };
@@ -373,7 +388,7 @@ export class Runner implements ChatRunner {
       timestamp: new Date().toISOString(),
     });
     const msg = this.describe(content, uuid);
-    if (!msg.images && /^\/compact(?:\s|$)/.test(msg.text.trim())) this.compactCommands.push(uuid);
+    if (!msg.images && !msg.files && /^\/compact(?:\s|$)/.test(msg.text.trim())) this.compactCommands.push(uuid);
     this.state.inflight = [...this.state.inflight, msg];
     if (this.state.status === 'idle' || this.state.status === 'starting') this.setStatus('running');
     this.emitState();
@@ -470,6 +485,7 @@ export class Runner implements ChatRunner {
     for (const p of this.pendingMap.values()) p.resolve({ behavior: 'deny', message: 'Session closed' });
     this.pendingMap.clear();
     setTimeout(() => this.abort.abort(), 5000).unref();
+    return this.done;
   }
 
   /** State with all queued stream deltas flushed first, so the snapshot never runs ahead of them. */
@@ -631,8 +647,24 @@ export class Runner implements ChatRunner {
         break;
       case 'content_block_start': {
         const b = ev.content_block || {};
-        snap?.blocks.push({ i: ev.index, type: b.type, name: b.name, text: '' });
-        this.queue({ k: 'block', i: ev.index, type: b.type, name: b.name });
+        const itemId = typeof b.id === 'string' ? b.id : undefined;
+        const inputJson = b.type === 'tool_use' || b.type === 'server_tool_use' ? true : undefined;
+        snap?.blocks.push({
+          i: ev.index,
+          ...(itemId ? { itemId } : {}),
+          type: b.type,
+          name: b.name,
+          text: '',
+          ...(inputJson ? { inputJson } : {}),
+        });
+        this.queue({
+          k: 'block',
+          i: ev.index,
+          ...(itemId ? { itemId } : {}),
+          type: b.type,
+          name: b.name,
+          ...(inputJson ? { inputJson } : {}),
+        });
         break;
       }
       case 'content_block_delta': {
@@ -675,17 +707,20 @@ export class RunnerManager {
   private emit: Emit;
   private onChange: () => void;
   private factories: Partial<Record<Engine, RunnerFactory>>;
+  private macFactory?: RunnerFactory;
 
   constructor(
     getConfig: () => Config,
     emit: Emit,
     onChange: () => void,
     factories: Partial<Record<Engine, RunnerFactory>> = {},
+    macFactory?: RunnerFactory,
   ) {
     this.getConfig = getConfig;
     this.emit = emit;
     this.onChange = onChange;
     this.factories = { claude: (o) => new Runner(o), ...factories };
+    this.macFactory = macFactory;
     setInterval(() => this.reapIdle(), 60_000).unref();
   }
 
@@ -718,17 +753,17 @@ export class RunnerManager {
     this.runners.delete(idle[0].sessionId);
   }
 
-  start(opts: { sessionId: string; cwd: string; resume?: string; fork?: boolean; threadLoaded?: boolean; settings: SessionSettings; engine?: Engine }): ChatRunner {
+  start(opts: { sessionId: string; cwd: string; resume?: string; fork?: boolean; threadLoaded?: boolean; settings: SessionSettings; engine?: Engine; target?: 'mac' }): ChatRunner {
     const existing = this.runners.get(opts.sessionId);
     if (existing) return existing;
-    if (!fs.existsSync(opts.cwd) || !fs.statSync(opts.cwd).isDirectory()) {
+    if (!opts.target && (!fs.existsSync(opts.cwd) || !fs.statSync(opts.cwd).isDirectory())) {
       throw new Error(`Рабочая папка не существует: ${opts.cwd}`);
     }
     const engine = opts.engine ?? 'claude';
-    const factory = this.factories[engine];
+    const factory = opts.target === 'mac' ? this.macFactory : this.factories[engine];
     if (!factory) throw new Error('Движок Codex не настроен');
     this.makeRoom();
-    const { engine: _, ...rest } = opts;
+    const { engine: _, target: _target, ...rest } = opts;
     const runner = factory({
       ...rest,
       config: this.getConfig(),

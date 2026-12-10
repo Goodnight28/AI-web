@@ -25,8 +25,8 @@ export function outputImages(item: any): any[] {
   });
 }
 
-export async function generatedImage(item: any): Promise<ChatImage | null> {
-  const saved = item.savedPath ? await localImage(item.savedPath) : null;
+export async function generatedImage(item: any, readImage = localImage): Promise<ChatImage | null> {
+  const saved = item.savedPath ? await readImage(item.savedPath) : null;
   if (saved) return saved;
   return typeof item.result === 'string' ? inlineImage(item.result.startsWith('data:') ? item.result : `data:image/png;base64,${item.result}`) : null;
 }

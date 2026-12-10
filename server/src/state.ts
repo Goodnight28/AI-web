@@ -1,11 +1,15 @@
 import { STATE_FILE, readJson, writeJsonSync } from './config.ts';
 import type { Engine } from './engine.ts';
+import type { ComputerInfo, ComputerBinding } from './computer/protocol.ts';
 
 /** Valid values depend on the model and engine; routes check them against the model's list. */
 export type EffortLevel = string;
 export type PermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan' | 'dontAsk' | 'auto';
 
 export interface SessionSettings {
+  computerBinding?: string;
+  /** A bound chat with a VPS project uses its connected computers only for MCPs. */
+  computerWorkspace?: 'vps';
   model?: string;
   effort?: EffortLevel;
   permissionMode?: PermissionMode;
@@ -51,9 +55,38 @@ export interface SidebarOrder {
   chats: Record<string, string[]>;
 }
 
+export interface MacChat {
+  cwd: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface GeminiContext {
+  used: number;
+  size: number;
+}
+
+export interface GeminiChat {
+  cwd: string;
+  createdAt: number;
+  updatedAt: number;
+  prompts: number;
+  title?: string;
+  firstPrompt?: string;
+  lastPrompt?: string;
+  nativeId?: string;
+  lastEntry?: string;
+  context?: GeminiContext;
+}
+
 export interface AppState {
+  computers: Record<string, ComputerInfo>;
+  computerBindings: Record<string, ComputerBinding>;
   archived: Record<string, number>;
   sessionSettings: Record<string, SessionSettings>;
+  /** Рабочие папки перенесённых чатов. История остаётся в хранилище движка. */
+  sessionFolders: Record<string, string>;
   /** keyed by sha256(cookie token) */
   webSessions: Record<string, WebSession>;
   knownIps: string[];
@@ -61,22 +94,28 @@ export interface AppState {
   defaults: SessionSettings & { cwd?: string };
   /** Last Codex choices, kept separate from Claude's defaults. */
   codexDefaults?: SessionSettings;
+  geminiDefaults?: SessionSettings;
+  geminiChats?: Record<string, GeminiChat>;
   /** custom names for project groups in the sidebar, by working directory */
   projectNames: Record<string, string>;
   /** the user's sidebar order: groups by working directory ('' = no folder), chat ids per group. Anything missing goes on top. */
   sidebarOrder?: SidebarOrder;
   /** Telegram chat bot (`bot` = its id): topic per chat, when writing was unlocked with a 2FA code, polling offset */
-  chatBot: { bot: string; topics: Record<string, number>; unlockedAt: number; offset: number };
+  chatBot: { bot: string; pairing?: string; topics: Record<string, number>; unlockedAt: number; offset: number };
   schedules: ScheduledTask[];
   /** chats run by a non-Claude engine, by chat id; absent = Claude */
   engines: Record<string, Engine>;
+  macChats: Record<string, MacChat>;
   /** the time zone of the browser that last opened the app: `claude-web schedule` times go by it */
   browserZone?: string;
 }
 
 const EMPTY: AppState = {
+  computers: {},
+  computerBindings: {},
   archived: {},
   sessionSettings: {},
+  sessionFolders: {},
   webSessions: {},
   knownIps: [],
   totpLastStep: 0,
@@ -85,6 +124,7 @@ const EMPTY: AppState = {
   chatBot: { bot: '', topics: {}, unlockedAt: 0, offset: 0 },
   schedules: [],
   engines: {},
+  macChats: {},
 };
 
 class StateStore {

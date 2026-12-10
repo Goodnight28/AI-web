@@ -22,3 +22,15 @@ npm-debug.log*
 .idea/
 .DS_Store
 *.swp
+
+# Приложение подключения компьютера
+companion/dist/
+companion/release/
+companion/release-next/
+web/public/downloads/
+
+# Public verification key for desktop releases.
+!companion/assets/update-public.pem
+
+companion/src-tauri/target/
+companion/src-tauri/gen/

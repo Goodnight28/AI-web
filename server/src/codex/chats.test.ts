@@ -83,7 +83,8 @@ FAKE_APPSERVER_LOG="${dir}/proto$n.jsonl" exec "${process.execPath}" "${FAKE}" "
     return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
   };
   const methods = (n: number) => proto(n).map((m) => m.method);
-  const runners = new RunnerManager(() => cfg, () => {}, () => {}, { codex: codexRunnerFactory(host, account) });
+  const factory = codexRunnerFactory(host, account);
+  const runners = new RunnerManager(() => cfg, () => {}, () => {}, { codex: factory }, factory);
   const st = { data: { engines: {} as Record<string, 'claude' | 'codex'>, sessionSettings: {} as Record<string, SessionSettings>, codexDefaults: undefined as SessionSettings | undefined }, save: () => void saves++ };
   let saves = 0;
   let syncs = 0;
@@ -141,6 +142,24 @@ test('создание: thread/start заранее, id чата = id треда
     await waitFor(() => r.methods(1).includes('turn/start'), 'turn/start');
     assert.ok(!r.methods(1).includes('thread/resume'), 'тред уже загружен: resume не нужен');
     assert.equal(fs.existsSync(path.join(r.dir, 'launches.log')) && fs.readFileSync(path.join(r.dir, 'launches.log'), 'utf8').trim().split('\n').length, 1);
+  } finally {
+    r.done();
+  }
+});
+
+test('Mac chat saves its computer and sends the turn from a Mac-only directory', async () => {
+  const cwd = '/Users/example/mac-only-project';
+  const r = rig([[
+    { expect: { method: 'thread/start', params: { cwd } }, reply: { result: { thread: { id: T } } } },
+    turnStart({ cwd }),
+  ]]);
+  const macChats: NonNullable<CodexChatDeps['macChats']> = {};
+  try {
+    await openCodexChat({ ...r.deps, macChats }, { cwd, settings: {}, content: 'Read project' });
+    assert.equal(macChats[T].cwd, cwd);
+    assert.equal(r.st.data.engines[T], 'codex');
+    assert.equal(r.st.data.codexDefaults, undefined);
+    await waitFor(() => r.methods(1).includes('turn/start'), 'turn/start');
   } finally {
     r.done();
   }
@@ -292,7 +311,7 @@ test('чат без раннера: пустой раннер делает threa
   const cwd = os.tmpdir();
   const r = rig([[
     { expect: { method: 'thread/resume', params: { threadId: T, cwd, excludeTurns: true } }, reply: { result: {} } },
-    turnStart(),
+    turnStart({ cwd }),
     { expect: { method: 'turn/steer', params: { threadId: T } }, reply: { result: { turnId: 't1' } }, async: true },
   ]]);
   try {
@@ -301,6 +320,7 @@ test('чат без раннера: пустой раннер делает threa
     assert.ok(!r.methods(1).includes('thread/resume'), 'пока ничего не отправлено, resume не нужен');
     runner.send('снова');
     await waitFor(() => r.methods(1).includes('turn/start'), 'turn/start');
+    assert.equal(r.proto(1).find((m) => m.method === 'turn/start').params.cwd, cwd);
     assert.deepEqual(r.methods(1).filter((m) => m === 'thread/resume' || m === 'turn/start'), ['thread/resume', 'turn/start']);
     // повторный старт возвращает тот же раннер
     assert.equal(r.runners.start({ engine: 'codex', sessionId: T, cwd, resume: T, settings: {} }), runner);
@@ -692,4 +712,26 @@ test('лента: первая история — reset ждавшим; заме
   assert.equal(await adoptHistory(closing, slow, io), 'closed');
   assert.equal(closing.idx, undefined);
   assert.deepEqual(out, []);
+});
+
+for (const workspace of [undefined, 'vps'] as const) test(`connected computer uses the generic MCP for a ${workspace ?? 'Mac'} project and persists settings only for this chat`, async () => {
+  const binding = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const r = rig([[
+    { expect: { method: 'thread/start' }, reply: { result: { thread: { id: T } } } },
+    turnStart(),
+  ]]);
+  const bound: string[] = [];
+  try {
+    await openCodexChat({ ...r.deps, bindComputer: (id, session) => bound.push(id + ':' + session) }, { cwd: r.tmp, settings: { computerBinding: binding, computerWorkspace: workspace, permissionMode: 'default' }, content: 'Read the project' });
+    await waitFor(() => r.methods(1).includes('turn/start'), 'turn/start');
+    const start = r.proto(1).find((item) => item.method === 'thread/start');
+    assert.deepEqual(start.params.config['mcp_servers.computer'].args.slice(-3), ['computer', 'mcp', binding]);
+    assert.equal(start.params.cwd, r.tmp);
+    assert.match(start.params.config.developer_instructions, workspace === 'vps' ? /native working directory on the VPS/ : /not the project/);
+    assert.deepEqual(bound, [binding + ':' + T]);
+    assert.equal(r.st.data.sessionSettings[T].computerBinding, binding);
+    assert.equal(r.st.data.sessionSettings[T].computerWorkspace, workspace);
+    assert.equal(r.st.data.codexDefaults?.computerBinding, undefined);
+    assert.equal(r.st.data.codexDefaults?.computerWorkspace, undefined);
+  } finally { r.done(); }
 });

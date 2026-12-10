@@ -1,3 +1,4 @@
+import type { ComputerInfo, ComputerBindingView } from '../../../server/src/computer/protocol.ts';
 export interface UsageBucket {
   cost: number;
   input: number;
@@ -6,12 +7,14 @@ export interface UsageBucket {
   cacheWrite: number;
 }
 
-export type Engine = 'claude' | 'codex';
+export type Engine = 'claude' | 'codex' | 'gemini';
 
 export interface SessionItem {
   id: string;
   /** absent means 'claude' */
   engine?: Engine;
+  target?: 'mac';
+  computer?: ComputerBindingView;
   cwd: string | null;
   projectDir: string;
   title: string;
@@ -42,6 +45,22 @@ export interface ClientBlock {
   name?: string;
   input?: any;
   truncated?: boolean;
+  /** Live streaming output for an in-flight tool before its persisted tool_result arrives. */
+  liveOutput?: string;
+  /** Live execution status for an in-flight tool block. */
+  status?: 'pending' | 'in_progress' | 'completed' | 'failed';
+}
+
+export interface ChatFile {
+  batch: string;
+  slot: string;
+  name: string;
+}
+
+export interface ChatFile {
+  batch: string;
+  slot: string;
+  name: string;
 }
 
 export interface ClientItem {
@@ -51,6 +70,7 @@ export interface ClientItem {
   ts?: string;
   text?: string;
   images?: { ref: string; mediaType: string }[];
+  files?: ChatFile[];
   command?: { name: string; args: string };
   output?: string;
   msgId?: string;
@@ -150,6 +170,9 @@ export interface StreamBlock {
   type: string;
   name?: string;
   text: string;
+  input?: any;
+  inputJson?: boolean;
+  status?: 'pending' | 'in_progress' | 'completed' | 'failed';
 }
 
 export interface StreamSnapshot {
@@ -167,6 +190,7 @@ export interface InflightMessage {
   uuid: string;
   text: string;
   images: number;
+  files?: ChatFile[];
   at: number;
 }
 
@@ -183,6 +207,7 @@ export interface RunnerState {
   queued?: InflightMessage[];
   settings: SessionSettings;
   model?: string;
+  context?: { used: number; size: number };
   subagents?: SubagentInfo[];
   pending: PendingRequest[];
   compacting: boolean;
@@ -292,7 +317,9 @@ export interface ProcInfo {
 }
 
 export interface Bootstrap {
+  computers?: ComputerInfo[];
   home: string;
+  codexMac?: { cwd: string };
   defaults: {
     model?: string;
     effortLevel?: string;
@@ -302,6 +329,7 @@ export interface Bootstrap {
   };
   lastUsed: SessionSettings & { cwd?: string; engine?: Engine };
   codexLastUsed?: SessionSettings;
+  geminiLastUsed?: SessionSettings;
   models: ModelInfo[];
   efforts: EffortLevel[];
   modes: PermissionMode[];
@@ -317,6 +345,7 @@ export interface Bootstrap {
   voice?: boolean;
   /** absent while an older server is still running */
   codex?: { configured: boolean; loggedIn: boolean; pending?: true; limits: CodexLimits | null; models: ModelInfo[]; modes: PermissionMode[] };
+  gemini?: { configured: boolean; loggedIn: boolean; plan?: string; models: ModelInfo[]; modes: PermissionMode[] };
 }
 
 /** A site on this host or Tailscale, switched with claude-web-access (see server/src/access.ts). */

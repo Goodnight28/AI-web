@@ -2,9 +2,10 @@ import { useLayoutEffect, useSyncExternalStore } from 'react';
 import { api, ApiError } from './api';
 import { plural } from './format';
 import { navigate } from './router';
-import { useStore } from './store';
+import { getState, useStore } from './store';
 import { toast } from './toast';
 import { prepareImagePreviews } from './imagePreviews';
+import { usesComputerFiles } from './computers';
 
 export interface FileEntry {
   name: string;
@@ -68,7 +69,12 @@ export function crumbs(p: string, home?: string) {
 }
 
 /** Opens a file from a chat; `find` (an edit's new text) is highlighted and scrolled to. */
-export function openFile(p: string, opts: { line?: number; find?: string } = {}) {
+export function openFile(p: string, opts: { line?: number; find?: string; computerId?: string } = {}) {
+  const id = /^\/s\/([0-9a-f-]{36})/.exec(location.pathname)?.[1];
+  if (id && usesComputerFiles(getState().sessions.get(id)?.computer)) {
+    window.dispatchEvent(new CustomEvent('computer-file', { detail: { sessionId: id, path: p, ...opts } }));
+    return;
+  }
   navigate(filesUrl(p, opts.line), false, opts.find ? { find: opts.find } : null);
 }
 

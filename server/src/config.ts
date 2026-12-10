@@ -13,6 +13,7 @@ export const CLAUDE_JSON = process.env.CLAUDE_CONFIG_DIR
   : path.join(HOME, '.claude.json');
 /** Own CODEX_HOME for the Codex engine: its auth and sessions stay apart from the user's ~/.codex. */
 export const CODEX_HOME_DIR = path.join(DATA_DIR, 'codex-home');
+export const CODEX_MAC_SOCKET = path.join(DATA_DIR, 'codex-mac.sock');
 export const WEB_DIST = path.resolve(import.meta.dirname, '..', '..', 'web', 'dist');
 
 export const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
@@ -26,6 +27,12 @@ export const REVOKE_FILE = path.join(DATA_DIR, 'revoke-before');
 /** `claude-web schedule` talks to the running server here; the 0700 data dir keeps it to this user. */
 export const CONTROL_SOCKET = path.join(DATA_DIR, 'control.sock');
 
+export interface TelegramBinding {
+  botToken: string;
+  chatId: string;
+  username?: string;
+}
+
 export interface Config {
   host: string;
   port: number;
@@ -36,12 +43,15 @@ export interface Config {
   /** Only for local development: skip the app-level IP allowlist. */
   disableIpAllowlist: boolean;
   session: { absoluteHours: number; idleHours: number };
-  telegram: { botToken: string; chatId: string };
+  telegram: TelegramBinding;
   /** Separate bot for chat notifications and replies (`claude-web chatbot`). */
-  chatBot: { botToken: string; chatId: string };
+  chatBot: TelegramBinding;
   claudePath: string;
   /** Codex CLI pinned by deploy/install-codex.sh. */
   codexPath: string;
+  /** Default working directory on the Mac connected via the private reverse SSH socket. */
+  codexMac?: { cwd: string };
+  geminiPath: string;
   maxRunners: number;
   runnerIdleMinutes: number;
   /** Directories offered as working directories for new chats. */
@@ -69,6 +79,7 @@ export const DEFAULT_CONFIG: Config = {
   chatBot: { botToken: '', chatId: '' },
   claudePath: path.join(HOME, '.local', 'bin', 'claude'),
   codexPath: path.join(DATA_DIR, 'codex', 'bin', 'codex'),
+  geminiPath: path.join(HOME, '.local', 'bin', 'agy'),
   maxRunners: 8,
   runnerIdleMinutes: 30,
   projectRoots: [path.join(HOME, 'Projects')],
@@ -123,6 +134,22 @@ export function loadConfig(): Config {
 export function saveConfig(cfg: Config) {
   ensureDirs();
   writeJsonSync(CONFIG_FILE, cfg);
+}
+
+export function checkTelegramRole(cfg: Config, key: 'telegram' | 'chatBot', token: string) {
+  const other = key === 'telegram' ? cfg.chatBot : cfg.telegram;
+  if (token && token.split(':')[0] === other.botToken.split(':')[0]) {
+    throw new Error('Для чатов и уведомлений безопасности нужны два разных бота.');
+  }
+}
+
+/** Re-read after pairing so changes to other settings during the handshake survive. */
+export function saveTelegramBinding(key: 'telegram' | 'chatBot', binding: TelegramBinding): Config {
+  const cfg = loadConfig();
+  checkTelegramRole(cfg, key, binding.botToken);
+  cfg[key] = binding;
+  saveConfig(cfg);
+  return cfg;
 }
 
 /** Re-reads a file only when its mtime changes. */

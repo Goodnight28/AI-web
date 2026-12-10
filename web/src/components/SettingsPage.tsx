@@ -1,12 +1,27 @@
-import { useCallback, useEffect, useState } from 'react';
+import { ComputerSettings } from './ComputerSettings';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
-import { fmtDateTime, relTime } from '../lib/format';
+import { ENGINE_NAMES, fmtDateTime, relTime } from '../lib/format';
 import { loadBootstrap, useStore } from '../lib/store';
 import { toast } from '../lib/toast';
-import { IconClaude, IconOpenAI, IconLogout, IconMenu, IconMoon, IconSun, IconChevron } from './icons';
-import { LoginBrowser, type LoginProvider } from './LoginBrowser';
+import type { Engine } from '../lib/types';
+import { IconLogout, IconMenu, IconMoon, IconSun, IconChevron } from './icons';
+import { LoginBrowser, loginProviderIcons } from './LoginBrowser';
+import { Connectors } from './Connectors';
+import { GitHubAccount } from './GitHubAccount';
+import { TelegramSettings } from './TelegramSettings';
+import { ProviderInstallButton } from './ProviderInstallButton';
 interface WebSession { id: string; ip: string; device: string; createdAt: number; lastSeenAt: number; current: boolean }
 interface Account { installed: boolean; loggedIn: boolean; plan?: string }
+const providers = ['claude', 'codex', 'gemini'] as const;
+
+function accountStatus(provider: Engine, account: Account | null, error?: string) {
+  if (!account) return error ? 'Не удалось проверить вход' : 'Проверяем подключение…';
+  if (!account.installed) return provider === 'gemini' ? 'Antigravity CLI не установлен' : 'Не установлен';
+  if (!account.loggedIn) return 'Не подключён';
+  const plan = account.plan;
+  return plan ? `Подключён · ${plan.charAt(0).toUpperCase()}${plan.slice(1)}` : 'Подключён';
+}
 
 export function getTheme(): 'dark' | 'light' | 'system' {
   try {
@@ -42,29 +57,50 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
   const [sessions, setSessions] = useState<WebSession[]>([]);
   const [sessionError, setSessionError] = useState('');
   const [theme, setTheme] = useState(getTheme());
-  const [accounts, setAccounts] = useState<Record<LoginProvider, Account | null>>({ claude: null, codex: null });
-  const [errors, setErrors] = useState<Partial<Record<LoginProvider, string>>>({});
+  const [accounts, setAccounts] = useState<Record<Engine, Account | null>>({ claude: null, codex: null, gemini: null });
+  const [errors, setErrors] = useState<Partial<Record<Engine, string>>>({});
   const [browserReason, setBrowserReason] = useState('');
-  const [loginProvider, setLoginProvider] = useState<LoginProvider | null>(null);
-  const [confirmOut, setConfirmOut] = useState<LoginProvider | null>(null);
+  const [loginProvider, setLoginProvider] = useState<Engine | null>(null);
+  const [confirmOut, setConfirmOut] = useState<Engine | null>(null);
   const [confirmAll, setConfirmAll] = useState(false);
   const [busy, setBusy] = useState(false);
   const codexLoggedIn = useStore((s) => s.bootstrap?.codex?.loggedIn);
+  const gemini = useStore((s) => s.bootstrap?.gemini);
+  const accountRequest = useRef<AbortController>();
   const refreshAccounts = useCallback(async () => {
-    await Promise.allSettled((['claude', 'codex'] as const).map(async (provider) => {
+    accountRequest.current?.abort();
+    const request = new AbortController();
+    accountRequest.current = request;
+    await Promise.allSettled(providers.map(async (provider) => {
       try {
-        const a = await api.get<Account>(`/api/${provider}/account`);
+        const a = await api.get<Account>(`/api/${provider}/account`, request.signal);
+        if (request.signal.aborted) return;
         setAccounts((old) => ({ ...old, [provider]: a }));
         setErrors((old) => ({ ...old, [provider]: undefined }));
-      } catch (e) { setErrors((old) => ({ ...old, [provider]: (e as Error).message })); }
+      } catch (e) {
+        if (!request.signal.aborted) setErrors((old) => ({ ...old, [provider]: (e as Error).message }));
+      }
     }));
-    try { const a = await api.get<{ available: boolean; reason?: string }>('/api/login-browser'); setBrowserReason(a.available ? '' : a.reason || 'Браузер временно недоступен'); } catch {}
+    if (request.signal.aborted) return;
+    try {
+      const a = await api.get<{ available: boolean; reason?: string }>('/api/login-browser', request.signal);
+      if (!request.signal.aborted) setBrowserReason(a.available ? '' : a.reason || 'Браузер временно недоступен');
+    } catch {}
   }, []);
   const loadSessions = useCallback(async () => {
     try { const r = await api.get<{ sessions: WebSession[] }>('/api/auth/sessions'); setSessions(r.sessions); setSessionError(''); }
     catch (e) { setSessionError((e as Error).message); }
   }, []);
-  useEffect(() => { void refreshAccounts(); }, [refreshAccounts, codexLoggedIn]);
+  const onInstalled = useCallback((provider: 'codex' | 'gemini', openLogin: boolean) => {
+    setAccounts((previous) => ({ ...previous, [provider]: { installed: true, loggedIn: false } }));
+    if (openLogin) setLoginProvider((current) => current ?? provider);
+    void refreshAccounts();
+    void loadBootstrap().catch(() => {});
+  }, [refreshAccounts]);
+  useEffect(() => {
+    void refreshAccounts();
+    return () => accountRequest.current?.abort();
+  }, [refreshAccounts, codexLoggedIn]);
   useEffect(() => { void loadSessions(); }, [loadSessions]);
   async function revoke(id: string) {
     setBusy(true);
@@ -79,7 +115,7 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
   async function logout() {
     try { await api.post('/api/auth/logout'); onLogout(); } catch (e) { toast((e as Error).message, 'error'); }
   }
-  async function disconnect(provider: LoginProvider) {
+  async function disconnect(provider: Engine) {
     setBusy(true);
     try { await api.post(`/api/${provider}/logout`); setConfirmOut(null); await refreshAccounts(); void loadBootstrap().catch(() => {}); }
     catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); }
@@ -88,21 +124,36 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
   return <div className="page">
     <header className="chat-header"><div className="chat-header-main"><button className="icon-btn only-mobile" onClick={onMenu} aria-label="Меню"><IconMenu /></button><h2 className="chat-title">Настройки</h2></div></header>
     <div className="page-body narrow settings-page">
+      <ComputerSettings />
       <section className="settings-section" aria-labelledby="settings-accounts">
         <h3 id="settings-accounts">Аккаунты</h3><p className="settings-description">Подключения для работы с чатами</p>
-        <div className="settings-accounts card">{(['claude', 'codex'] as const).map((provider) => {
-          const name = provider === 'claude' ? 'Claude' : 'Codex', account = accounts[provider], error = errors[provider];
+        <div className="settings-accounts card">{providers.map((provider) => {
+          const name = ENGINE_NAMES[provider];
+          const ProviderIcon = loginProviderIcons[provider];
+          const account = accounts[provider] ?? (provider === 'gemini' && gemini ? { installed: gemini.configured, loggedIn: gemini.loggedIn, plan: gemini.plan } : null);
+          const error = errors[provider];
           return <div className="settings-account" key={provider}>
-            <div className="settings-account-main"><span className={`settings-provider-mark ${provider}`}>{provider === 'claude' ? <IconClaude size={34} /> : <IconOpenAI size={34} />}</span><div className="settings-account-copy"><strong>{name}</strong><div className={`settings-account-state ${account?.loggedIn ? 'connected' : ''}`}>{account?.loggedIn && <span className="dot dot-ok" />}{account === null ? error ? 'Не удалось проверить вход' : 'Проверяем подключение…' : !account.installed ? 'Не установлен' : account.loggedIn ? `Подключён${account.plan ? ` · ${account.plan.charAt(0).toUpperCase()}${account.plan.slice(1)}` : ''}` : 'Не подключён'}</div></div>
+            <div className="settings-account-main">
+              <span className={`settings-provider-mark ${provider}`}><ProviderIcon size={34} /></span>
+              <div className="settings-account-copy">
+                <strong>{name}</strong>
+                <div className={`settings-account-state ${account?.loggedIn ? 'connected' : ''}`}>
+                  {account?.loggedIn && <span className="dot dot-ok" />}
+                  {accountStatus(provider, account, error)}
+                </div>
+              </div>
               {account?.loggedIn && <details className="settings-account-menu"><summary aria-label={`Действия аккаунта ${name}`}>•••</summary><div><button onClick={(e) => { e.currentTarget.closest('details')!.open = false; setLoginProvider(provider); }}>Сменить аккаунт</button><button onClick={(e) => { e.currentTarget.closest('details')!.open = false; setConfirmOut(provider); }}>Выйти из {name}</button></div></details>}
             </div>
-            {account && !account.loggedIn && account.installed && <button className="btn btn-primary settings-account-login" disabled={busy} onClick={() => setLoginProvider(provider)}>Войти в {name}</button>}
+            {account && !account.loggedIn && account.installed && <button className="btn btn-primary settings-account-login" disabled={busy} onClick={() => setLoginProvider(provider)}>{provider === 'gemini' ? 'Войти через Google' : `Войти в ${name}`}</button>}
+            {provider !== 'claude' && account && !account.installed && <ProviderInstallButton provider={provider} onInstalled={onInstalled} />}
             {error && <div className="settings-account-error"><span>{error}</span><button className="link-btn" onClick={() => void refreshAccounts()}>Повторить</button></div>}
             {confirmOut === provider && <div className="settings-account-confirm"><span>Выйти из {name}?</span><button className="btn btn-small btn-danger" disabled={busy} onClick={() => void disconnect(provider)}>Выйти</button><button className="btn btn-small" onClick={() => setConfirmOut(null)}>Отмена</button></div>}
           </div>;
-        })}</div>
+        })}<GitHubAccount /></div>
         {browserReason && <p className="footnote settings-browser-note">{browserReason}</p>}
       </section>
+      <Connectors />
+      <TelegramSettings />
       <section className="settings-section" aria-labelledby="settings-appearance"><h3 id="settings-appearance">Оформление</h3><div className="settings-themes" role="group" aria-label="Тема оформления">{(['system', 'light', 'dark'] as const).map((t) => <button key={t} className={`settings-theme ${theme === t ? 'selected' : ''}`} aria-pressed={theme === t} onClick={() => { setTheme(t); applyTheme(t); }}><span className={`settings-theme-preview preview-${t}`} aria-hidden="true"><span className="theme-window"><span className="theme-dots"><i /><i /><i /></span><span className="theme-sidebar"><i /><i /><i /></span><span className="theme-content"><i /><i /><i /></span></span></span><span className="settings-theme-label">{t === 'system' ? 'Системная' : t === 'light' ? <><IconSun size={14} /> Светлая</> : <><IconMoon size={14} /> Тёмная</>}</span>{theme === t && <span className="settings-theme-check" aria-hidden="true">✓</span>}</button>)}</div></section>
       <section className="settings-section" aria-labelledby="settings-devices"><h3 id="settings-devices">Устройства</h3><details className="settings-devices card"><summary><span className="settings-device-mark"><DevicesIcon /></span><span className="settings-device-heading"><strong>Активные устройства</strong><span>{sessionError ? 'Не удалось загрузить' : others ? `Это устройство и ещё ${others}` : 'Это устройство'}</span></span><IconChevron size={20} /></summary>
         {sessionError && <p className="settings-account-error">{sessionError}<button className="link-btn" onClick={() => void loadSessions()}>Повторить</button></p>}
@@ -111,6 +162,6 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
       </details></section>
       <button className="settings-logout" onClick={() => void logout()}><IconLogout size={20} /> Выйти из Claude Web</button>
     </div>
-    {loginProvider && <LoginBrowser provider={loginProvider} onClose={() => { setLoginProvider(null); void refreshAccounts(); }} onSuccess={() => { const name = loginProvider === 'claude' ? 'Claude' : 'Codex'; setLoginProvider(null); toast(`${name} подключён`, 'ok'); void refreshAccounts(); void loadBootstrap().catch(() => {}); }} />}
+    {loginProvider && <LoginBrowser provider={loginProvider} onClose={() => { setLoginProvider(null); void refreshAccounts(); }} onSuccess={() => { setLoginProvider(null); toast(`${ENGINE_NAMES[loginProvider]} подключён`, 'ok'); void refreshAccounts(); void loadBootstrap().catch(() => {}); }} />}
   </div>;
 }

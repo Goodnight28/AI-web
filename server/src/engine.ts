@@ -1,7 +1,7 @@
 import type { PermissionDecision, RunnerOptions, RunnerState } from './runner.ts';
 import type { EffortLevel, PermissionMode } from './state.ts';
 
-export type Engine = 'claude' | 'codex';
+export type Engine = 'claude' | 'codex' | 'gemini';
 
 export type UserContent =
   | string
@@ -31,7 +31,7 @@ export interface ChatRunner {
   supportedModels(): Promise<unknown[]>;
   planUsage(): Promise<unknown>;
   snapshot(): RunnerState;
-  close(): void;
+  close(): void | Promise<void>;
 }
 
 export type RunnerFactory = (o: RunnerOptions) => ChatRunner;

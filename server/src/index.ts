@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { MAX_FRAME_BYTES } from './computer/protocol.ts';
+import { desktopAuthRoutes, DESKTOP_PUBLIC_ROUTES } from './desktop-auth-routes.ts';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -12,8 +14,23 @@ import type { WebSocket } from 'ws';
 import { LoginBrowser } from './login-browser.ts';
 import { createBrowserRuntime, browserAvailability, LOGIN_BROWSER_DIR } from './login-browser-runtime.ts';
 import { ClaudeLogin, codexLoginAdapter } from './login-providers.ts';
+import { claudeExecutable } from './claude-cli.ts';
 import { registerLoginBrowserRoutes } from './login-browser-routes.ts';
 import { WorkBrowser, registerWorkBrowserRoutes } from './work-browser.ts';
+import { geminiAccount } from './gemini/account.ts';
+import { geminiLoginAdapter } from './gemini/browser-login.ts';
+import { geminiHistory } from './gemini/history.ts';
+import { registerGeminiAccount } from './gemini/login.ts';
+import { geminiLimits } from './gemini/quota.ts';
+import { GEMINI_MODES, GeminiRunner } from './gemini/runner.ts';
+import { geminiError } from './gemini/transport.ts';
+import { registerConnectors } from './connectors.ts';
+import { connectorLogin } from './connector-oauth.ts';
+import { googleLogin } from './google-auth.ts';
+import { googleSetup, sheetsSetup } from './google-setup.ts';
+import { withConnectorConfig } from './computer/config.ts';
+import { registerGoogleControl } from './google-tools.ts';
+import { registerGitHubAccount } from './github-account.ts';
 import { AgentBrowser, agentBrowserConfig, registerAgentBrowserControl, registerAgentBrowserRoutes } from './agent-browser.ts';
 import { GitChangesError, gitWorkspaceChanges, gitWorkspaceFileDiff } from './git-changes.ts';
 import { chatWorktreeBranch, createChatWorktree, type ChatWorktree } from './git-worktree.ts';
@@ -25,23 +42,29 @@ import { ArchiveCleanup } from './codex/archive-cleanup.ts';
 import { CAPACITY_CONTINUE, savedCapacityTurnId } from './codex/capacity.ts';
 import { CodexCatalog } from './codex/catalog.ts';
 import { CodexHost } from './codex/host.ts';
+import { registerProviderInstallRoutes } from './provider-install.ts';
+import { ComputerManager } from './computer/manager.ts';
+import { registerComputerControl, registerComputerRoutes } from './computer/routes.ts';
+import { CODEX_VERSION } from './codex/version.ts';
 import { codexConfigArgs, codexThreadConfig, projectSkillRoot, syncCodexEnv } from './codex/env-sync.ts';
 import { CodexAccount } from './codex/account.ts';
 import { CodexTitles } from './codex/titles.ts';
 import { buildListItems, diffItems, engineFor, type ListItem } from './sessionlist.ts';
-import type { Engine } from './engine.ts';
+import type { ChatRunner, Engine } from './engine.ts';
 import type { AppServer } from './codex/appserver.ts';
 import { ChatBot, type SendResult } from './chatbot.ts';
-import { CLAUDE_DIR, CLAUDE_JSON, CODEX_HOME_DIR, CONTROL_SOCKET, WEB_DIST, cachedFile, ensureDirs, loadConfig, type Config } from './config.ts';
+import { CLAUDE_DIR, CLAUDE_JSON, CODEX_HOME_DIR, CODEX_MAC_SOCKET, CONTROL_SOCKET, DEFAULT_CONFIG, WEB_DIST, cachedFile, ensureDirs, loadConfig, saveTelegramBinding, type Config } from './config.ts';
 import { RunnerManager, probe, probeUsage, type PermissionDecision } from './runner.ts';
 import { state, type EffortLevel, type PermissionMode, type ScheduledTask, type SessionSettings, type SidebarOrder } from './state.ts';
 import { Telegram, escapeHtml } from './telegram.ts';
+import { telegramSettingsRoutes } from './telegram-settings.ts';
 import { TERMINAL_ID_RE, TerminalManager } from './terminals.ts';
-import { IndexCache, SessionCatalog, LIMITS, liveProcesses, type HistoryIndex } from './transcripts.ts';
+import { IndexCache, SessionCatalog, LIMITS, liveProcesses, type HistoryIndex, type SessionSummary } from './transcripts.ts';
 import { claudeDefaults, rateLimits, recordPlanUsage, recordRateLimitStatus } from './usage.ts';
 import { registerUsageRoutes } from './usage-routes.ts';
 import { disks, historySince, onSample, saveHistory, systemNow, topProcesses } from './system.ts';
-import { registerFileRoutes } from './files.ts';
+import { disposition, registerFileRoutes } from './files.ts';
+import { AttachmentError, parseChatUploads, readChatUpload, saveChatUploads } from './chat-attachments.ts';
 import { listAccess, registerAccessRoutes, type AccessToggle } from './access.ts';
 import { Scheduler, registerScheduleRoutes, validZone } from './schedules.ts';
 import type { CodexLimits, CodexModelInfo } from './codex/account.ts';
@@ -58,7 +81,6 @@ import { registerVisualizationRoutes, visualizationConfig } from './visualizatio
 ensureDirs();
 let config: Config = loadConfig();
 const getConfig = () => config;
-setInterval(() => (config = loadConfig()), 10_000).unref();
 
 const telegram = new Telegram(getConfig, (a) => auth.telegramAction(a));
 const auth = new AuthService(getConfig, telegram);
@@ -88,27 +110,73 @@ const codexHost: CodexHost = new CodexHost({
     try { effective = await codexHost.server()?.request<{ config: Record<string, unknown> }>('config/read', { cwd, includeLayers: false }, 5000); }
     catch {
       console.error('[codex] настройки для общего окружения не прочитаны: память и замена скиллов отложены');
-      return { config: agentBrowserConfig(codexThreadConfig({ claudeJson: CLAUDE_JSON, cwd })), skillRoot: projectSkillRoot(cwd) };
+      return { config: withConnectorConfig(agentBrowserConfig(codexThreadConfig({ claudeJson: CLAUDE_JSON, cwd }))), skillRoot: projectSkillRoot(cwd) };
     }
     const inherited = codexThreadConfig({ claudeJson: CLAUDE_JSON, claudeDir: CLAUDE_DIR, codexHome: CODEX_HOME_DIR, cwd, baseConfig: effective?.config });
-    return { config: agentBrowserConfig(visualizationConfig(inherited)), skillRoot: projectSkillRoot(cwd) };
+    return { config: withConnectorConfig(agentBrowserConfig(visualizationConfig(inherited))), skillRoot: projectSkillRoot(cwd) };
   },
 });
 const codexRollouts = new CodexSubagentRollouts(CODEX_HOME_DIR);
 const codexCatalog = new CodexCatalog(() => codexHost.server(), undefined, undefined, codexRollouts);
 const codexAccount = new CodexAccount(() => codexHost.server(), () => codexHost.installed());
 const codexTitles = new CodexTitles(() => codexHost.server(), codexCatalog, () => codexAccount.models());
+const macHost = new CodexHost({ getConfig, codexHome: CODEX_HOME_DIR, socketPath: CODEX_MAC_SOCKET });
+const macAccount = new CodexAccount(() => macHost.server(), () => macHost.installed());
+const isMacChat = (id: string) => Object.hasOwn(state.data.macChats, id);
+const hostForChat = (id: string) => isMacChat(id) ? macHost : codexHost;
+const macTarget = (id: string): 'mac' | undefined => isMacChat(id) ? 'mac' : undefined;
+
+async function ensureMac() {
+  if (!macHost.installed()) throw new ChatError(409, 'Подключение Mac не настроено в AI-web');
+  try {
+    return await withinMs(macHost.ensure(), 6000, 'Mac не ответил');
+  } catch {
+    throw new ChatError(503, 'Mac недоступен. Проверьте SSH-туннель и Codex на Mac.');
+  }
+}
+
+async function macFolder(server: AppServer, value: unknown): Promise<string> {
+  if (typeof value !== 'string' || !path.posix.isAbsolute(value) || value.includes('\0')) {
+    throw new ChatError(400, 'Укажите абсолютный путь к папке на Mac');
+  }
+  const cwd = path.posix.normalize(value);
+  try {
+    const { isDirectory } = await server.request<{ isDirectory: boolean }>('fs/getMetadata', { path: cwd }, 5000);
+    if (isDirectory) return cwd;
+  } catch {
+    if (!server.running) throw new ChatError(503, 'Соединение с Mac прервано');
+  }
+  throw new ChatError(400, 'Папка на Mac не найдена или недоступна');
+}
+
+function macSummary(id: string): SessionSummary | undefined {
+  const chat = state.data.macChats[id];
+  if (!chat) return;
+  return {
+    ...chat, id, engine: 'codex', projectDir: chat.cwd, titleSource: 'prompt',
+    prompts: 0, size: 0, cost: 0, tokens: { cost: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    lastModel: state.data.sessionSettings[id]?.model,
+  };
+}
+
 // Что из уведомлений app-server дописывается в историю Codex-чата
 const CODEX_HISTORY_EVENTS = new Set(['item/started', 'item/completed', 'turn/completed']);
+function watchCodexHistory(srv: AppServer) {
+  srv.onNotification((method, p) => {
+    if (!CODEX_HISTORY_EVENTS.has(method) || typeof p?.threadId !== 'string' || hostForChat(p.threadId).server() !== srv || engineOf(p.threadId) !== 'codex') return;
+    void codexNotify(p.threadId, { method, params: p }).catch((err) => console.error('[codex] история чата:', err));
+  });
+}
 codexHost.onRestart((srv) => {
   codexCatalog.sync();
   codexAccount.sync();
   codexTitles.sync();
   // подписка живёт, пока жив этот процесс
-  srv.onNotification((method, p) => {
-    if (!CODEX_HISTORY_EVENTS.has(method) || typeof p?.threadId !== 'string' || engineOf(p.threadId) !== 'codex') return;
-    void codexNotify(p.threadId, { method, params: p }).catch((err) => console.error('[codex] история чата:', err));
-  });
+  watchCodexHistory(srv);
+});
+macHost.onRestart((srv) => {
+  macAccount.sync();
+  watchCodexHistory(srv);
 });
 const indexes = new IndexCache();
 const terminals = new TerminalManager();
@@ -117,7 +185,10 @@ const chatbot = new ChatBot({
   auth,
   alert: (html, buttons) => void telegram.notify(html, buttons),
   runners: () => runners,
-  chat: (id) => engineOf(id) === 'codex' ? codexCatalog.get(id) : catalog.get(id),
+  chat: (id) => {
+    const session = macSummary(id) ?? (engineOf(id) === 'codex' ? codexCatalog.get(id) : catalog.get(id));
+    return session && { ...session, cwd: chatFolder(id, session.cwd) ?? null };
+  },
   folders: recentFolders,
   send: sendFromBot,
   create: createFromBot,
@@ -126,9 +197,24 @@ const chatbot = new ChatBot({
   webUrl: (id) => (config.publicOrigins[0] ? `${config.publicOrigins[0]}/s/${id}` : undefined),
 });
 
+function applyConfig(next: Config) {
+  config = next;
+  telegram.syncConfig();
+  chatbot.syncConfig();
+}
+setInterval(() => applyConfig(loadConfig()), 10_000).unref();
+
 const EFFORTS: EffortLevel[] = ['low', 'medium', 'high', 'xhigh', 'max'];
 const MODES: PermissionMode[] = ['default', 'acceptEdits', 'bypassPermissions', 'plan', 'auto', 'dontAsk'];
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const movingChats = new Set<string>();
+const CHAT_MOVING = 'Чат переносится. Попробуйте ещё раз.';
+
+function chatFolder(id: string, original: string): string;
+function chatFolder(id: string, original: string | null | undefined): string | null | undefined;
+function chatFolder(id: string, original: string | null | undefined) {
+  return state.data.sessionFolders[id] ?? original;
+}
 
 // =====================================================================
 // WebSocket hub
@@ -147,6 +233,7 @@ function send(c: Client, msg: unknown) {
 }
 
 function emit(sessionId: string, event: Record<string, unknown>) {
+  if (event.type === 'runner' && ['closed', 'error'].includes((event.state as any)?.status)) computers.cancel(sessionId);
   if (sessionId === '*') {
     if (event.type === 'rate_limit') {
       // An API call just happened: the plan usage moved. Refresh through a running process.
@@ -155,13 +242,23 @@ function emit(sessionId: string, event: Record<string, unknown>) {
     }
     return;
   }
-  chatbot.onEvent(sessionId, event);
+  if (engineOf(sessionId) !== 'gemini') chatbot.onEvent(sessionId, event);
   const msg: Record<string, unknown> = { ...event, sessionId };
   // the turn's final text is for the Telegram bot; tabs read it from the transcript
   delete msg.text;
   for (const c of clients) if (c.subs.has(sessionId)) send(c, msg);
-  if (event.type === 'runner') scheduleActivity();
-  if (event.type === 'turn_end') void refreshUsage(60_000, false);
+  if (event.type === 'runner') {
+    const status = (event.state as any)?.status;
+    if (status === 'closed' || status === 'error') computers.cancel(sessionId);
+    scheduleActivity();
+  }
+  if (event.type === 'turn_end') {
+    if (isMacChat(sessionId)) {
+      state.data.macChats[sessionId].updatedAt = Date.now();
+      state.save();
+      void pushSessionDiffs();
+    } else void refreshUsage(60_000, false);
+  }
 }
 
 /** The deployed frontend build (its entry script name), so open tabs notice a redeploy. */
@@ -240,36 +337,51 @@ function scheduleActivity() {
   }, 150);
 }
 
-const runners = new RunnerManager(getConfig, emit, scheduleActivity, { codex: codexRunnerFactory(codexHost, codexAccount) });
+const computers = new ComputerManager(state.data, () => state.saveNow(),
+  (id) => runners.get(id)?.state.settings.permissionMode ?? state.data.sessionSettings[id]?.permissionMode ?? 'default',
+  () => { for (const client of clients) send(client, { type: 'computers', computers: computers.list() }); void pushSessionDiffs(); },
+  (id, pending) => emit(id, { type: 'computer_pending', pending }),
+);
+
+function usesComputerFolder(id: string) {
+  const binding = computers.forSession(id);
+  return Boolean(binding && binding.workspace !== 'vps');
+}
+
+const runners = new RunnerManager(getConfig, emit, scheduleActivity,
+  { codex: codexRunnerFactory(codexHost, codexAccount), gemini: (opts) => new GeminiRunner(opts) }, codexRunnerFactory(macHost, macAccount));
 const archiveCleanup = new ArchiveCleanup({
   archived: (id) => Boolean(state.data.archived[id]),
   runner: (id) => runners.get(id),
   isCodex: (id) => engineOf(id) === 'codex',
-  server: () => codexHost.server(),
+  server: (id) => hostForChat(id).server(),
 });
-let archiveSweepRunning = false;
-async function sweepArchivedCodex() {
-  const server = codexHost.server();
-  if (!server || archiveSweepRunning) return;
-  archiveSweepRunning = true;
+const archiveSweeps = new Set<CodexHost>();
+async function sweepArchivedCodex(host = codexHost) {
+  const server = host.server();
+  if (!server || archiveSweeps.has(host)) return;
+  archiveSweeps.add(host);
   try {
     let cursor: string | null = null;
     do {
       const page: { data: string[]; nextCursor: string | null } = await server.request('thread/loaded/list', { cursor, limit: 100 }, 10000);
       for (const id of page.data) {
-        if (!state.data.archived[id]) continue;
+        if (!state.data.archived[id] || hostForChat(id) !== host) continue;
         try { await archiveCleanup.clean(id); }
         catch (err) { console.error('[codex] не удалось выгрузить архивный чат:', (err as Error).message); }
       }
       cursor = page.nextCursor;
-    } while (cursor && codexHost.server() === server);
+    } while (cursor && host.server() === server);
   } catch (err) {
     console.error('[codex] не удалось проверить архивные чаты:', (err as Error).message);
-  } finally { archiveSweepRunning = false; }
+  } finally { archiveSweeps.delete(host); }
 }
-setInterval(() => void sweepArchivedCodex(), 30_000).unref();
+setInterval(() => {
+  void sweepArchivedCodex();
+  void sweepArchivedCodex(macHost);
+}, 30_000).unref();
 const codexHistories = new CodexHistories(
-  () => codexHost.server(),
+  (id) => hostForChat(id).server(),
   (id) => feeds.has(id) || Boolean(runners.get(id)),
   undefined,
   {
@@ -351,7 +463,7 @@ async function feedCheck(feed: Feed) {
         if (r === 'adopted') continue;
       }
       if (!feed.idx) {
-        const file = await catalog.locate(feed.sessionId);
+        const file = geminiHistory.file(feed.sessionId) ?? await catalog.locate(feed.sessionId);
         if (!file || feed.closed) return;
         const idx = await indexes.acquire(file);
         if (feed.closed) {
@@ -424,6 +536,7 @@ async function subscribe(c: Client, sessionId: string, total: number, epoch: num
   feed.clients.add(c);
   const runner = runners.get(sessionId);
   send(c, { type: 'runner', sessionId, state: runner ? runner.snapshot() : null });
+  send(c, { type: 'computer_pending', sessionId, pending: computers.pending(sessionId) });
   await feedCheck(feed);
   const idx = feed.idx;
   if (!idx) {
@@ -456,9 +569,20 @@ function unsubscribe(c: Client, sessionId: string) {
 
 function listItems(): ListItem[] {
   const live = liveProcesses();
-  return buildListItems(catalog.list(), codexCatalog.list(), state.data.archived, (id) => {
+  const macChats = Object.keys(state.data.macChats).map((id) => macSummary(id)!);
+  const existing = buildListItems(catalog.list(), [...codexCatalog.list().filter((s) => !isMacChat(s.id)), ...macChats], state.data.archived, (id) => {
     const p = live.get(id);
     return p && !runners.get(id) ? { pid: p.pid, entrypoint: p.entrypoint } : null;
+  });
+  const gemini = geminiHistory.list().map((chat): ListItem => ({ ...chat, engine: 'gemini', archived: Boolean(state.data.archived[chat.id]), live: null }));
+  return [...existing, ...gemini].sort((a, b) => b.updatedAt - a.updatedAt).map((item) => {
+    const binding = computers.forSession(item.id);
+    return {
+      ...item,
+      cwd: binding && binding.workspace !== 'vps' ? binding.cwd : chatFolder(item.id, item.cwd) ?? null,
+      ...(binding ? { computer: computers.describe(binding) } : {}),
+      ...(isMacChat(item.id) ? { target: 'mac' as const } : {}),
+    };
   });
 }
 
@@ -529,13 +653,14 @@ const withHaiku55 = (models: any[]) => (models.some((m) => m.resolvedModel === H
 const commandsCache = new Map<string, { at: number; commands: any[] }>();
 
 /** Навыки Codex: через раннер в этой папке, иначе напрямую через app-server (запускается при необходимости). */
-async function getCodexCommands(cwd: string) {
-  const runner = runners.all().find((r) => r.engine === 'codex' && r.cwd === cwd && r.state.status !== 'starting');
+async function getCodexCommands(cwd: string, mac = false) {
+  const host = mac ? macHost : codexHost;
+  const runner = runners.all().find((r) => r.engine === 'codex' && isMacChat(r.sessionId) === mac && r.cwd === cwd && r.state.status !== 'starting');
   if (runner) return runner.supportedCommands();
-  if (!codexHost.installed()) return [];
+  if (!host.installed()) return [];
   try {
-    const server = await codexHost.ensure();
-    return await skillCommands(server, cwd, await codexHost.threadEnv(cwd));
+    const server = await host.ensure();
+    return await skillCommands(server, cwd, await host.threadEnv(cwd));
   } catch {
     return [];
   }
@@ -616,7 +741,7 @@ declare module 'fastify' {
 // Deny by default: decide on the *matched route pattern*, never on the raw URL —
 // the router decodes %-escapes, so "/%61pi/sessions" matches "/api/sessions".
 // `undefined` = no route matched (404 / SPA fallback), which serves no data.
-const PUBLIC_ROUTES = new Set<string | undefined>([undefined, '/', '/*', '/api/auth/login', '/api/auth/status']);
+const PUBLIC_ROUTES = new Set<string | undefined>([undefined, '/', '/*', '/api/auth/login', '/api/auth/status', ...DESKTOP_PUBLIC_ROUTES]);
 
 app.addHook('onRequest', async (req, reply) => {
   // 1. IP allowlist (the firewall and Caddy check it too).
@@ -651,6 +776,11 @@ app.addHook('onRequest', async (req, reply) => {
 });
 
 app.addHook('onSend', async (req, reply, payload) => {
+  // Node has already detached upgrade sockets from its HTTP parser.
+  // If the upgrade returns an HTTP response, the proxy must not reuse that socket.
+  if (req.headers.upgrade?.toLowerCase() === 'websocket' && reply.statusCode !== 101) {
+    reply.header('connection', 'close');
+  }
   // a route may set a stricter one (served user files)
   if (!reply.hasHeader('content-security-policy')) {
     reply.header(
@@ -673,6 +803,11 @@ await app.register(fastifyCompress, { threshold: 2048 });
 await app.register(fastifyWebsocket, { options: { maxPayload: 1024 * 1024 } });
 
 // ---------- auth ----------
+
+desktopAuthRoutes(app, auth);
+telegramSettingsRoutes(app, auth, loadConfig, (role, binding) => {
+  applyConfig(saveTelegramBinding(role === 'chat' ? 'chatBot' : 'telegram', binding));
+});
 
 app.get('/api/auth/status', async (req) => {
   const token = parseCookies(req.headers.cookie)[COOKIE_NAME];
@@ -720,7 +855,10 @@ app.post('/api/auth/revoke', async (req, reply) => {
 
 function projectSuggestions(): string[] {
   const set = new Set<string>();
-  for (const s of catalog.list()) if (s.cwd) set.add(s.cwd);
+  for (const s of [...catalog.list(), ...codexCatalog.list()]) {
+    const cwd = chatFolder(s.id, s.cwd);
+    if (cwd) set.add(cwd);
+  }
   for (const root of config.projectRoots) {
     try {
       for (const d of fs.readdirSync(root, { withFileTypes: true })) {
@@ -745,6 +883,7 @@ function projectSuggestions(): string[] {
 
 app.get('/api/bootstrap', async (req) => {
   await catalog.ready;
+  const gemini = geminiAccount(config.geminiPath);
   const tz = (req.query as Record<string, string>).tz;
   if (validZone(tz) && tz !== state.data.browserZone) {
     state.data.browserZone = tz;
@@ -756,9 +895,11 @@ app.get('/api/bootstrap', async (req) => {
   });
   return {
     home: os.homedir(),
+    computers: computers.list(),
     defaults: claudeDefaults(),
     lastUsed: { ...state.data.defaults, engine: state.data.defaults.engine ?? 'claude' },
     codexLastUsed: state.data.codexDefaults,
+    geminiLastUsed: state.data.geminiDefaults,
     models,
     efforts: EFFORTS,
     modes: MODES,
@@ -772,6 +913,8 @@ app.get('/api/bootstrap', async (req) => {
     access: listAccess(config.access),
     voice: transcriber.available(),
     codex: await codexBootstrap(),
+    codexMac: config.codexMac && typeof config.codexMac.cwd === 'string' ? { cwd: config.codexMac.cwd } : undefined,
+    gemini: await gemini,
   };
 });
 
@@ -788,20 +931,42 @@ async function codexBootstrap() {
 
 // Prior process is gone (systemd KillMode=control-group); discard crash leftovers.
 fs.rmSync(path.join(LOGIN_BROWSER_DIR, 'sessions'), { recursive: true, force: true });
-const claudeLogin = new ClaudeLogin(() => config.claudePath);
-const loginBrowser = new LoginBrowser({
-  createRuntime: (size) => createBrowserRuntime(size),
-  providers: {
-    claude: claudeLogin,
-    codex: codexLoginAdapter(async () => { await codexHost.ensure(); codexAccount.sync(); return codexAccount; }),
-  },
+const claudeLogin = new ClaudeLogin(() => claudeExecutable(config.claudePath) ?? config.claudePath);
+const stopCodexInstall = registerProviderInstallRoutes(app, {
+  name: 'Codex', binary: () => config.codexPath, defaultPath: DEFAULT_CONFIG.codexPath, versionOutput: `codex-cli ${CODEX_VERSION}`,
 });
+const stopGeminiInstall = registerProviderInstallRoutes(app, {
+  name: 'Gemini', binary: () => config.geminiPath, defaultPath: DEFAULT_CONFIG.geminiPath,
+});
+app.get('/api/gemini/limits', async () => ({ limits: await geminiLimits(config.geminiPath) }));
+const closeGeminiRunners = () => {
+  for (const runner of runners.all()) if (runner.engine === 'gemini') runner.close();
+};
 const browserAccess = {
   available: () => browserAvailability(),
   owner: (req: FastifyRequest) => req.webSession!.hash,
   origins: allowedOrigins,
   isAlive: (owner: string) => auth.isAlive(owner),
 };
+const loginBrowser = new LoginBrowser({
+  createRuntime: (size) => createBrowserRuntime(size),
+  isAlive: browserAccess.isAlive,
+  connectorLogin,
+  providers: {
+    'google-setup': googleSetup(),
+    'google-sheets-setup': sheetsSetup(),
+    'google-read': googleLogin(false),
+    'google-write': googleLogin(true),
+    'google-sheets-read': googleLogin(false, true),
+    'google-sheets-write': googleLogin(true, true),
+    claude: claudeLogin,
+    codex: codexLoginAdapter(async () => { await codexHost.ensure(); codexAccount.sync(); return codexAccount; }),
+    gemini: geminiLoginAdapter(() => config.geminiPath, () => {
+      closeGeminiRunners();
+      void geminiAccount(config.geminiPath, true);
+    }),
+  },
+});
 registerLoginBrowserRoutes(app, {
   ...browserAccess,
   manager: loginBrowser,
@@ -809,15 +974,24 @@ registerLoginBrowserRoutes(app, {
 });
 const workBrowser = new WorkBrowser((size) => createBrowserRuntime(size, { workspace: true }), browserAccess.isAlive);
 registerWorkBrowserRoutes(app, { ...browserAccess, manager: workBrowser });
+registerGeminiAccount(app, {
+  binary: () => config.geminiPath,
+  loginInProgress: () => loginBrowser.isLoggingIn('gemini'),
+  closeRunners: closeGeminiRunners,
+});
+const stopGitHubLogin = registerGitHubAccount(app, browserAccess);
 const agentBrowser = new AgentBrowser(() => createBrowserRuntime({ width: 1200, height: 800 }, { agent: true }));
 registerAgentBrowserRoutes(app, { ...browserAccess, manager: agentBrowser });
 
 // Вход в Codex по подписке. Код и ссылка уходят только в ответе на авторизованный запрос и нигде не хранятся.
+registerComputerRoutes(app, computers);
 registerCodexContextRoutes(app, () => codexHost.ensure());
+const macSubagents = new CodexSubagents(ensureMac);
 registerSubagentRoutes(app, {
   engineOf,
   claude: new ClaudeSubagents((id) => catalog.locate(id), (id) => runners.get(id)?.state.subagents),
   codex: new CodexSubagents(() => codexHost.ensure(), codexRollouts),
+  mac: (id) => isMacChat(id) ? macSubagents : undefined,
 });
 
 async function codexReady(reply: FastifyReply): Promise<boolean> {
@@ -889,14 +1063,22 @@ codexAccount.onEvent((e) => {
 });
 
 app.get('/api/commands', async (req, reply) => {
-  let cwd = String((req.query as any).cwd || os.homedir());
+  const { cwd: directory, target, engine } = req.query as Record<string, string | undefined>;
+  if (target === 'mac') {
+    return { commands: directory && path.posix.isAbsolute(directory) ? await getCodexCommands(directory, true) : [] };
+  }
+  let cwd = String(directory || os.homedir());
   try {
     fs.accessSync(cwd, fs.constants.R_OK | fs.constants.X_OK);
   } catch {
     cwd = os.homedir();
   }
   try {
-    return { commands: (req.query as any).engine === 'codex' ? await getCodexCommands(cwd) : await getCommands(cwd) };
+    if ((req.query as any).engine === 'gemini') {
+      const runner = runners.get(String((req.query as any).session || ''));
+      return { commands: runner instanceof GeminiRunner ? await runner.supportedCommands() : [] };
+    }
+    return { commands: engine === 'codex' ? await getCodexCommands(cwd) : await getCommands(cwd) };
   } catch (err) {
     return fail(reply, 500, (err as Error).message);
   }
@@ -952,6 +1134,12 @@ async function historySearchSources(signal: AbortSignal) {
     seen.add(session.id);
     sources.push({ sessionId: session.id, engine: 'codex', title: session.title, file, updatedAt: session.updatedAt });
   }
+  for (const session of geminiHistory.list()) {
+    const file = geminiHistory.file(session.id);
+    if (!file || seen.has(session.id)) continue;
+    seen.add(session.id);
+    sources.push({ sessionId: session.id, engine: 'gemini', title: session.title, file, updatedAt: session.updatedAt });
+  }
   for (const rollout of primary ?? []) {
     if (seen.has(rollout.id)) continue;
     seen.add(rollout.id);
@@ -999,7 +1187,7 @@ function sessionId(req: FastifyRequest, reply: FastifyReply): string | null {
 }
 
 function engineOf(id: string): Engine {
-  return engineFor(state.data.engines, id, codexCatalog.has(id));
+  return isMacChat(id) ? 'codex' : engineFor(state.data.engines, id, codexCatalog.has(id));
 }
 
 function codexHistoryFor(id: string): HistoryIndex | null {
@@ -1008,13 +1196,14 @@ function codexHistoryFor(id: string): HistoryIndex | null {
 
 // app-server не поднимается сам: после перезапуска сервера он стартует при первом обращении к чату Codex.
 // Неудачу не повторяем чаще раза в 10 с (таймер ленты опрашивает раз в 1,5 с).
-let codexEnsureBlockedUntil = 0;
+const codexEnsureBlockedUntil = new Map<CodexHost, number>();
 async function codexEnsureHistory(id: string): Promise<HistoryIndex | null> {
-  if (!codexHost.installed() || Date.now() < codexEnsureBlockedUntil) return null;
+  const host = hostForChat(id);
+  if (!host.installed() || Date.now() < (codexEnsureBlockedUntil.get(host) ?? 0)) return null;
   try {
-    await codexHost.ensure();
+    await host.ensure();
   } catch {
-    codexEnsureBlockedUntil = Date.now() + 10_000;
+    codexEnsureBlockedUntil.set(host, Date.now() + 10_000);
     return null;
   }
   return codexHistoryFor(id);
@@ -1034,7 +1223,7 @@ async function sessionIndex(id: string): Promise<HistoryIndex | null> {
     if (idx) await idx.update();
     return idx;
   }
-  const file = await catalog.locate(id);
+  const file = geminiHistory.file(id) ?? await catalog.locate(id);
   return file ? indexes.get(file) : null;
 }
 
@@ -1051,11 +1240,14 @@ app.get('/api/sessions/:id', async (req, reply) => {
 app.get('/api/sessions/:id/changes', async (req, reply) => {
   const id = sessionId(req, reply);
   if (!id) return;
-  let cwd = runners.get(id)?.cwd || catalog.get(id)?.cwd || codexCatalog.get(id)?.cwd;
+  if (usesComputerFolder(id)) return fail(reply, 409, 'Попросите git diff через инструменты компьютера в чате');
+  if (isMacChat(id)) return fail(reply, 409, 'Изменения проекта можно проверить командой git diff в чате на Mac');
+  let cwd = runners.get(id)?.cwd || geminiHistory.find(id)?.cwd || catalog.get(id)?.cwd || codexCatalog.get(id)?.cwd;
   if (!cwd) {
     await refreshCatalogs();
     cwd = runners.get(id)?.cwd || catalog.get(id)?.cwd || codexCatalog.get(id)?.cwd;
   }
+  cwd = chatFolder(id, cwd);
   if (!cwd) return fail(reply, 404, 'Рабочая папка чата не найдена');
   const { file, repo } = req.query as { file?: unknown; repo?: unknown };
   try {
@@ -1072,6 +1264,7 @@ app.get('/api/sessions/:id/messages', async (req, reply) => {
   const q = req.query as Record<string, string | undefined>;
   const around = typeof q.around === 'string' && q.around.length <= 256 ? q.around : undefined;
   let idx = await sessionIndex(id);
+  if (!idx && isMacChat(id)) return fail(reply, 503, 'Mac недоступен. Проверьте SSH-туннель и повторите загрузку.');
   // A search can find a local Codex rollout before app-server has opened the catalog.
   if (!idx && around && engineOf(id) !== 'codex' && (await codexRollouts.primary().catch(() => [])).some((r) => r.id === id)) {
     idx = codexHistoryFor(id) ?? (await codexEnsureHistory(id));
@@ -1149,9 +1342,50 @@ function cleanSettings(b: any): SessionSettings {
 }
 
 /** Что нужно маршрутам, чтобы создать или продолжить Codex-чат. */
-const codexDeps = { host: codexHost, account: codexAccount, catalog: codexCatalog, state, runners };
+const codexDeps = { host: codexHost, account: codexAccount, catalog: codexCatalog, state, runners, bindComputer: (bindingId: string, sessionId: string) => computers.attach(bindingId, sessionId), unbindComputer: (bindingId: string) => computers.detach(bindingId) };
+const macDeps = { host: macHost, account: macAccount, state, runners, macChats: state.data.macChats };
+const depsForChat = (id: string) => isMacChat(id) ? macDeps : codexDeps;
+const ensureCodexForChat = (id: string) => isMacChat(id) ? ensureMac() : codexHost.ensure();
+const sendError = (reply: FastifyReply, err: unknown) => fail(reply, err instanceof ChatError || err instanceof GoalError || err instanceof AttachmentError ? err.status : 409, (err as Error).message);
 
-const sendError = (reply: FastifyReply, err: unknown) => fail(reply, err instanceof ChatError || err instanceof GoalError ? err.status : 409, (err as Error).message);
+function geminiSettings(body: unknown): SessionSettings {
+  const { model, effort, permissionMode } = cleanSettings(body);
+  if (permissionMode && !GEMINI_MODES.some((mode) => mode === permissionMode)) throw new ChatError(400, 'Режим подтверждения недоступен в Gemini');
+  return Object.fromEntries(Object.entries({ model, effort, permissionMode }).filter(([, value]) => value !== undefined));
+}
+
+function startGemini(id: string, cwd: string, settings: SessionSettings) { return runners.start({engine:'gemini',sessionId:id,cwd,settings}) as GeminiRunner; }
+
+app.get('/api/sessions/:id/file/:batch/:slot', { compress: false }, async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  const { batch, slot } = req.params as { batch: string; slot: string };
+  const { name } = req.query as { name?: unknown };
+  if (typeof name !== 'string') return fail(reply, 400, 'Не указано имя вложения');
+  try {
+    const data = await readChatUpload(batch, slot, name, isMacChat(id) ? await ensureMac() : undefined);
+    if (!data) return fail(reply, 404, 'Вложение не найдено');
+    return reply.type('application/octet-stream').header('content-disposition', disposition('attachment', name)).send(data);
+  } catch (err) {
+    return sendError(reply, err);
+  }
+});
+
+async function macModels() {
+  await ensureMac();
+  const loggedIn = await macAccount.isLoggedIn();
+  if (loggedIn === null) throw new ChatError(503, 'Codex на Mac не ответил');
+  if (!loggedIn) throw new ChatError(409, 'Войдите в Codex на Mac');
+  return codexModels(macDeps);
+}
+
+app.get('/api/codex/mac', async (_req, reply) => {
+  try {
+    return { models: await withinMs(macModels(), 10_000, 'Codex на Mac временно недоступен') };
+  } catch (err) {
+    return sendError(reply, err);
+  }
+});
 
 const resolveEngine = (id: string) =>
   resolveEngineOf(
@@ -1169,20 +1403,23 @@ const resolveEngine = (id: string) =>
 /** A GET reads the saved goal without resuming the thread; mutations need a hosted runner. */
 async function goalThread(id: string) {
   if ((await resolveEngine(id)) !== 'codex') throw new GoalError(400, 'Цели доступны только в Codex');
-  const server = await codexHost.ensure();
-  const cwd = runners.get(id)?.cwd || codexCatalog.get(id)?.cwd || await codexThreadCwd(server, id);
+  const server = await ensureCodexForChat(id);
+  const cwd = runners.get(id)?.cwd || (isMacChat(id) ? undefined : codexCatalog.get(id)?.cwd) || await codexThreadCwd(server, id);
   if (!cwd) throw new GoalError(404, 'Чат не найден');
   return { server, cwd };
 }
 
 async function goalRunner(id: string): Promise<CodexRunner> {
-  const { cwd } = await goalThread(id);
+  const { server, cwd } = await goalThread(id);
+  if (movingChats.has(id)) throw new GoalError(409, CHAT_MOVING);
   let r = runners.get(id);
   if (!r) {
     const settings = state.data.sessionSettings[id] || {};
-    if (settings.fast) await codexModels(codexDeps);
+    if (settings.fast) await codexModels(depsForChat(id));
+    if (isMacChat(id)) await macFolder(server, cwd);
+    if (movingChats.has(id)) throw new GoalError(409, CHAT_MOVING);
     if (!runners.hasRoom()) throw new GoalError(409, runners.fullMessage());
-    r = runners.start({ engine: 'codex', sessionId: id, cwd, resume: id, settings });
+    r = runners.start({ engine: 'codex', sessionId: id, cwd: chatFolder(id, cwd), resume: id, settings, target: macTarget(id) });
   }
   if (!(r instanceof CodexRunner)) throw new GoalError(400, 'Цели доступны только в Codex');
   return r;
@@ -1201,39 +1438,109 @@ registerGoalRoutes(app, {
 
 app.post('/api/sessions', async (req, reply) => {
   const b = (req.body || {}) as any;
-  const cwd = typeof b.cwd === 'string' ? path.resolve(b.cwd) : '';
-  if (!cwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return fail(reply, 400, 'Папка не существует');
-  const content = buildContent(b.text, b.images);
-  if (!content) return fail(reply, 400, 'Пустое сообщение');
-  const engine: Engine = b.engine === 'claude' || b.engine === 'codex' ? b.engine : (state.data.defaults.engine ?? 'claude');
+  if (b.target !== undefined && b.target !== 'mac') return fail(reply, 400, 'Неизвестный компьютер');
+  const mac = b.target === 'mac';
+  const serverWorkspace = !mac && (b.computer === undefined || b.computer?.workspace === 'vps');
+  let cwd = typeof b.cwd === 'string' && b.cwd.trim() && !mac ? path.resolve(b.cwd) : '';
+  let computerBinding: string | undefined;
+  if (serverWorkspace && (!cwd || !fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory())) return fail(reply, 400, 'Папка не существует');
+  const message = buildContent(b.text, b.images);
+  const engine: Engine = b.engine === 'claude' || b.engine === 'codex' || b.engine === 'gemini' ? b.engine : (state.data.defaults.engine ?? 'claude');
+  if (mac && engine !== 'codex') return fail(reply, 400, 'На Mac доступен движок Codex');
   const uuid = typeof b.uuid === 'string' && UUID_RE.test(b.uuid) ? b.uuid : undefined;
   let worktree: ChatWorktree | undefined;
+  let discard: (() => Promise<void>) | undefined;
   try {
+    const files = parseChatUploads(b.files, message, mac);
+    if (!message && !files.length) return fail(reply, 400, 'Пустое сообщение');
+    if (b.computer !== undefined) {
+      if (mac || (!serverWorkspace && b.worktree !== undefined)) return fail(reply, 400, 'Выберите папку готового проекта на компьютере');
+      const created = await computers.create(b.computer);
+      computerBinding = created.binding.id;
+      cwd = created.cwd ?? cwd;
+    }
+    if (mac) {
+      if (b.worktree !== undefined) return fail(reply, 400, 'Для чата на Mac укажите папку готовой рабочей копии');
+      const server = await ensureMac();
+      const cwd = await macFolder(server, b.cwd);
+      const settings = parseCodexSettings(b, await withinMs(macModels(), 10_000, 'Codex на Mac временно недоступен'));
+      const goal = b.goal === undefined ? undefined : parseGoalUpdate(b.goal);
+      if (goal && !goal.objective) return fail(reply, 400, 'Введите цель');
+      const saved = await saveChatUploads(message, files, server);
+      discard = saved.discard;
+      const id = await openCodexChat(macDeps, { cwd, settings, content: saved.content!, uuid, goal });
+      discard = undefined;
+      void pushSessionDiffs();
+      return { id };
+    }
     const branch = b.worktree === undefined ? undefined : chatWorktreeBranch(b.worktree);
+    const computerSettings: SessionSettings = computerBinding
+      ? { computerBinding, ...(serverWorkspace ? { computerWorkspace: 'vps' } : {}) }
+      : {};
+    const lastFolder = serverWorkspace ? { cwd } : {};
     if (branch && !runners.hasRoom()) return fail(reply, 409, runners.fullMessage());
     if (engine === 'codex') {
       // зависший app-server не держит создание чата дольше 10 с
       const models = await withinMs(prepareCodex(codexDeps), 10_000, 'Codex временно недоступен');
-      const settings = parseCodexSettings(b, models);
+      const settings = { ...parseCodexSettings(b, models), ...computerSettings };
       const goal = b.goal === undefined ? undefined : parseGoalUpdate(b.goal);
       if (goal && !goal.objective) return fail(reply, 400, 'Введите цель');
+      const saved = await saveChatUploads(message, files);
+      discard = saved.discard;
       if (branch) worktree = await createChatWorktree(cwd, branch);
-      const id = await openCodexChat(codexDeps, { cwd: worktree?.cwd ?? cwd, settings, content, uuid, goal });
+      const id = await openCodexChat(codexDeps, { cwd: worktree?.cwd ?? cwd, settings, content: saved.content!, uuid, goal });
+      discard = undefined;
       // модель и усилие Codex не кладём в общие «последние»: они не подходят Claude
-      state.data.defaults = { ...state.data.defaults, cwd, engine };
+      state.data.defaults = { ...state.data.defaults, ...lastFolder, engine };
       state.save();
       return newChatResponse(id, worktree);
     }
-    const settings = cleanSettings(b);
+    if (engine === 'gemini') {
+      if (!fs.existsSync(config.geminiPath)) return fail(reply, 503, 'Antigravity CLI не установлен на сервере');
+      if (!runners.hasRoom()) return fail(reply, 409, runners.fullMessage());
+      const defaults = geminiSettings(b);
+      const settings = { ...defaults, ...computerSettings };
+      const saved = await saveChatUploads(message, files);
+      discard = saved.discard;
+      if (branch) worktree = await createChatWorktree(cwd, branch);
+      const id = randomUUID();
+      const dir = worktree?.cwd ?? cwd;
+      geminiHistory.create(id, dir);
+      state.data.sessionSettings[id] = settings;
+      try {
+        if (computerBinding) computers.attach(computerBinding, id);
+        const runner = startGemini(id, dir, settings);
+        await runner.open();
+        runner.send(saved.content!, uuid);
+        discard = undefined;
+      } catch (error) {
+        runners.get(id)?.close();
+        if (computerBinding) computers.detach(computerBinding);
+        geminiHistory.discard(id);
+        throw new ChatError(409, geminiError(error));
+      }
+      state.data.geminiDefaults = defaults;
+      state.data.defaults = { ...state.data.defaults, ...lastFolder, engine };
+      state.save();
+      void pushSessionDiffs();
+      return newChatResponse(id, worktree);
+    }
+    const defaults = cleanSettings(b);
+    const settings = { ...defaults, ...computerSettings };
+    const saved = await saveChatUploads(message, files);
+    discard = saved.discard;
     if (branch) worktree = await createChatWorktree(cwd, branch);
     const id = randomUUID();
+    if (computerBinding) computers.attach(computerBinding, id);
     state.data.sessionSettings[id] = settings;
-    state.data.defaults = { ...state.data.defaults, ...settings, cwd, engine };
+    state.data.defaults = { ...state.data.defaults, ...defaults, ...lastFolder, engine };
     state.save();
     try {
       const runner = runners.start({ sessionId: id, cwd: worktree?.cwd ?? cwd, settings });
-      runner.send(content, uuid);
+      runner.send(saved.content!, uuid);
+      discard = undefined;
     } catch (err) {
+      if (computerBinding) { computers.detach(computerBinding); delete state.data.sessionSettings[id]; }
       if (worktree) {
         runners.get(id)?.close();
         delete state.data.sessionSettings[id];
@@ -1246,6 +1553,9 @@ app.post('/api/sessions', async (req, reply) => {
     if (worktree) await worktree.rollback().catch(error => console.error('[git worktree] cleanup:', error));
     if (err instanceof GitChangesError) return reply.code(err.status).send({ error: err.message, scope: 'worktree' });
     return sendError(reply, err);
+  } finally {
+    await discard?.().catch(() => {});
+    if (computerBinding && !computers.binding(computerBinding).sessionId) computers.release(computerBinding);
   }
 });
 
@@ -1258,68 +1568,115 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
   if (!id) return;
   await archiveCleanup.wait(id).catch(() => {});
   archiveCleanup.forget(id);
+  if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
   const b = (req.body || {}) as any;
+  computers.begin(id);
   const capacityRetry = b.capacityRetry === true;
   if (capacityRetry && (typeof b.turnId !== 'string' || !b.turnId || b.turnId.length > 256)) return fail(reply, 400, 'Не указан прерванный ход');
   if (capacityRetry && (b.fork || b.queue)) return fail(reply, 400, 'Продолжение выполняется в текущем чате');
-  const content = capacityRetry ? CAPACITY_CONTINUE : buildContent(b.text, b.images);
-  if (!content) return fail(reply, 400, 'Пустое сообщение');
+  const message = capacityRetry ? CAPACITY_CONTINUE : buildContent(b.text, b.images);
   const uuid = typeof b.uuid === 'string' && UUID_RE.test(b.uuid) ? b.uuid : undefined;
   let runner = runners.get(id);
   if (capacityRetry && (runner?.engine ?? await resolveEngine(id)) !== 'codex') return fail(reply, 400, 'Продолжение доступно только в Codex');
-  // A process we start now has nothing to wait for.
-  const queue = b.queue === true && Boolean(runner);
-  if (typeof content === 'string' && content.trim() === '/compact' && !queue && (runner?.busy || runner?.state.compacting)) return fail(reply, 409, 'Дождитесь завершения ответа');
+  let discard: (() => Promise<void>) | undefined;
+  let forkBinding: string | undefined;
   try {
+    const files = capacityRetry ? [] : parseChatUploads(b.files, message, isMacChat(id));
+    if (!message && !files.length) return fail(reply, 400, 'Пустое сообщение');
+    let content = message!;
+    if (files.length) {
+      const remote = isMacChat(id) ? await ensureMac() : undefined;
+      const saved = await saveChatUploads(message, files, remote);
+      discard = saved.discard;
+      content = saved.content!;
+      if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
+      runner = runners.get(id);
+    }
+    // A process we start now has nothing to wait for.
+    const queue = b.queue === true && Boolean(runner);
+    if (typeof content === 'string' && content.trim() === '/compact' && !queue && (runner?.busy || runner?.state.compacting)) return fail(reply, 409, 'Дождитесь завершения ответа');
     let savedTurnId: string | undefined;
     if (capacityRetry && !runner?.state.lastResult) {
-      savedTurnId = await savedCapacityTurnId(await codexHost.ensure(), id);
+      savedTurnId = await savedCapacityTurnId(await ensureCodexForChat(id), id);
       if (savedTurnId !== b.turnId) return fail(reply, 409, 'Этот ход уже завершён или продолжен');
+      if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
+      runner = runners.get(id);
     }
-    if (!runner && (await resolveEngine(id)) === 'codex') {
+    const engine = runner?.engine ?? await resolveEngine(id);
+    if (engine === 'gemini' && b.fork) return fail(reply, 400, 'Копирование чатов Gemini недоступно');
+    if (!runner && engine === 'gemini') {
+      const chat = geminiHistory.find(id);
+      if (!chat) return fail(reply, 404, 'Чат Gemini не найден');
+      if (!fs.existsSync(config.geminiPath)) return fail(reply, 503, 'Antigravity CLI не установлен на сервере');
+      if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
+      const gemini = startGemini(id, chatFolder(id, chat.cwd), state.data.sessionSettings[id] || {});
+      try { await gemini.open(); } catch (error) { throw new ChatError(409, geminiError(error)); }
+      runner = gemini;
+    } else if (!runner && engine === 'codex') {
       const settings = state.data.sessionSettings[id] || {};
       // после падения app-server каталог пуст, пока он не поднялся: поднимаем и перечитываем
-      let server: AppServer;
-      try {
-        server = await codexHost.ensure();
-      } catch {
-        return fail(reply, 409, 'Не удалось запустить Codex');
-      }
+      const server = await ensureCodexForChat(id);
       // каталог мог ещё не дочитать полный `thread/list`: существование и папку тогда спрашиваем у самого треда
-      const cwd = codexCatalog.get(id)?.cwd ?? (await codexThreadCwd(server, id));
-      if (!cwd) return fail(reply, 404, 'Сессия не найдена');
-      const s = { cwd };
-      if (settings.fast) await codexModels(codexDeps); // быстрый режим без списка моделей не знает своего уровня
+      const original = (isMacChat(id) ? undefined : codexCatalog.get(id)?.cwd) ?? (await codexThreadCwd(server, id));
+      if (!original) return fail(reply, 404, 'Сессия не найдена');
+      const deps = depsForChat(id);
+      if (settings.fast) await codexModels(deps); // быстрый режим без списка моделей не знает своего уровня
+      const cwd = chatFolder(id, original);
+      if (isMacChat(id)) await macFolder(server, cwd);
+      if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
       if (b.fork) {
-        const newId = await openCodexChat(codexDeps, { cwd: s.cwd, settings, content, uuid, fromId: id });
+        const cloned = settings.computerBinding ? await computers.clone(settings.computerBinding) : undefined;
+        forkBinding = cloned?.binding.id;
+        const forkSettings = forkBinding ? { ...settings, computerBinding: forkBinding } : settings;
+        const newId = await openCodexChat(deps, { cwd: cloned?.cwd ?? cwd, settings: forkSettings, content, uuid, fromId: id });
+        forkBinding = undefined;
+        discard = undefined;
         return { id: newId, forked: true };
       }
       await archiveCleanup.wait(id).catch(() => {});
       archiveCleanup.forget(id);
-      runner = runners.get(id) ?? runners.start({ engine: 'codex', sessionId: id, cwd: s.cwd, resume: id, settings });
+      if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
+      runner = runners.get(id) ?? runners.start({ engine: 'codex', sessionId: id, cwd, resume: id, settings, target: macTarget(id) });
     } else if (!runner) {
       await catalog.refresh();
-      const s = catalog.get(id);
-      if (!s?.cwd) return fail(reply, 404, 'Сессия не найдена');
-      const live = liveProcesses().get(id);
+      if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
+      const session = catalog.get(id);
+      if (!session) return fail(reply, 404, 'Сессия не найдена');
+      const cwd = chatFolder(id, session.cwd);
+      if (!cwd) return fail(reply, 404, 'Сессия не найдена');
+      const live = !runners.get(id) && liveProcesses().get(id);
       const settings = state.data.sessionSettings[id] || {};
       if (live || b.fork) {
         if (!b.fork) return fail(reply, 409, 'live');
         const newId = randomUUID();
-        state.data.sessionSettings[newId] = { ...settings };
+        const cloned = settings.computerBinding ? await computers.clone(settings.computerBinding) : undefined;
+        forkBinding = cloned?.binding.id;
+        const forkSettings = { ...settings, ...(forkBinding ? { computerBinding: forkBinding } : {}) };
+        if (forkBinding) computers.attach(forkBinding, newId);
+        state.data.sessionSettings[newId] = forkSettings;
         state.save();
-        const forked = runners.start({ sessionId: newId, cwd: s.cwd, resume: id, fork: true, settings });
+        const forked = runners.start({ sessionId: newId, cwd: cloned?.cwd ?? cwd, resume: id, fork: true, settings: forkSettings });
         forked.send(content, uuid);
+        forkBinding = undefined;
+        discard = undefined;
         return { id: newId, forked: true };
       }
-      runner = runners.start({ sessionId: id, cwd: s.cwd, resume: id, settings });
+      runner = runners.start({ sessionId: id, cwd, resume: id, settings });
     }
     if (capacityRetry) {
       if (!(runner instanceof CodexRunner) || !runner.continueAfterCapacity(b.turnId, savedTurnId)) return fail(reply, 409, 'Этот ход уже завершён или продолжен');
     } else if (queue) runner.enqueue(content, uuid);
     else runner.send(content, uuid);
+    discard = undefined;
   } catch (err) {
     return sendError(reply, err);
+  } finally {
+    if (forkBinding) {
+      const forkId = computers.binding(forkBinding).sessionId;
+      if (forkId) { runners.get(forkId)?.close(); delete state.data.sessionSettings[forkId]; }
+      computers.release(forkBinding);
+    }
+    await discard?.().catch(() => {});
   }
   return { id };
 });
@@ -1339,6 +1696,7 @@ app.post('/api/sessions/:id/queue/:uuid/:action', async (req, reply) => {
 app.post('/api/sessions/:id/interrupt', async (req, reply) => {
   const id = sessionId(req, reply);
   if (!id) return;
+  computers.cancel(id);
   await runners.get(id)?.interrupt();
   return { ok: true };
 });
@@ -1348,10 +1706,27 @@ app.post('/api/sessions/:id/settings', async (req, reply) => {
   if (!id) return;
   if (engineOf(id) === 'codex') {
     try {
-      return { settings: await updateCodexSettings(codexDeps, id, req.body) };
+      if (isMacChat(id)) await ensureMac();
+      return { settings: await updateCodexSettings(depsForChat(id), id, req.body) };
     } catch (err) {
       return fail(reply, err instanceof ChatError ? err.status : 500, (err as Error).message);
     }
+  }
+  if (engineOf(id) === 'gemini') {
+    try {
+      const next = geminiSettings(req.body);
+      const runner = runners.get(id);
+      if (runner) {
+        if (next.model) await runner.setModel(next.model);
+        if (next.effort) await runner.setEffort(next.effort);
+        if (next.permissionMode) await runner.setPermissionMode(next.permissionMode);
+      }
+      const settings = { ...state.data.sessionSettings[id], ...next };
+      state.data.sessionSettings[id] = settings;
+      state.data.geminiDefaults = { ...state.data.geminiDefaults, ...next };
+      state.save();
+      return { settings };
+    } catch (error) { return sendError(reply, error); }
   }
   const next = cleanSettings(req.body);
   state.data.sessionSettings[id] = { ...state.data.sessionSettings[id], ...next };
@@ -1376,7 +1751,7 @@ app.post('/api/sessions/:id/permission', async (req, reply) => {
   if (!id) return;
   const b = (req.body || {}) as any;
   const runner = runners.get(id);
-  if (!runner || typeof b.requestId !== 'string') return fail(reply, 404, 'Запрос не найден');
+  if (typeof b.requestId !== 'string') return fail(reply, 404, 'Запрос не найден');
   const d: PermissionDecision = {
     decision: ['allow', 'allow_always', 'deny'].includes(b.decision) ? b.decision : 'deny',
     message: typeof b.message === 'string' ? b.message.slice(0, 5000) : undefined,
@@ -1386,7 +1761,7 @@ app.post('/api/sessions/:id/permission', async (req, reply) => {
         : undefined,
     nextMode: MODES.includes(b.nextMode) ? b.nextMode : undefined,
   };
-  const ok = await runner.respond(b.requestId, d);
+  const ok = computers.respond(id, b.requestId, d) || await runner?.respond(b.requestId, d);
   return ok ? { ok } : fail(reply, 404, 'Запрос уже обработан');
 });
 
@@ -1403,7 +1778,7 @@ app.post('/api/sessions/:id/archive', async (req, reply) => {
   state.save();
   void pushSessionDiffs();
   if (archived) chatbot.onArchive(id);
-  if (archived) void sweepArchivedCodex();
+  if (archived) void sweepArchivedCodex(hostForChat(id));
   return { archived };
 });
 
@@ -1420,14 +1795,125 @@ app.post('/api/sessions/:id/rename', async (req, reply) => {
   return { ok: true };
 });
 
+app.post('/api/sessions/:id/move', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  const cwd = chatMoveDestination(reply, (req.body as { cwd?: unknown } | undefined)?.cwd);
+  if (!cwd) return;
+  const [result] = await moveChats([id], cwd);
+  return result.error ? fail(reply, result.status, result.error) : { cwd };
+});
+
+app.post('/api/sessions/move', async (req, reply) => {
+  const { ids, cwd: destination } = (req.body || {}) as { ids?: unknown; cwd?: unknown };
+  if (!Array.isArray(ids) || !ids.length || ids.length > 1000 || !ids.every((id) => typeof id === 'string' && UUID_RE.test(id))) {
+    return fail(reply, 400, 'Неверный список чатов');
+  }
+  const cwd = chatMoveDestination(reply, destination);
+  if (!cwd) return;
+  return { cwd, results: await moveChats([...new Set<string>(ids)], cwd) };
+});
+
+function chatMoveDestination(reply: FastifyReply, destination: unknown): string | undefined {
+  const cwd = absPath(destination);
+  if (!cwd) {
+    fail(reply, 400, 'Нужен абсолютный путь');
+    return;
+  }
+  try {
+    if (!fs.statSync(cwd).isDirectory()) {
+      fail(reply, 400, 'Это не папка');
+      return;
+    }
+    fs.accessSync(cwd, fs.constants.R_OK | fs.constants.X_OK);
+  } catch (err) {
+    fsError(reply, err);
+    return;
+  }
+  return cwd;
+}
+
+async function moveChats(ids: string[], cwd: string) {
+  if (ids.some((id) => !catalog.get(id) && !codexCatalog.get(id) && !geminiHistory.find(id))) await refreshCatalogs();
+  const failures = new Map<string, { status: number; error: string }>();
+  const candidates = new Map<string, ChatRunner | undefined>();
+  const live = liveProcesses();
+  for (const id of ids) {
+    if (isMacChat(id) || usesComputerFolder(id)) {
+      failures.set(id, { status: 409, error: 'Для другой папки на Mac создайте новый чат' });
+      continue;
+    }
+    const session = catalog.get(id) ?? codexCatalog.get(id) ?? geminiHistory.find(id);
+    if (!session) {
+      failures.set(id, { status: 404, error: 'Чат не найден' });
+      continue;
+    }
+    if (movingChats.has(id)) {
+      failures.set(id, { status: 409, error: CHAT_MOVING });
+      continue;
+    }
+    if (cwd === chatFolder(id, session.cwd)) continue;
+
+    const runner = runners.get(id);
+    if (runner && (runner.busy || runner.hasQueue || runner.hasBackgroundWork ||
+      runner.state.compacting || runner.state.pending.length || runner.state.capacityRetry)) {
+      failures.set(id, { status: 409, error: 'Дождитесь завершения работы в чате и освободите очередь сообщений' });
+    } else if (!runner && engineOf(id) === 'claude' && live.has(id)) {
+      failures.set(id, { status: 409, error: 'Закройте чат в терминале перед переносом' });
+    } else {
+      candidates.set(id, runner);
+    }
+  }
+  // Reserve all candidates before waiting for idle Claude processes to exit.
+  for (const id of candidates.keys()) movingChats.add(id);
+  try {
+    await Promise.all([...candidates].map(async ([id, runner]) => {
+      try {
+        await runner?.close();
+      } catch (err) {
+        console.error('chat move close failed', err);
+        failures.set(id, { status: 500, error: 'Не удалось завершить процесс чата' });
+      }
+    }));
+    const previous = new Map<string, string | undefined>();
+    for (const id of candidates.keys()) {
+      if (failures.has(id)) continue;
+      previous.set(id, state.data.sessionFolders[id]);
+      state.data.sessionFolders[id] = cwd;
+    }
+    if (previous.size) {
+      try {
+        state.saveNow();
+        void pushSessionDiffs();
+      } catch (err) {
+        console.error('chat move save failed', err);
+        for (const [id, folder] of previous) {
+          if (folder === undefined) delete state.data.sessionFolders[id];
+          else state.data.sessionFolders[id] = folder;
+          failures.set(id, { status: 500, error: 'Не удалось сохранить рабочую папку чата' });
+        }
+      }
+    }
+  } finally {
+    for (const id of candidates.keys()) movingChats.delete(id);
+  }
+  return ids.map((id) => ({ id, status: 200, changed: candidates.has(id) && !failures.has(id), ...failures.get(id) }));
+}
+
 async function renameChat(id: string, title: string) {
-  if (engineOf(id) === 'codex') await codexCatalog.rename(id, title);
+  if (isMacChat(id)) {
+    const server = await ensureMac();
+    await server.request('thread/name/set', { threadId: id, name: title }, 5000);
+    state.data.macChats[id].title = title;
+    state.save();
+  } else if (engineOf(id) === 'codex') await codexCatalog.rename(id, title);
+  else if (engineOf(id) === 'gemini') geminiHistory.rename(id, title);
   else {
     const s = catalog.get(id);
     await renameSession(id, title, s?.cwd ? { dir: s.cwd } : undefined);
   }
   void pushSessionDiffs();
-  chatbot.onRename(id, title);
+  if (engineOf(id) !== 'gemini') chatbot.onRename(id, title);
 }
 
 // ---------- Telegram chat bot: writing into a topic, starting a chat from a new topic ----------
@@ -1435,19 +1921,26 @@ async function renameChat(id: string, title: string) {
 async function sendFromBot(id: string, text: string, images: ImageIn[]): Promise<SendResult> {
   const content = buildContent(text, images);
   if (!content) return 'ok';
+  if (movingChats.has(id)) throw new Error(CHAT_MOVING);
   let runner = runners.get(id);
   if (!runner && (await resolveEngine(id)) === 'codex') {
-    await withinMs(prepareCodex(codexDeps), 10_000, 'Codex временно недоступен');
-    const server = codexHost.server()!;
-    const cwd = codexCatalog.get(id)?.cwd ?? (await codexThreadCwd(server, id));
-    if (!cwd) return 'missing';
-    runner = runners.start({ engine: 'codex', sessionId: id, cwd, resume: id, settings: state.data.sessionSettings[id] || {} });
+    await withinMs(isMacChat(id) ? macModels() : prepareCodex(codexDeps), 10_000, 'Codex временно недоступен');
+    const server = hostForChat(id).server()!;
+    const original = (isMacChat(id) ? undefined : codexCatalog.get(id)?.cwd) ?? (await codexThreadCwd(server, id));
+    if (movingChats.has(id)) throw new Error(CHAT_MOVING);
+    if (!original) return 'missing';
+    const cwd = chatFolder(id, original);
+    if (isMacChat(id)) await macFolder(server, cwd);
+    runner = runners.start({ engine: 'codex', sessionId: id, cwd, resume: id, settings: state.data.sessionSettings[id] || {}, target: macTarget(id) });
   } else if (!runner) {
     await catalog.refresh();
-    const s = catalog.get(id);
-    if (!s?.cwd) return 'missing';
-    if (liveProcesses().get(id)) return 'live';
-    runner = runners.start({ sessionId: id, cwd: s.cwd, resume: id, settings: state.data.sessionSettings[id] || {} });
+    if (movingChats.has(id)) throw new Error(CHAT_MOVING);
+    const session = catalog.get(id);
+    if (!session) return 'missing';
+    const cwd = chatFolder(id, session.cwd);
+    if (!cwd) return 'missing';
+    if (!runners.get(id) && liveProcesses().has(id)) return 'live';
+    runner = runners.start({ sessionId: id, cwd, resume: id, settings: state.data.sessionSettings[id] || {} });
   }
   runner.send(content);
   return 'ok';
@@ -1477,9 +1970,10 @@ function recentFolders(): { cwd: string; label: string }[] {
   const seen = new Set<string>();
   const out: { cwd: string; label: string }[] = [];
   for (const s of [...catalog.list(), ...codexCatalog.list()].sort((a, b) => b.createdAt - a.createdAt)) {
-    if (!s.cwd || seen.has(s.cwd) || !fs.existsSync(s.cwd)) continue;
-    seen.add(s.cwd);
-    out.push({ cwd: s.cwd, label: state.data.projectNames[s.cwd] || s.cwd.replace(home, '~') });
+    const cwd = chatFolder(s.id, s.cwd);
+    if (!cwd || seen.has(cwd) || !fs.existsSync(cwd)) continue;
+    seen.add(cwd);
+    out.push({ cwd, label: state.data.projectNames[cwd] || cwd.replace(home, '~') });
   }
   if (!seen.has(home)) out.push({ cwd: home, label: '~' });
   return out;
@@ -1501,7 +1995,10 @@ app.post('/api/projects/name', async (req, reply) => {
 function sidebarOrder(): SidebarOrder {
   if (!state.data.sidebarOrder) {
     const newest = new Map<string, number>();
-    for (const s of catalog.list()) newest.set(s.cwd || '', Math.max(newest.get(s.cwd || '') || 0, s.createdAt));
+    for (const s of catalog.list()) {
+      const cwd = chatFolder(s.id, s.cwd) || '';
+      newest.set(cwd, Math.max(newest.get(cwd) || 0, s.createdAt));
+    }
     state.data.sidebarOrder = { groups: [...newest.entries()].sort((a, b) => b[1] - a[1]).map(([cwd]) => cwd), chats: {} };
     state.save();
   }
@@ -1643,12 +2140,16 @@ registerScheduleRoutes(app, scheduler);
 // `claude-web schedule`: the same routes on a unix socket in the data dir. Only this user can reach it
 // (the dir is 0700), and never through Caddy, so it needs no login.
 const control = Fastify({ bodyLimit: 1024 * 1024 });
+await control.register(fastifyWebsocket, { options: { maxPayload: MAX_FRAME_BYTES } });
+registerComputerControl(control, computers);
+registerGoogleControl(control);
+registerConnectors(app, control);
 registerScheduleRoutes(control, scheduler);
 registerAgentBrowserControl(control, {
   manager: agentBrowser,
   available: browserAccess.available,
   chatExists: async (id) => {
-    if (runners.get(id) || catalog.get(id) || codexCatalog.get(id)) return true;
+    if (runners.get(id) || geminiHistory.find(id) || catalog.get(id) || codexCatalog.get(id)) return true;
     await refreshCatalogs();
     return Boolean(catalog.get(id) || codexCatalog.get(id));
   },
@@ -1895,12 +2396,19 @@ await app.listen({ host: config.host, port: config.port });
 console.log(`claude-web listening on http://${config.host}:${config.port}`);
 
 function shutdown() {
+  computers.stop();
+  stopCodexInstall();
+  stopGeminiInstall();
+  stopGitHubLogin();
   const browsersClosed = [loginBrowser.stop(), workBrowser.stop(), agentBrowser.stop()];
   codexTitles.stop();
+  computers.stop();
   runners.closeAll();
   codexCatalog.stop();
   codexAccount.stop();
   codexHost.stop();
+  macAccount.stop();
+  macHost.stop();
   transcriber.stop();
   state.saveNow();
   saveHistory();
