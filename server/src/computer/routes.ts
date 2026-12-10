@@ -1,4 +1,5 @@
 import type { FastifyInstance } from 'fastify';
+import WebSocket from 'ws';
 import { ComputerManager, ComputerError } from './manager.ts';
 import { ComputerPeer, MAX_FRAME_BYTES, bindingTargets } from './protocol.ts';
 
@@ -41,11 +42,24 @@ export function registerComputerRoutes(app: FastifyInstance, manager: ComputerMa
 export function registerComputerControl(control: FastifyInstance, manager: ComputerManager) {
   control.get('/computer/connect', { websocket: true }, (socket) => {
     let computerId: string | undefined;
+    let disconnected = false;
+    function disconnect() {
+      if (disconnected) return;
+      disconnected = true;
+      // Only retire this peer. A reconnect may already own the same computer ID.
+      manager.disconnected(peer);
+      if (socket.readyState !== WebSocket.CLOSED) socket.terminate();
+    }
     const peer = new ComputerPeer((message) => {
+      // A handler can finish while the socket is closing, before its close event.
+      if (socket.readyState !== WebSocket.OPEN) return disconnect();
       const data = JSON.stringify(message);
       if (Buffer.byteLength(data) > MAX_FRAME_BYTES) throw new Error('Результат больше допустимого размера');
-      if (socket.readyState !== 1) throw new Error('Соединение с компьютером закрыто');
-      socket.send(data);
+      try {
+        socket.send(data, (error) => { if (error) disconnect(); });
+      } catch {
+        disconnect();
+      }
     }, async (method, params) => {
       if (method === 'register') {
         if (computerId && computerId !== params?.manifest?.id) throw new Error('Идентификатор компьютера изменился');
@@ -62,11 +76,11 @@ export function registerComputerControl(control: FastifyInstance, manager: Compu
       throw new Error('Неизвестный запрос компьютера');
     });
     socket.on('message', (data) => {
-      try { void peer.receive(JSON.parse(data.toString())); }
+      try { void peer.receive(JSON.parse(data.toString())).catch(disconnect); }
       catch { socket.close(1003, 'Invalid message'); }
     });
-    socket.on('error', () => manager.disconnected(peer));
-    socket.on('close', () => manager.disconnected(peer));
+    socket.on('error', disconnect);
+    socket.on('close', disconnect);
   });
   control.post('/computer/tools', async (req, reply) => {
     try { return { tools: manager.tools((req.body as any)?.bindingId) }; }
