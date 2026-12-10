@@ -85,6 +85,12 @@
   `Permissions-Policy` в `index.ts` должен разрешать `microphone=(self)`, иначе `getUserMedia` молча отказывает.
   Слова, которые модель путает (английские термины), — в `PROMPT` в `whisper_worker.py`; проверено A/B на синтезированной
   речи: слова из подсказки пишутся верно, без неё — по-русски на слух. Работает после перезапуска процесса распознавания.
+  Запись режется по паузам (`web/src/lib/voice-chunker.ts`, `voice-session.ts`): готовые фразы уходят на сервер, пока идёт запись, и в
+  конце остаётся только хвост; конец уже распознанного текста идёт как контекст для следующего куска (`?prefix=N` в `/api/transcribe`).
+  Словарь (`server/src/voice-dictionary.ts`, файлы в DATA_DIR): `voice-log.jsonl` — каждая распознанная фраза (только текст, звук не хранится),
+  `voice-replacements.json` — правила «услышано → нужно» после распознавания (подхватываются сразу), `voice-terms.txt` — слова в подсказку
+  Whisper (воркер читает при старте; в подсказке остаётся ~220 токенов, поэтому список короткий).
+  Приоритет воркера (nice -20) — `deploy/enable-whisper-priority.sh` от root; замеры: 4 потока быстрее 6 и 8, `beam_size` < 5 и whisper.cpp не лучше.
   Проверка без микрофона: chrome-headless-shell с `--use-fake-device-for-media-stream --use-file-for-fake-audio-capture=x.wav`
   (русскую речь для wav дал `espeak-ng -v ru`, скачанный через `apt-get download` + `dpkg -x`).
 

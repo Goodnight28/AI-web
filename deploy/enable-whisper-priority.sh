@@ -23,6 +23,16 @@ UNIT
 chmod 644 "$VOICE_DROPIN/claude-web-whisper-priority.conf"
 systemctl daemon-reload
 
+# systemd applies LimitNICE, then the PAM session of user@ (pam_limits) resets it to 0 at every boot,
+# so the drop-in above alone does not survive a reboot. limits.d is what pam_limits reads.
+cat > "/etc/security/limits.d/claude-web-whisper-priority.conf" <<LIMITS
+$VOICE_USER - nice -20
+LIMITS
+chmod 644 /etc/security/limits.d/claude-web-whisper-priority.conf
+if [ "$(runuser -l "$VOICE_USER" -c 'ulimit -e')" != 40 ]; then
+  echo 'Предупреждение: после перезагрузки приоритет может не сохраниться (pam_limits не применил лимит).' >&2
+fi
+
 # Set an explicit limit for new servers, even if the live manager cached the old default.
 # Write user-owned configuration as that user, including when a parent path is a symlink.
 runuser -u "$VOICE_USER" -- sh -c '
