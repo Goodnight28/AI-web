@@ -29,6 +29,7 @@ export interface Snapshot {
   resolvedTheme: 'light' | 'dark'; connectionWanted: boolean; version: string;
   desktop: DesktopPermissions;
   chat: ChatState; workspace: Workspace; update: UpdateState;
+  preferencesPage?: 'app' | 'accounts'; accounts?: ChatState;
   vps: VpsSetupState;
 }
 export interface Bridge {
@@ -38,6 +39,7 @@ export interface Bridge {
   desktopControl(patch: { enabled?: boolean; input?: boolean }): Promise<Snapshot>;
   desktopPermission(kind: 'screen' | 'input' | 'refresh'): Promise<Snapshot>;
   workspace(value: Workspace): Promise<Snapshot>;
+  settingsPage(value: 'app' | 'accounts'): Promise<Snapshot>;
   site(url: string): Promise<Snapshot>;
   vpsPickKey(): Promise<string | null>;
   vpsInstall(target: { host: string; port: number; identityFile?: string }): Promise<Snapshot>;

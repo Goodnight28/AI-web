@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiError } from '../lib/api';
 import { isInlineImage, MAX_ATTACHMENTS } from '../lib/attachments';
 import { bytes, uuid } from '../lib/format';
@@ -7,7 +7,8 @@ import { toast } from '../lib/toast';
 import type { SlashCommand } from '../lib/types';
 import { startRecording, transcribe, useTranscribing, warmUp, type Recording } from '../lib/voice';
 import { readDraft, useDraft, writeDraft } from '../lib/drafts';
-import { IconAttach, IconFile, IconMic, IconSend, IconStopLarge, IconX } from './icons';
+import type { DraftQuote } from '../lib/quotes';
+import { IconAttach, IconFile, IconMic, IconReply, IconSend, IconStopLarge, IconX } from './icons';
 import type { GoalPatch } from '../lib/goal';
 import { GoalControl, GoalEditorHeader, GoalError, type GoalController } from './GoalControl';
 import { VoiceWave } from './VoiceWave';
@@ -40,6 +41,54 @@ function joinText(a: string, b: string) {
   return a && !/\s$/.test(a) ? `${a} ${b}` : a + b;
 }
 
+function QuoteCommentInput({
+  quoteId,
+  value,
+  disabled,
+  onChange,
+  onKeyDown,
+  onPaste,
+  registerRef,
+}: {
+  quoteId: string;
+  value: string;
+  disabled: boolean;
+  onChange: (value: string) => void;
+  onKeyDown: (e: React.KeyboardEvent<HTMLTextAreaElement>) => void;
+  onPaste: (e: React.ClipboardEvent) => void;
+  registerRef: (id: string, el: HTMLTextAreaElement | null) => void;
+}) {
+  const ref = useRef<HTMLTextAreaElement | null>(null);
+
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const next = Math.min(el.scrollHeight, 120);
+    el.style.height = `${next}px`;
+    el.style.overflowY = el.scrollHeight > 120 ? 'auto' : 'hidden';
+  }, [value]);
+
+  return (
+    <textarea
+      ref={(el) => {
+        ref.current = el;
+        registerRef(quoteId, el);
+      }}
+      className="composer-quote-input"
+      value={value}
+      disabled={disabled}
+      onChange={(e) => onChange(e.target.value)}
+      onKeyDown={onKeyDown}
+      onPaste={onPaste}
+      placeholder="Комментарий к цитате…"
+      aria-label="Комментарий к цитате"
+      rows={1}
+      spellCheck
+    />
+  );
+}
+
 export function Composer({
   onSend,
   onStop,
@@ -55,6 +104,11 @@ export function Composer({
   goal,
   onCreateGoal,
   mac,
+  quotes,
+  onChangeQuoteComment,
+  onRemoveQuote,
+  inputRef,
+  quoteInputRefs,
 }: {
   /** `queue`: wait for the end of the current turn instead of joining it */
   onSend: (text: string, files: File[], queue?: boolean) => Promise<boolean>;
@@ -73,6 +127,11 @@ export function Composer({
   goal?: GoalController;
   onCreateGoal?: (patch: GoalPatch) => Promise<boolean>;
   mac?: boolean;
+  quotes?: DraftQuote[];
+  onChangeQuoteComment?: (id: string, comment: string) => void;
+  onRemoveQuote?: (id: string) => void;
+  inputRef?: React.MutableRefObject<HTMLTextAreaElement | null>;
+  quoteInputRefs?: React.MutableRefObject<Map<string, HTMLTextAreaElement>>;
 }) {
   const [text, setText] = useDraft(draftKey);
   const goalDraft = goal?.draft;
@@ -152,7 +211,9 @@ export function Composer({
     if (autoFocus && !coarse) ta.current?.focus();
   }, [autoFocus, draftKey]);
 
-  const slashQuery = goalDraft ? undefined : /^\/(\S*)$/.exec(text)?.[1];
+  const hasQuotes = Boolean(!goalDraft && quotes && quotes.length > 0);
+  const hasQuoteComments = Boolean(hasQuotes && quotes!.some((q) => Boolean(q.comment?.trim())));
+  const slashQuery = goalDraft || hasQuotes ? undefined : /^\/(\S*)$/.exec(text)?.[1];
   const suggestions = useMemo(() => {
     if (slashQuery === undefined || dismissedFor === text) return [];
     const q = slashQuery.toLowerCase();
@@ -228,7 +289,7 @@ export function Composer({
       finally { setSending(false); }
       return;
     }
-    if ((!t && !attachments.length) || attachmentsTooLarge || sending || voice === 'starting' || voice === 'recording') return;
+    if ((!t && !hasQuoteComments && !attachments.length) || attachmentsTooLarge || sending || voice === 'starting' || voice === 'recording') return;
     setSending(true);
     try {
       const ok = await onSend(t, attachments.map((item) => item.file), queue && running);
@@ -331,7 +392,20 @@ export function Composer({
     }
   }
 
-  const hasContent = Boolean(inputText.trim()) || (!goalDraft && attachments.length > 0);
+  function onQuoteKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
+    if (e.key === 'Enter' && !e.shiftKey && !coarse && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      void submit(e.metaKey || e.ctrlKey);
+    }
+  }
+
+  function registerQuoteRef(id: string, el: HTMLTextAreaElement | null) {
+    if (!quoteInputRefs) return;
+    if (el) quoteInputRefs.current.set(id, el);
+    else quoteInputRefs.current.delete(id);
+  }
+
+  const hasContent = Boolean(inputText.trim()) || hasQuoteComments || (!goalDraft && attachments.length > 0);
 
   return (
     <div
@@ -368,6 +442,39 @@ export function Composer({
       )}
       <div className={`composer${goalDraft ? ' composer-goal' : ''}`}>
         {goal && <GoalEditorHeader control={goal} />}
+        {hasQuotes && (
+          <div className="composer-quotes" role="region" aria-label="Цитируемые фрагменты">
+            {quotes!.map((q) => (
+              <div key={q.id} className="composer-quote">
+                <div className="composer-quote-head" title={q.text}>
+                  <span className="composer-quote-icon" aria-hidden="true">
+                    <IconReply size={13} />
+                  </span>
+                  <span className="composer-quote-text">{q.text}</span>
+                  <button
+                    type="button"
+                    className="icon-btn tiny composer-quote-remove"
+                    disabled={sending}
+                    onClick={() => onRemoveQuote?.(q.id)}
+                    aria-label="Убрать цитату"
+                    title="Убрать цитату"
+                  >
+                    <IconX size={13} />
+                  </button>
+                </div>
+                <QuoteCommentInput
+                  quoteId={q.id}
+                  value={q.comment || ''}
+                  disabled={sending}
+                  onChange={(value) => onChangeQuoteComment?.(q.id, value)}
+                  onKeyDown={onQuoteKeyDown}
+                  onPaste={onPaste}
+                  registerRef={registerQuoteRef}
+                />
+              </div>
+            ))}
+          </div>
+        )}
         {!goalDraft && attachments.length > 0 && (
           <div className="attachments">
             {attachments.map(({ id, file, preview }) => (
@@ -403,7 +510,11 @@ export function Composer({
           <div className="attachment-error" role="status">Общий размер вложений — до {maxMB} МБ</div>
         )}
         <textarea
-          ref={el => { ta.current = el; if (goal) goal.inputRef.current = el; }}
+          ref={(el) => {
+            ta.current = el;
+            if (goal) goal.inputRef.current = el;
+            if (inputRef) inputRef.current = el;
+          }}
           value={inputText}
           onChange={(e) => setInputText(e.target.value)}
           aria-label={goalDraft ? 'Текст цели' : undefined}
@@ -411,7 +522,7 @@ export function Composer({
           readOnly={Boolean(goalDraft && (sending || goal?.saving))}
           onKeyDown={onKeyDown}
           onPaste={onPaste}
-          placeholder={goalDraft ? 'Какого результата нужно достичь?' : placeholder}
+          placeholder={goalDraft ? 'Какого результата нужно достичь?' : hasQuotes ? 'Общий комментарий…' : placeholder}
           rows={1}
           spellCheck
         />

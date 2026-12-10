@@ -1,5 +1,5 @@
 import net from 'node:net';
-import { remembersGoogle, setGoogleProfile } from './login-browser-runtime.ts';
+import { remembersGoogle, setGoogleProfile, validLoginUrl } from './login-browser-runtime.ts';
 import type { FastifyInstance, FastifyRequest, FastifyReply } from 'fastify';
 import { googleProviders, isGoogleProvider, LoginBrowser, LoginBrowserError } from './login-browser.ts';
 import { googleStatus, disconnectGoogle, googleAccessToken } from './google-auth.ts';
@@ -84,9 +84,10 @@ export function registerLoginBrowserRoutes(app: FastifyInstance, options: Option
     }
     if (disconnecting && b.provider.startsWith('google-')) return reply.code(409).send({ error: 'Идёт отключение Google.' });
     const available = options.available();
-    if (!available.available) return reply.code(503).send({ error: available.reason || 'Браузер недоступен' });
+    const manual = b.provider === 'claude' && b.manual === true;
+    if (!manual && !available.available) return reply.code(503).send({ error: available.reason || 'Браузер недоступен' });
     try {
-      return await manager.start(b.provider, options.owner(req), { width: typeof b.width === 'number' ? b.width : 1000, height: typeof b.height === 'number' ? b.height : 740, devicePixelRatio: typeof b.devicePixelRatio === 'number' ? b.devicePixelRatio : undefined }, typeof b.requestId === 'string' && /^[a-zA-Z0-9-]{1,64}$/.test(b.requestId) ? b.requestId : undefined, typeof b.connectorId === 'string' ? b.connectorId : undefined);
+      return await manager.start(b.provider, options.owner(req), { width: typeof b.width === 'number' ? b.width : 1000, height: typeof b.height === 'number' ? b.height : 740, devicePixelRatio: typeof b.devicePixelRatio === 'number' ? b.devicePixelRatio : undefined }, typeof b.requestId === 'string' && /^[a-zA-Z0-9-]{1,64}$/.test(b.requestId) ? b.requestId : undefined, typeof b.connectorId === 'string' ? b.connectorId : undefined, manual);
     } catch (e) { return error(reply, e); }
   });
   app.get('/api/login-browser/:id', async (req, reply) => {
@@ -97,6 +98,19 @@ export function registerLoginBrowserRoutes(app: FastifyInstance, options: Option
   });
   app.post('/api/login-browser/:id/cancel', async (req, reply) => {
     try { await manager.cancel(idOf(req), options.owner(req)); return { ok: true }; } catch (e) { return error(reply, e); }
+  });
+  app.get('/api/login-browser/:id/authorization-url', async (req, reply) => {
+    try {
+      const url = manager.authorizationUrl(idOf(req), options.owner(req));
+      if (!validLoginUrl(url, 'claude')) throw new LoginBrowserError(502, 'Недопустимая ссылка для входа.');
+      return reply.header('Cache-Control', 'no-store').header('Referrer-Policy', 'no-referrer').redirect(url);
+    } catch (e) { return error(reply, e); }
+  });
+  app.post('/api/login-browser/:id/code', async (req, reply) => {
+    try {
+      manager.submitCode(idOf(req), options.owner(req), (req.body as { code?: unknown } | undefined)?.code);
+      return { ok: true };
+    } catch (e) { return error(reply, e); }
   });
   app.post('/api/login-browser/:id/clipboard-code', async (req, reply) => {
     try {

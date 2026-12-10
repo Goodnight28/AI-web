@@ -5,6 +5,25 @@ import path from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { geminiLoginAdapter } from './gemini/browser-login.ts';
+import { registerGeminiAccount } from './gemini/login.ts';
+import Fastify from 'fastify';
+
+test('Gemini manual and VPS logins cannot start over one another or log out in the middle', async () => {
+  const app = Fastify();
+  const stop = registerGeminiAccount(app, {
+    binary: () => assert.fail('must not launch the CLI'),
+    owner: () => 'owner', isAlive: () => true, loginInProgress: () => true,
+    closeRunners: () => assert.fail('must not close runners'),
+  });
+  try {
+    for (const url of ['/api/gemini/login', '/api/gemini/logout']) {
+      assert.equal((await app.inject({ method: 'POST', url })).statusCode, 409);
+    }
+    assert.equal(stop.isLoggingIn(), false);
+    const adapter = geminiLoginAdapter(() => assert.fail('must not launch the CLI'), () => {}, () => true);
+    await assert.rejects(adapter.begin(async () => {}, new AbortController().signal, ':87'), { status: 409 });
+  } finally { stop(); await app.close(); }
+});
 
 function installFixture(t: TestContext, mode: 'browser' | 'hang' | 'cached') {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'test-agy-browser-'));

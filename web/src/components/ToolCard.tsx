@@ -1,4 +1,4 @@
-import { memo, useState } from 'react';
+import { memo, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { lineDiff } from '../lib/diff';
 import { openFile } from '../lib/files';
@@ -147,7 +147,7 @@ function InputDetails({ name, input, cwd }: { name: string; input: any; cwd?: st
       return (
         <>
           {i.description && <div className="tool-desc">{i.description}</div>}
-          <Code text={str(i.command)} lang="bash" />
+          {str(i.command) ? <Code text={str(i.command)} lang="bash" /> : !i.description && <div className="tool-desc muted">Подготовка команды…</div>}
         </>
       );
     case 'Edit':
@@ -233,6 +233,29 @@ function ResultView({ result, sessionId, toolUseId, name, apiBase }: { result: T
   );
 }
 
+function LiveOutput({ text, isError }: { text: string; isError?: boolean }) {
+  const preRef = useRef<HTMLPreElement>(null);
+  const stickRef = useRef(true);
+  useLayoutEffect(() => {
+    const el = preRef.current;
+    if (el && stickRef.current) el.scrollTop = el.scrollHeight;
+  }, [text]);
+  return (
+    <div className={`tool-result live${isError ? ' error' : ''}`}>
+      <pre
+        ref={preRef}
+        className="tool-pre result live-output"
+        onScroll={() => {
+          const el = preRef.current;
+          if (el) stickRef.current = el.scrollHeight - el.clientHeight - el.scrollTop <= 24;
+        }}
+      >
+        {text}
+      </pre>
+    </div>
+  );
+}
+
 export const ToolCard = memo(function ToolCard({
   block,
   result,
@@ -240,6 +263,7 @@ export const ToolCard = memo(function ToolCard({
   itemUuid,
   cwd,
   running,
+  streaming,
   apiBase,
 }: {
   block: ClientBlock;
@@ -248,10 +272,13 @@ export const ToolCard = memo(function ToolCard({
   itemUuid: string;
   cwd?: string | null;
   running: boolean;
+  streaming?: boolean;
   apiBase?: string;
 }) {
   const name = block.name || 'tool';
-  const [open, setOpen] = useState(false);
+  const hasLiveOutput = Boolean(!result && block.liveOutput);
+  const userToggled = useRef(false);
+  const [open, setOpen] = useState(Boolean(streaming && (name === 'Bash' || hasLiveOutput)));
   const [fullInput, setFullInput] = useState<any>(null);
   const input = fullInput ?? block.input;
   const computer = useStore((state) => state.sessions.get(sessionId)?.computer);
@@ -259,8 +286,14 @@ export const ToolCard = memo(function ToolCard({
   const targetName = useStore((state) => target ? state.computers.find((computer) => computer.id === target.computerId)?.name : undefined);
   const targetCwd = target?.cwd ?? cwd;
   const { icon, label, detail } = toolSummary(name, input, targetCwd);
-  const pending = !result && running;
+  const pending = !result && (block.status === 'in_progress' || block.status === 'pending' || (running && block.status !== 'completed' && block.status !== 'failed'));
+  const isError = Boolean(result?.isError || (!result && block.status === 'failed'));
+  const isDone = Boolean(result || block.status === 'completed' || block.status === 'failed');
   const isTodo = name === 'TodoWrite';
+
+  useEffect(() => {
+    if (!userToggled.current && streaming && hasLiveOutput) setOpen(true);
+  }, [streaming, hasLiveOutput]);
 
   async function loadFullInput() {
     const item = await api.get<any>(`${apiBase || `/api/sessions/${sessionId}`}/entry/${encodeURIComponent(itemUuid)}`);
@@ -269,15 +302,22 @@ export const ToolCard = memo(function ToolCard({
   }
 
   return (
-    <div className={`tool${result?.isError ? ' tool-error' : ''}${open ? ' open' : ''}`}>
-      <button className="tool-head" onClick={() => setOpen(!open)} aria-expanded={open}>
+    <div className={`tool${isError ? ' tool-error' : ''}${open ? ' open' : ''}${pending ? ' live' : ''}`}>
+      <button
+        className="tool-head"
+        onClick={() => {
+          userToggled.current = true;
+          setOpen(!open);
+        }}
+        aria-expanded={open}
+      >
         <IconChevron size={12} className="chev" />
         <span className="tool-icon">{icon}</span>
         <span className="tool-name">{label}</span>
-        {name.startsWith("mcp__computer__") && targetName && <span className="tool-computer ellipsis" title={targetName}>{targetName}</span>}
+        {name.startsWith('mcp__computer__') && targetName && <span className="tool-computer ellipsis" title={targetName}>{targetName}</span>}
         <span className="tool-detail ellipsis">{detail}</span>
         <span className="tool-status">
-          {pending ? <span className="spinner" /> : result?.isError ? <IconAlert size={13} /> : result ? <IconCheck size={13} /> : null}
+          {pending ? <span className="spinner" /> : isError ? <IconAlert size={13} /> : isDone ? <IconCheck size={13} /> : null}
         </span>
       </button>
       {isTodo && !open && <Todos todos={input?.todos || []} />}
@@ -287,7 +327,9 @@ export const ToolCard = memo(function ToolCard({
           {block.truncated && !fullInput && (
             <button className="link-btn" onClick={loadFullInput}>Входные данные обрезаны — показать полностью</button>
           )}
-          {result && <ResultView result={result} sessionId={sessionId} toolUseId={block.id!} name={name} apiBase={apiBase} />}
+          {result
+            ? <ResultView result={result} sessionId={sessionId} toolUseId={block.id!} name={name} apiBase={apiBase} />
+            : block.liveOutput ? <LiveOutput text={block.liveOutput} isError={block.status === 'failed'} /> : null}
         </div>
       )}
     </div>

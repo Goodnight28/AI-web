@@ -1,5 +1,6 @@
-import { ComputerSettings } from './ComputerSettings';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { ComputerSettings } from './ComputerSettings';
+import { desktopMode, nativeTheme } from '../lib/desktop';
 import { api } from '../lib/api';
 import { ENGINE_NAMES, fmtDateTime, relTime } from '../lib/format';
 import { loadBootstrap, useStore } from '../lib/store';
@@ -7,6 +8,7 @@ import { toast } from '../lib/toast';
 import type { Engine } from '../lib/types';
 import { IconLogout, IconMenu, IconMoon, IconSun, IconChevron } from './icons';
 import { LoginBrowser, loginProviderIcons } from './LoginBrowser';
+import { GeminiCodeLogin } from './GeminiAccount';
 import { Connectors } from './Connectors';
 import { GitHubAccount } from './GitHubAccount';
 import { TelegramSettings } from './TelegramSettings';
@@ -24,6 +26,8 @@ function accountStatus(provider: Engine, account: Account | null, error?: string
 }
 
 export function getTheme(): 'dark' | 'light' | 'system' {
+  const desktop = nativeTheme();
+  if (desktop) return desktop;
   try {
     return (localStorage.getItem('theme') as any) || 'system';
   } catch {
@@ -39,11 +43,12 @@ export function syncThemeColor() {
 }
 
 export function applyTheme(t: 'dark' | 'light' | 'system') {
+  t = nativeTheme() ?? t;
   if (t === 'system') document.documentElement.removeAttribute('data-theme');
   else document.documentElement.setAttribute('data-theme', t);
   syncThemeColor();
   try {
-    localStorage.setItem('theme', t);
+    if (!nativeTheme()) localStorage.setItem('theme', t);
   } catch {
     /* ignore */
   }
@@ -60,7 +65,7 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
   const [accounts, setAccounts] = useState<Record<Engine, Account | null>>({ claude: null, codex: null, gemini: null });
   const [errors, setErrors] = useState<Partial<Record<Engine, string>>>({});
   const [browserReason, setBrowserReason] = useState('');
-  const [loginProvider, setLoginProvider] = useState<Engine | null>(null);
+  const [login, setLogin] = useState<{ provider: Engine; manual?: boolean } | null>(null);
   const [confirmOut, setConfirmOut] = useState<Engine | null>(null);
   const [confirmAll, setConfirmAll] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -93,7 +98,7 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
   }, []);
   const onInstalled = useCallback((provider: 'codex' | 'gemini', openLogin: boolean) => {
     setAccounts((previous) => ({ ...previous, [provider]: { installed: true, loggedIn: false } }));
-    if (openLogin) setLoginProvider((current) => current ?? provider);
+    if (openLogin) setLogin((current) => current ?? { provider });
     void refreshAccounts();
     void loadBootstrap().catch(() => {});
   }, [refreshAccounts]);
@@ -121,7 +126,7 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
     catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); }
   }
   const others = sessions.filter((s) => !s.current).length;
-  return <div className="page">
+  return <div className={'page' + (desktopMode().settings ? ' desktop-settings-page' : '')}>
     <header className="chat-header"><div className="chat-header-main"><button className="icon-btn only-mobile" onClick={onMenu} aria-label="Меню"><IconMenu /></button><h2 className="chat-title">Настройки</h2></div></header>
     <div className="page-body narrow settings-page">
       <ComputerSettings />
@@ -142,10 +147,12 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
                   {accountStatus(provider, account, error)}
                 </div>
               </div>
-              {account?.loggedIn && <details className="settings-account-menu"><summary aria-label={`Действия аккаунта ${name}`}>•••</summary><div><button onClick={(e) => { e.currentTarget.closest('details')!.open = false; setLoginProvider(provider); }}>Сменить аккаунт</button><button onClick={(e) => { e.currentTarget.closest('details')!.open = false; setConfirmOut(provider); }}>Выйти из {name}</button></div></details>}
+              {account?.loggedIn && <details className="settings-account-menu"><summary aria-label={`Действия аккаунта ${name}`}>•••</summary><div><button onClick={(e) => { e.currentTarget.closest('details')!.open = false; setLogin({ provider }); }}>Сменить аккаунт</button><button onClick={(e) => { e.currentTarget.closest('details')!.open = false; setConfirmOut(provider); }}>Выйти из {name}</button></div></details>}
             </div>
-            {account && !account.loggedIn && account.installed && <button className="btn btn-primary settings-account-login" disabled={busy} onClick={() => setLoginProvider(provider)}>{provider === 'gemini' ? 'Войти через Google' : `Войти в ${name}`}</button>}
+            {account && !account.loggedIn && account.installed && <button className="btn btn-primary settings-account-login" disabled={busy} onClick={() => setLogin({ provider })}>{provider === 'gemini' ? 'Войти через Google' : `Войти в ${name}`}</button>}
             {provider !== 'claude' && account && !account.installed && <ProviderInstallButton provider={provider} onInstalled={onInstalled} />}
+            {provider === 'claude' && account?.installed && <button className="link-btn" disabled={busy} onClick={() => setLogin({ provider, manual: true })}>Войти по коду в своём браузере</button>}
+            {provider === 'gemini' && account?.installed && <GeminiCodeLogin onSuccess={refreshAccounts} />}
             {error && <div className="settings-account-error"><span>{error}</span><button className="link-btn" onClick={() => void refreshAccounts()}>Повторить</button></div>}
             {confirmOut === provider && <div className="settings-account-confirm"><span>Выйти из {name}?</span><button className="btn btn-small btn-danger" disabled={busy} onClick={() => void disconnect(provider)}>Выйти</button><button className="btn btn-small" onClick={() => setConfirmOut(null)}>Отмена</button></div>}
           </div>;
@@ -154,7 +161,7 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
       </section>
       <Connectors />
       <TelegramSettings />
-      <section className="settings-section" aria-labelledby="settings-appearance"><h3 id="settings-appearance">Оформление</h3><div className="settings-themes" role="group" aria-label="Тема оформления">{(['system', 'light', 'dark'] as const).map((t) => <button key={t} className={`settings-theme ${theme === t ? 'selected' : ''}`} aria-pressed={theme === t} onClick={() => { setTheme(t); applyTheme(t); }}><span className={`settings-theme-preview preview-${t}`} aria-hidden="true"><span className="theme-window"><span className="theme-dots"><i /><i /><i /></span><span className="theme-sidebar"><i /><i /><i /></span><span className="theme-content"><i /><i /><i /></span></span></span><span className="settings-theme-label">{t === 'system' ? 'Системная' : t === 'light' ? <><IconSun size={14} /> Светлая</> : <><IconMoon size={14} /> Тёмная</>}</span>{theme === t && <span className="settings-theme-check" aria-hidden="true">✓</span>}</button>)}</div></section>
+      {!desktopMode().desktop && <section className="settings-section" aria-labelledby="settings-appearance"><h3 id="settings-appearance">Оформление</h3><div className="settings-themes" role="group" aria-label="Тема оформления">{(['system', 'light', 'dark'] as const).map((t) => <button key={t} className={`settings-theme ${theme === t ? 'selected' : ''}`} aria-pressed={theme === t} onClick={() => { setTheme(t); applyTheme(t); }}><span className={`settings-theme-preview preview-${t}`} aria-hidden="true"><span className="theme-window"><span className="theme-dots"><i /><i /><i /></span><span className="theme-sidebar"><i /><i /><i /></span><span className="theme-content"><i /><i /><i /></span></span></span><span className="settings-theme-label">{t === 'system' ? 'Системная' : t === 'light' ? <><IconSun size={14} /> Светлая</> : <><IconMoon size={14} /> Тёмная</>}</span>{theme === t && <span className="settings-theme-check" aria-hidden="true">✓</span>}</button>)}</div></section>}
       <section className="settings-section" aria-labelledby="settings-devices"><h3 id="settings-devices">Устройства</h3><details className="settings-devices card"><summary><span className="settings-device-mark"><DevicesIcon /></span><span className="settings-device-heading"><strong>Активные устройства</strong><span>{sessionError ? 'Не удалось загрузить' : others ? `Это устройство и ещё ${others}` : 'Это устройство'}</span></span><IconChevron size={20} /></summary>
         {sessionError && <p className="settings-account-error">{sessionError}<button className="link-btn" onClick={() => void loadSessions()}>Повторить</button></p>}
         <ul className="web-sessions">{sessions.map((s) => <li key={s.id}><div><div className="ws-device">{s.device} {s.current && <span className="badge ok">это устройство</span>}</div><div className="muted small">{s.ip} · вход {fmtDateTime(s.createdAt)} · активность {relTime(s.lastSeenAt)}</div></div>{!s.current && <button className="btn btn-small" disabled={busy} onClick={() => void revoke(s.id)}>Завершить</button>}</li>)}</ul>
@@ -162,6 +169,6 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
       </details></section>
       <button className="settings-logout" onClick={() => void logout()}><IconLogout size={20} /> Выйти из Claude Web</button>
     </div>
-    {loginProvider && <LoginBrowser provider={loginProvider} onClose={() => { setLoginProvider(null); void refreshAccounts(); }} onSuccess={() => { setLoginProvider(null); toast(`${ENGINE_NAMES[loginProvider]} подключён`, 'ok'); void refreshAccounts(); void loadBootstrap().catch(() => {}); }} />}
+    {login && <LoginBrowser provider={login.provider} manual={login.manual} onClose={() => { setLogin(null); void refreshAccounts(); }} onSuccess={() => { setLogin(null); toast(`${ENGINE_NAMES[login.provider]} подключён`, 'ok'); void refreshAccounts(); void loadBootstrap().catch(() => {}); }} />}
   </div>;
 }

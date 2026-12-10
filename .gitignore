@@ -23,14 +23,13 @@ npm-debug.log*
 .DS_Store
 *.swp
 
-# Приложение подключения компьютера
+# Connect build outputs
 companion/dist/
 companion/release/
 companion/release-next/
 web/public/downloads/
 
-# Public verification key for desktop releases.
+# Public release verification key (private signing key stays outside the repository).
 !companion/assets/update-public.pem
-
 companion/src-tauri/target/
 companion/src-tauri/gen/

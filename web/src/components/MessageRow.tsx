@@ -3,6 +3,7 @@ import { memo, useContext, useState } from 'react';
 import { copyWithToast, handleMarkdownClick } from '../lib/markdown';
 import { compact, ENGINE_NAMES, fmtTime, modelLabel } from '../lib/format';
 import { EngineContext } from '../lib/engine';
+import { splitMessageQuotes } from '../lib/quotes';
 import type { ClientItem, ToolResult } from '../lib/types';
 import { CapacityBanner } from './CapacityBanner';
 import { IconBrain, IconChevron, IconCopy, IconSparkle } from './icons';
@@ -16,16 +17,16 @@ export function Markdown({ text, className = '' }: { text: string; className?: s
   return <div className={`md ${className}`} onClick={handleMarkdownClick}><MarkdownContent text={text} /></div>;
 }
 
-function Thinking({ text }: { text: string }) {
-  const [open, setOpen] = useState(false);
+function Thinking({ text, streaming }: { text: string; streaming?: boolean }) {
+  const [open, setOpen] = useState(Boolean(streaming));
   if (!text.trim()) return null;
   return (
-    <div className={`thinking${open ? ' open' : ''}`}>
+    <div className={`thinking${open ? ' open' : ''}${streaming ? ' live' : ''}`}>
       <button className="thinking-head" onClick={() => setOpen(!open)} aria-expanded={open}>
         <IconChevron size={12} className="chev" />
-        <IconBrain size={14} /> Размышления
+        {streaming ? <span className="spinner small" /> : <IconBrain size={14} />} {streaming ? 'Размышляет' : 'Размышления'}
       </button>
-      {open && <Markdown text={text} className="thinking-body" />}
+      {open && (streaming ? <StreamText text={text} className="thinking-body" /> : <Markdown text={text} className="thinking-body" />)}
     </div>
   );
 }
@@ -57,6 +58,48 @@ function LongText({ text, initiallyOpen }: { text: string; initiallyOpen?: boole
     <>
       <div className="user-text clamp">{text}</div>
       <button className="link-btn" onClick={() => setOpen(true)}>Показать полностью</button>
+    </>
+  );
+}
+
+function UserQuoteBlock({ text, initiallyOpen }: { text: string; initiallyOpen?: boolean }) {
+  const [open, setOpen] = useState(Boolean(initiallyOpen));
+  const long = text.length > 260 || text.split('\n').length > 4;
+  return (
+    <blockquote className="user-quote">
+      <div className={`user-quote-text${long && !open ? ' clamp' : ''}`}>{text}</div>
+      {long && (
+        <button type="button" className="link-btn user-quote-toggle" onClick={() => setOpen((v) => !v)}>
+          {open ? 'Свернуть' : 'Показать полностью'}
+        </button>
+      )}
+    </blockquote>
+  );
+}
+
+export function UserMessageText({ text, initiallyOpen }: { text: string; initiallyOpen?: boolean }) {
+  const { entries, body } = splitMessageQuotes(text);
+  if (!entries.length) return <LongText text={text} initiallyOpen={initiallyOpen} />;
+  const hasPerQuoteComments = entries.some((entry) => Boolean(entry.comment));
+  return (
+    <>
+      <div className={`user-quotes${hasPerQuoteComments ? ' paired' : ''}`}>
+        {entries.map((entry, idx) => (
+          <div key={idx} className={`user-quote-item${entry.comment ? ' has-comment' : ''}`}>
+            <UserQuoteBlock text={entry.quote} initiallyOpen={initiallyOpen} />
+            {entry.comment ? (
+              <div className="user-quote-comment">
+                <LongText text={entry.comment} initiallyOpen={initiallyOpen} />
+              </div>
+            ) : null}
+          </div>
+        ))}
+      </div>
+      {body ? (
+        <div className={hasPerQuoteComments ? 'user-quote-general' : undefined}>
+          <LongText text={body} initiallyOpen={initiallyOpen} />
+        </div>
+      ) : null}
     </>
   );
 }
@@ -123,7 +166,7 @@ export const MessageRow = memo(function MessageRow({ item, prevKind, sessionId, 
                 </div>
               ) : null}
               <ChatFiles files={item.files} sessionId={sessionId} />
-              {item.text ? <LongText text={item.text} initiallyOpen={expandText} /> : null}
+              {item.text ? <UserMessageText text={item.text} initiallyOpen={expandText} /> : null}
               {item.ts && <div className="row-time">{fmtTime(Date.parse(item.ts))}</div>}
             </div>
             {item.text ? (
@@ -167,7 +210,7 @@ export const MessageRow = memo(function MessageRow({ item, prevKind, sessionId, 
                 <Markdown key={k} text={b.text || ''} />
               );
             }
-            if (b.type === 'thinking') return <Thinking key={k} text={b.text || ''} />;
+            if (b.type === 'thinking') return <Thinking key={k} text={b.text || ''} streaming={item.streaming} />;
             if (b.type === 'image') return <GeneratedImage key={b.id || k} result={b.id ? results.get(b.id) : undefined} sessionId={sessionId} running={running} apiBase={base} />;
             if (b.type === 'tool_use') {
               return (
@@ -179,6 +222,7 @@ export const MessageRow = memo(function MessageRow({ item, prevKind, sessionId, 
                   itemUuid={item.uuid}
                   cwd={cwd}
                   running={running}
+                  streaming={item.streaming}
                   apiBase={base}
                 />
               );

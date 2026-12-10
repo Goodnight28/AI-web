@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { MAX_FRAME_BYTES } from './computer/protocol.ts';
+import { registerDesktopDownloads, DESKTOP_DOWNLOAD_ROUTE } from './desktop-downloads.ts';
 import { desktopAuthRoutes, DESKTOP_PUBLIC_ROUTES } from './desktop-auth-routes.ts';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -741,7 +742,7 @@ declare module 'fastify' {
 // Deny by default: decide on the *matched route pattern*, never on the raw URL —
 // the router decodes %-escapes, so "/%61pi/sessions" matches "/api/sessions".
 // `undefined` = no route matched (404 / SPA fallback), which serves no data.
-const PUBLIC_ROUTES = new Set<string | undefined>([undefined, '/', '/*', '/api/auth/login', '/api/auth/status', ...DESKTOP_PUBLIC_ROUTES]);
+const PUBLIC_ROUTES = new Set<string | undefined>([undefined, '/', '/*', '/api/auth/login', '/api/auth/status', DESKTOP_DOWNLOAD_ROUTE, ...DESKTOP_PUBLIC_ROUTES]);
 
 app.addHook('onRequest', async (req, reply) => {
   // 1. IP allowlist (the firewall and Caddy check it too).
@@ -964,7 +965,7 @@ const loginBrowser = new LoginBrowser({
     gemini: geminiLoginAdapter(() => config.geminiPath, () => {
       closeGeminiRunners();
       void geminiAccount(config.geminiPath, true);
-    }),
+    }, () => stopGeminiLogin.isLoggingIn()),
   },
 });
 registerLoginBrowserRoutes(app, {
@@ -974,7 +975,8 @@ registerLoginBrowserRoutes(app, {
 });
 const workBrowser = new WorkBrowser((size) => createBrowserRuntime(size, { workspace: true }), browserAccess.isAlive);
 registerWorkBrowserRoutes(app, { ...browserAccess, manager: workBrowser });
-registerGeminiAccount(app, {
+const stopGeminiLogin = registerGeminiAccount(app, {
+  ...browserAccess,
   binary: () => config.geminiPath,
   loginInProgress: () => loginBrowser.isLoggingIn('gemini'),
   closeRunners: closeGeminiRunners,
@@ -1354,7 +1356,9 @@ function geminiSettings(body: unknown): SessionSettings {
   return Object.fromEntries(Object.entries({ model, effort, permissionMode }).filter(([, value]) => value !== undefined));
 }
 
-function startGemini(id: string, cwd: string, settings: SessionSettings) { return runners.start({engine:'gemini',sessionId:id,cwd,settings}) as GeminiRunner; }
+function startGemini(id: string, cwd: string, settings: SessionSettings) {
+  return runners.start({ engine: 'gemini', sessionId: id, cwd, settings }) as GeminiRunner;
+}
 
 app.get('/api/sessions/:id/file/:batch/:slot', { compress: false }, async (req, reply) => {
   const id = sessionId(req, reply);
@@ -1540,8 +1544,8 @@ app.post('/api/sessions', async (req, reply) => {
       runner.send(saved.content!, uuid);
       discard = undefined;
     } catch (err) {
-      if (computerBinding) { computers.detach(computerBinding); delete state.data.sessionSettings[id]; }
-      if (worktree) {
+      if (computerBinding) computers.detach(computerBinding);
+      if (worktree || computerBinding) {
         runners.get(id)?.close();
         delete state.data.sessionSettings[id];
         state.save();
@@ -2367,6 +2371,7 @@ if (fs.existsSync(WEB_DIST)) {
       reply.header('cache-control', filePath.includes(`${path.sep}assets${path.sep}`) ? 'public, max-age=31536000, immutable' : 'no-cache');
     },
   });
+  registerDesktopDownloads(app, path.join(WEB_DIST, 'downloads'));
   app.get('/', (req, reply) => reply.header('cache-control', 'no-cache').sendFile('index.html'));
 }
 
@@ -2399,10 +2404,10 @@ function shutdown() {
   computers.stop();
   stopCodexInstall();
   stopGeminiInstall();
+  stopGeminiLogin();
   stopGitHubLogin();
   const browsersClosed = [loginBrowser.stop(), workBrowser.stop(), agentBrowser.stop()];
   codexTitles.stop();
-  computers.stop();
   runners.closeAll();
   codexCatalog.stop();
   codexAccount.stop();

@@ -195,7 +195,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
         goal: engine === 'codex' && newGoal ? { objective: newGoal.objective } : undefined,
         text,
         uuid: msgUuid,
-        images,
+        images: images ?? [],
         files,
       });
       handoff.pending = { sessionId: r.id, uuid: msgUuid, text, ...preview };

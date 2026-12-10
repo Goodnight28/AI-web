@@ -1035,9 +1035,9 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
           <button className={`foot-link${route.name === 'files' ? ' on' : ''}`} onClick={() => navigate('/files')}>
             <IconFolder size={15} /> Файлы
           </button>
-          <button className={`foot-link${route.name === 'settings' ? ' on' : ''}`} onClick={() => navigate('/settings')}>
+          {!desktopMode().unified && <button className={`foot-link${route.name === 'settings' ? ' on' : ''}`} onClick={() => navigate('/settings')}>
             <IconSettings size={15} /> Настройки
-          </button>
+          </button>}
         </div>
       </div>
       {moveOpen && (
@@ -1046,3 +1046,4 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
     </aside>
   );
 }
+import { desktopMode } from '../lib/desktop';

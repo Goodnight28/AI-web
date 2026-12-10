@@ -1,10 +1,12 @@
 import { memo, useContext } from 'react';
+import { displayItemKey } from '../lib/chatDisplay';
 import { ENGINE_NAMES, modelLabel, plural } from '../lib/format';
 import { EngineContext } from '../lib/engine';
 
 import type { ClientItem, ToolResult } from '../lib/types';
 import { IconChevron, IconSparkle } from './icons';
 import { MessageRow } from './MessageRow';
+import { toolSummary } from './ToolCard';
 export { buildRows } from '../lib/chatRows';
 
 const CATEGORIES: { match: (name: string) => boolean; forms: [string, string, string] }[] = [
@@ -17,7 +19,20 @@ const CATEGORIES: { match: (name: string) => boolean; forms: [string, string, st
   { match: () => true, forms: ['действие', 'действия', 'действий'] },
 ];
 
-function summarize(items: ClientItem[], results: Map<string, ToolResult>) {
+function isGroupLive(items: ClientItem[], results: Map<string, ToolResult>, running: boolean): boolean {
+  if (!running) return false;
+  for (const it of items) {
+    if (it.streaming) return true;
+    for (const b of it.blocks || []) {
+      if (b.type === 'tool_use' && b.status !== 'completed' && b.status !== 'failed' && (!b.id || !results.has(b.id))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function summarize(items: ClientItem[], results: Map<string, ToolResult>, live: boolean) {
   let thinking = false;
   let errors = 0;
   const counts = new Array(CATEGORIES.length).fill(0);
@@ -27,13 +42,45 @@ function summarize(items: ClientItem[], results: Map<string, ToolResult>) {
       else if (b.type === 'tool_use' && b.name) {
         counts[CATEGORIES.findIndex((c) => c.match(b.name!))]++;
         const r = b.id ? results.get(b.id) : undefined;
-        if (r?.isError) errors++;
+        if (r?.isError || (!r && b.status === 'failed')) errors++;
       }
     }
   }
   const parts = CATEGORIES.map((c, k) => (counts[k] ? plural(counts[k], ...c.forms) : '')).filter(Boolean);
-  if (thinking) parts.unshift(parts.length ? 'Размышления' : 'Размышлял');
+  if (thinking) parts.unshift(parts.length ? 'Размышления' : live ? 'Размышляет' : 'Размышлял');
   return { text: parts.join(' · '), errors };
+}
+
+function lastNonEmptyLine(text: string): string {
+  const lines = text.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const cleaned = lines[i]
+      .replace(/^[\s>#*-]+/, '')
+      .replace(/\*\*|__|`/g, '')
+      .trim();
+    if (cleaned) return cleaned;
+  }
+  return '';
+}
+
+function livePreview(items: ClientItem[], results: Map<string, ToolResult>, cwd?: string | null): string {
+  for (let i = items.length - 1; i >= 0; i--) {
+    const it = items[i];
+    const blocks = it.blocks || [];
+    for (let k = blocks.length - 1; k >= 0; k--) {
+      const b = blocks[k];
+      if (b.type === 'tool_use' && b.status !== 'completed' && b.status !== 'failed' && (!b.id || !results.has(b.id))) {
+        const s = toolSummary(b.name || '', b.input, cwd);
+        if (s.detail) return `${s.label}: ${s.detail}`;
+        const out = b.liveOutput ? lastNonEmptyLine(b.liveOutput) : '';
+        return out ? `${s.label}: ${out}` : s.label;
+      }
+      if (it.streaming && b.type === 'thinking' && b.text?.trim()) {
+        return lastNonEmptyLine(b.text);
+      }
+    }
+  }
+  return '';
 }
 
 interface Props {
@@ -50,10 +97,12 @@ interface Props {
 
 function ActivityGroupImpl({ items, showHead, open, onToggle, sessionId, cwd, results, resultsVersion, running }: Props) {
   const engine = useContext(EngineContext);
-  const { text, errors } = summarize(items, results);
+  const live = isGroupLive(items, results, running);
+  const { text, errors } = summarize(items, results, live);
+  const current = live && !open ? livePreview(items, results, cwd) : '';
   const modelItem = items.find((i) => i.model);
   return (
-    <div className={`row row-assistant activity${showHead ? ' first' : ''}${open ? ' open' : ''}`}>
+    <div className={`row row-assistant activity${showHead ? ' first' : ''}${open ? ' open' : ''}${live ? ' live' : ''}`}>
       {showHead && (
         <div className="assistant-head">
           <span className="avatar"><IconSparkle size={12} /></span>
@@ -63,14 +112,16 @@ function ActivityGroupImpl({ items, showHead, open, onToggle, sessionId, cwd, re
       )}
       <button className="activity-head" onClick={onToggle} aria-expanded={open}>
         <IconChevron size={12} className="chev" />
+        {live && <span className="spinner small" />}
         <span className="activity-text ellipsis">{text}</span>
+        {current && <span className="activity-current ellipsis">{current}</span>}
         {errors > 0 && <span className="activity-errors">{plural(errors, 'ошибка', 'ошибки', 'ошибок')}</span>}
       </button>
       {open && (
         <div className="activity-body">
           {items.map((it) => (
             <MessageRow
-              key={`${it.uuid}:${it.seq}`}
+              key={displayItemKey(it)}
               item={it}
               prevKind="assistant"
               sessionId={sessionId}

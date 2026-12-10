@@ -1,4 +1,5 @@
-import { forwardRef, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, forwardRef, lazy, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 import { api, ApiError } from '../lib/api';
 import { encodeAttachments } from '../lib/attachments';
@@ -7,11 +8,13 @@ import { patchSession, rememberCodexSettings, toLocalTime, toServerTime, useStor
 import { navigate } from '../lib/router';
 import { handoff, toast } from '../lib/toast';
 import { copyWithToast } from '../lib/markdown';
-import { displayItems, isPersisted, persistedBlockIndices, retainStream, visibleRunnerError } from '../lib/chatDisplay';
+import { displayItems, isPersisted, parsePartialToolInput, persistedBlockIndices, retainStream, visibleRunnerError } from '../lib/chatDisplay';
 import { buildRows, firstRowIndex, type ChatRow } from '../lib/chatRows';
 import { EngineContext, effortLevelsFor } from '../lib/engine';
 import { chatEngine, ENGINE_NAMES, engineData, uuid as makeUuid } from '../lib/format';
 import { useFileLinks } from '../lib/files';
+import { composeQuotedMessage, useDraftQuotes } from '../lib/quotes';
+import { useChatFilePreview } from '../lib/useFilePreview';
 import type {
   ChatFile,
   ClientItem,
@@ -24,26 +27,34 @@ import type {
   ToolResult,
   WindowResult,
 } from '../lib/types';
-import { MessageRow } from './MessageRow';
+import { MessageRow, UserMessageText } from './MessageRow';
 import { CapacityBanner } from './CapacityBanner';
 import { ActivityGroup } from './ActivityGroup';
 import { SubagentsPanel } from './SubagentsPanel';
 import { toolSummary } from './ToolCard';
 import { Composer, LOCAL_COMMANDS } from './Composer';
-import { ChatFiles } from './ChatFiles';
-import { QueuePanel } from './QueuePanel';
-import { PermissionCard } from './PermissionCard';
 import { ComputerPermissions } from './ComputerPermissions';
 import { ComputerFilePreview } from './ComputerFilePreview';
 import { ChatComputers } from './ChatComputers';
+import { ChatFiles } from './ChatFiles';
+import { QueuePanel } from './QueuePanel';
+import { PermissionCard } from './PermissionCard';
 import { ChatHeader } from './ChatHeader';
 import { ContextMeter, ModelEffortPicker, ModePicker } from './ChatControls';
 import { useMacModels } from '../lib/mac';
 import { GoalStrip, useGoal } from './GoalControl';
-import { IconDown, IconTerminal } from './icons';
+import { SelectionQuoteBar, SelectionQuotePopover, useSelectionQuote } from './SelectionQuote';
+import { IconChevron, IconDown, IconTerminal } from './icons';
 
 const BASE = 10_000_000;
 const PAGE = 80;
+
+const FilePreviewPanel = lazy(() =>
+  import('./FilePreviewPanel').catch((err) => {
+    location.reload();
+    throw err;
+  }),
+);
 
 interface ChatData {
   items: ClientItem[];
@@ -100,8 +111,11 @@ interface FooterCtx {
   missing: boolean;
   empty: boolean;
   hasOlder: boolean;
-  /** what Claude is doing right now, for the status line */
+  /** what the agent is doing right now, for the status line */
   activity: string;
+  /** toggle the active turn's collapsible thought/activity group directly from the status line */
+  activeGroupOpen?: boolean;
+  onToggleActiveGroup?: () => void;
   /** the history already ends with this failed turn's own error row (Codex: `<turnId>:end`) */
   turnErrorShown: boolean;
   turnErrorItem?: ClientItem;
@@ -148,7 +162,7 @@ const Footer = memo(function Footer({ context }: { context?: FooterCtx }) {
               </div>
             )}
             <ChatFiles files={p.files} sessionId={c.sessionId} />
-            {p.text && <div className="user-text">{p.text}</div>}
+            {p.text && <UserMessageText text={p.text} />}
             <div className="row-time">
               {p.imageCount ? `${p.imageCount} изобр. · ` : ''}
               {p.acked ? 'отправлено' : 'отправляется…'}
@@ -162,7 +176,18 @@ const Footer = memo(function Footer({ context }: { context?: FooterCtx }) {
         <div className="status-line">
           {r.status === 'requires_action' && !r.compacting ? <span className="dot dot-warn" /> : <span className="spinner" />}
           {r.capacityRetry ? <CapacityRetryStatus retry={r.capacityRetry} /> : <>
-            <span className="status-text ellipsis">{c.activity}</span>
+            {c.onToggleActiveGroup ? (
+              <button
+                className={`status-toggle${c.activeGroupOpen ? ' open' : ''}`}
+                onClick={c.onToggleActiveGroup}
+                aria-expanded={Boolean(c.activeGroupOpen)}
+              >
+                <span className="status-text ellipsis">{c.activity}</span>
+                <IconChevron size={11} className="chev" />
+              </button>
+            ) : (
+              <span className="status-text ellipsis">{c.activity}</span>
+            )}
             {busy && r.busySince && <Elapsed since={toLocalTime(r.busySince)} />}
           </>}
         </div>
@@ -489,7 +514,9 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         return;
       }
       if (!fresh.length && w.total <= cur.total) return;
-      commit({ ...cur, items: fresh.length ? cur.items.concat(fresh) : cur.items, total: Math.max(w.total, end + fresh.length), loaded: true, missing: false });
+      const nextItems = fresh.length ? cur.items.concat(fresh) : cur.items;
+      commit({ ...cur, items: nextItems, total: Math.max(w.total, end + fresh.length), loaded: true, missing: false });
+      setStream((previous) => (previous?.ended ? retainStream(previous, null, nextItems) : previous));
       dropPendingFor(fresh);
     },
     [addResults, commit, dropPendingFor, loadTail], // eslint-disable-line react-hooks/exhaustive-deps
@@ -760,7 +787,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
 
   // Prompt cache: alive for its TTL after the last API call (counted from the call's first entry).
   const cache = useMemo((): { ttl?: number; expiresAt?: number } => {
-    if (engine === 'codex') return {};
+    if (engine !== 'claude') return {};
     let lastCall: number | undefined;
     for (let k = data.items.length - 1; k >= 0 && k >= data.items.length - 300; k--) {
       const it = data.items[k];
@@ -792,7 +819,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
       }
     }
     return { tokens: session?.contextTokens, estimate: Boolean(session?.contextEstimate) };
-  }, [data.items, session?.contextTokens, session?.contextEstimate, session?.baseTokens]);
+  }, [data.items, engine, runner?.context?.used, session?.contextTokens, session?.contextEstimate, session?.baseTokens]);
 
   async function updateSettings(patch: SessionSettings) {
     const prev = settings;
@@ -897,19 +924,26 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     }
   }
 
-  async function send(text: string, attachments: File[], queue = false): Promise<boolean> {
-    if (text.startsWith('/') && !attachments.length) {
-      const handled = await handleLocal(text);
+  const draftKey = `draft:${id}`;
+  const { quotes, add: addQuote, updateComment: updateQuoteComment, remove: removeQuote, clear: clearQuotes } = useDraftQuotes(draftKey);
+  const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const quoteInputRefs = useRef(new Map<string, HTMLTextAreaElement>());
+
+  async function send(text: string, attachments: File[], queue = false, includeQuotes = true): Promise<boolean> {
+    const attachedQuotes = includeQuotes ? quotes : [];
+    const composed = attachedQuotes.length ? composeQuotedMessage(attachedQuotes, text) : text;
+    if (!attachedQuotes.length && composed.startsWith('/') && !attachments.length) {
+      const handled = await handleLocal(composed);
       if (handled !== null) return handled;
     }
     const msgUuid = makeUuid();
     try {
       const { images, files, preview } = await encodeAttachments(attachments);
       // The queue panel gets waiting messages from the runner state.
-      if (!queue) setPending((p) => [...p, { uuid: msgUuid, text, ...preview, at: toServerTime(Date.now()) }]);
+      if (!queue) setPending((p) => [...p, { uuid: msgUuid, text: composed, ...preview, at: toServerTime(Date.now()) }]);
       stick.current = true;
       const r = await api.post<{ id: string; forked?: boolean }>(`/api/sessions/${id}/send`, {
-        text,
+        text: composed,
         uuid: msgUuid,
         queue: queue || undefined,
         images,
@@ -917,8 +951,9 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         fork: session?.live ? true : undefined,
       });
       setPending((p) => p.map((x) => (x.uuid === msgUuid ? { ...x, acked: true } : x)));
+      if (attachedQuotes.length) clearQuotes();
       if (r.forked) {
-        handoff.pending = { sessionId: r.id, uuid: msgUuid, text, ...preview };
+        handoff.pending = { sessionId: r.id, uuid: msgUuid, text: composed, ...preview };
         toast('Создана копия чата — оригинал открыт в терминале', 'info', 5000);
         navigate(`/s/${r.id}`);
       }
@@ -941,6 +976,33 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
 
   const [body, setBody] = useState<HTMLDivElement | null>(null);
   useFileLinks(body, cwd);
+  const selectionQuote = useSelectionQuote(body, id, Boolean(engine === 'codex' && goal.draft));
+  const preview = useChatFilePreview(id);
+
+  function applySelectionQuote() {
+    const selected = selectionQuote.active?.text;
+    selectionQuote.dismiss(true);
+    if (!selected) return;
+    let res: ReturnType<typeof addQuote> = { status: 'empty' };
+    // Flush synchronously so the new quote's comment input exists in the DOM within the click gesture (iOS Safari keyboard).
+    flushSync(() => {
+      res = addQuote(selected);
+    });
+    if (res.status === 'limit') {
+      toast('К сообщению можно добавить до 8 цитат', 'error');
+      return;
+    }
+    if (res.status === 'duplicate') {
+      toast('Этот фрагмент уже добавлен в цитаты', 'info', 2000);
+    }
+    const target = (res.quote ? quoteInputRefs.current.get(res.quote.id) : undefined) ?? composerInputRef.current;
+    if (target) {
+      target.scrollIntoView({ block: 'nearest' });
+      target.focus();
+      const end = target.value.length;
+      target.setSelectionRange(end, end);
+    }
+  }
   const lastItem = visibleItems[visibleItems.length - 1];
 
   // The single "working" indicator: what is happening right now.
@@ -948,12 +1010,20 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     if (!runner) return '';
     if (runner.compacting) return 'Сжимаю контекст';
     if (runner.status === 'requires_action') return 'Ждёт вашего решения';
-    const sb = stream?.blocks.filter((b) => !persistedBlocks.has(b.i)).at(-1);
+    const liveBlocks = stream?.blocks.filter((b) => !persistedBlocks.has(b.i)) ?? [];
+    const sb = [...liveBlocks].reverse().find((b) => b.status !== 'completed' && b.status !== 'failed') ?? liveBlocks.at(-1);
     if (sb?.type === 'thinking') return 'Размышляет';
     if (sb?.type === 'text') return 'Пишет ответ';
     if (sb?.type === 'image') return 'Создаёт изображение';
     if (sb?.type === 'tool_use' && /image_?gen/i.test(sb.name || '')) return sb.text?.trim().split('\n').at(-1) || 'Создаёт изображение';
-    if (sb?.type === 'tool_use' || sb?.type === 'server_tool_use') return `Готовит ${sb.name || 'вызов'}`;
+    if ((sb?.type === 'tool_use' || sb?.type === 'server_tool_use') && sb.status !== 'completed' && sb.status !== 'failed') {
+      const input = sb.input !== undefined ? sb.input : (sb.inputJson ? parsePartialToolInput(sb.text) : undefined);
+      if (input !== undefined) {
+        const s = toolSummary(sb.name || '', input, cwd);
+        return s.detail ? `${s.label}: ${s.detail}` : s.label;
+      }
+      return sb.inputJson ? `Готовит ${sb.name || 'вызов'}` : sb.name || 'Выполняет действие';
+    }
     // A call that went out and has no result yet.
     for (let k = data.items.length - 1; k >= 0 && k >= data.items.length - 20; k--) {
       const it = data.items[k];
@@ -968,6 +1038,21 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     return `${ENGINE_NAMES[engine]} работает`;
   }, [runner, stream, persistedBlocks, data.items, resultsVersion, cwd, engine]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const activeGroupKey = useMemo(() => {
+    if (!running) return undefined;
+    for (let k = rows.length - 1; k >= 0; k--) {
+      const row = rows[k];
+      if (row.kind === 'item' && (row.item.kind === 'user' || row.item.kind === 'queued')) break;
+      if (row.kind === 'group') return row.key;
+    }
+    return undefined;
+  }, [rows, running]);
+  const activeGroupOpen = activeGroupKey ? openGroups.has(activeGroupKey) : false;
+  const onToggleActiveGroup = useMemo(
+    () => (activeGroupKey ? () => toggleGroup(activeGroupKey) : undefined),
+    [activeGroupKey, toggleGroup],
+  );
+
   const turnErrorShown = Boolean(lastItem && lastItem.kind === 'system' && lastItem.level === 'error' && lastItem.uuid.endsWith(':end'));
   const footerCtx: FooterCtx = useMemo(
     () => ({
@@ -980,12 +1065,14 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
       empty: data.loaded && data.total === 0,
       hasOlder: data.start > 0,
       activity,
+      activeGroupOpen,
+      onToggleActiveGroup,
       turnErrorShown,
       turnErrorItem: turnErrorShown ? lastItem : undefined,
       engineName: ENGINE_NAMES[engine],
       engine,
     }),
-    [positionInitialChat, id, session?.cwd, runner, shownPending, data.missing, data.loaded, data.total, data.start, activity, turnErrorShown, lastItem, engine],
+    [positionInitialChat, id, session?.cwd, runner, shownPending, data.missing, data.loaded, data.total, data.start, activity, activeGroupOpen, onToggleActiveGroup, turnErrorShown, lastItem, engine],
   );
 
   if (loadError && !data.items.length && !shownPending.length) {
@@ -1004,8 +1091,8 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   }
 
   return (
-    <div className="chat-layout">
-    <ComputerFilePreview sessionId={id} />
+    <div className={`chat-layout${preview.active ? ' has-file-preview' : ''}`}>
+      <ComputerFilePreview sessionId={id} />
     <div className="chat">
       <ChatHeader id={id} onMenu={onMenu} session={session} onArchive={archive} onRename={rename} runner={runner} />
       <ChatComputers id={id} />
@@ -1059,6 +1146,12 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
           />
         ) : null}
         {!positioned && <div className="empty-chat chat-loading" role="status"><span className="spinner" /> Загрузка…</div>}
+        <SelectionQuotePopover
+          active={selectionQuote.active}
+          popoverRef={selectionQuote.popoverRef}
+          onBeginAction={selectionQuote.beginAction}
+          onApply={applySelectionQuote}
+        />
         {positioned && !atBottom && (
           <button
             className="to-bottom"
@@ -1078,12 +1171,17 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
       </div>
       </EngineContext.Provider>
       <Composer
-        draftKey={`draft:${id}`}
+        draftKey={draftKey}
         mac={mac}
         onSend={send}
         onStop={running ? interrupt : undefined}
         running={running}
         goal={engine === 'codex' ? goal : undefined}
+        quotes={quotes}
+        onChangeQuoteComment={updateQuoteComment}
+        onRemoveQuote={removeQuote}
+        inputRef={composerInputRef}
+        quoteInputRefs={quoteInputRefs}
         commands={commands ?? []}
         onNeedCommands={loadCommands}
         controls={
@@ -1115,15 +1213,21 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
             cacheTtl={cache.ttl}
             running={running}
             engine={engine}
-            window={engine === 'codex' ? session?.contextWindow : undefined}
+            window={engine === 'gemini' ? runner?.context?.size ?? session?.contextWindow : session?.contextWindow}
             hasHistory={data.items.some(item => item.kind === 'user' || item.kind === 'assistant')}
             compacting={runner?.compacting}
-            onCompact={() => send('/compact', [])}
+            onCompact={() => send('/compact', [], false, false)}
           />
         }
         autoFocus
         notice={
           <>
+            <SelectionQuoteBar
+              active={selectionQuote.active}
+              onBeginAction={selectionQuote.beginAction}
+              onApply={applySelectionQuote}
+              onDismiss={() => selectionQuote.dismiss(true)}
+            />
             {engine === 'codex' && <GoalStrip control={goal} />}
             <QueuePanel
               items={runner?.queued || []}
@@ -1146,7 +1250,26 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         }
       />
     </div>
-    <SubagentsPanel key={id} parentId={id} engine={engine} />
+    {preview.active && (
+      <Suspense
+        fallback={
+          <aside className="file-preview-panel" aria-label="Загрузка предпросмотра">
+            <div className="file-preview-state" role="status"><span className="spinner" /> Загрузка…</div>
+          </aside>
+        }
+      >
+        <FilePreviewPanel
+          tabs={preview.tabs}
+          active={preview.active}
+          cwd={cwd}
+          onSelect={preview.select}
+          onCloseTab={preview.closeTab}
+          onClose={preview.close}
+          onOpenPath={preview.open}
+        />
+      </Suspense>
+    )}
+    <SubagentsPanel key={id} parentId={id} engine={engine} cwd={cwd} />
     </div>
   );
 }
@@ -1156,15 +1279,46 @@ function OlderHeader({ context }: { context?: FooterCtx }) {
   return context?.hasOlder ? <div className="older-loading"><span className="spinner" /> Загружаю более ранние сообщения…</div> : null;
 }
 
+const MAX_LIVE_TOOL_OUTPUT = 64_000;
+
 function applyStream(prev: StreamSnapshot | null, events: any[]): StreamSnapshot | null {
   let s = prev ? { ...prev, blocks: prev.blocks.slice() } : null;
   for (const e of events) {
     if (e.k === 'start') s = { msgId: e.msgId, model: e.model, effort: e.effort, blocks: [] };
     else if (!s) continue;
-    else if (e.k === 'block') s.blocks.push({ i: e.i, itemId: e.itemId, type: e.type, name: e.name, text: '' });
-    else if (e.k === 'd') {
+    else if (e.k === 'block') {
+      s.blocks.push({
+        i: e.i,
+        itemId: e.itemId,
+        type: e.type,
+        name: e.name,
+        text: '',
+        ...(e.input !== undefined ? { input: e.input } : {}),
+        ...(e.inputJson ? { inputJson: true } : {}),
+        ...(e.status ? { status: e.status } : {}),
+      });
+    } else if (e.k === 'd') {
       const idx = s.blocks.findIndex((b) => b.i === e.i);
-      if (idx >= 0) s.blocks[idx] = { ...s.blocks[idx], text: s.blocks[idx].text + e.t };
+      if (idx >= 0) {
+        const blk = s.blocks[idx];
+        let text = blk.text + e.t;
+        if (blk.type === 'tool_use' && !blk.inputJson && text.length > MAX_LIVE_TOOL_OUTPUT) {
+          text = text.slice(-MAX_LIVE_TOOL_OUTPUT);
+        }
+        s.blocks[idx] = { ...blk, text };
+      }
+    } else if (e.k === 'patch') {
+      const idx = s.blocks.findIndex((b) => b.i === e.i);
+      if (idx >= 0) {
+        const blk = s.blocks[idx];
+        s.blocks[idx] = {
+          ...blk,
+          ...(e.name !== undefined ? { name: e.name } : {}),
+          ...(e.input !== undefined ? { input: e.input } : {}),
+          ...(e.status !== undefined ? { status: e.status } : {}),
+          ...(e.text !== undefined ? { text: e.text } : {}),
+        };
+      }
     }
   }
   return s;

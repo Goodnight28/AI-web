@@ -7,6 +7,7 @@ pub const METHODS: &[&str] = &[
     "desktop-control",
     "desktop-permission",
     "workspace",
+    "settings-page",
     "site",
     "vps-install",
     "vps-pick-key",
@@ -49,6 +50,23 @@ pub fn site(value: &str) -> Result<Url, String> {
 pub fn login_link(url: &Url, site: &str) -> bool {
     same_site(url, site) && url.path() == "/desktop-login/start"
 }
+pub fn settings_link(url: &Url) -> Option<&str> {
+    if url.scheme() != "aiweb"
+        || url.host_str() != Some("settings")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.port().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    match url.path() {
+        "/app" => Some("app"),
+        "/accounts" => Some("accounts"),
+        _ => None,
+    }
+}
 pub fn download_allowed(url: &Url, site: &str) -> bool {
     same_site(url, site)
         || (url.scheme() == "blob"
@@ -71,6 +89,22 @@ mod tests {
         assert!(shell_url(
             &Url::parse("tauri://localhost/index.html").unwrap()
         ));
+    }
+    #[test]
+    fn settings_links_only_select_fixed_pages() {
+        assert_eq!(
+            settings_link(&Url::parse("aiweb://settings/accounts").unwrap()),
+            Some("accounts")
+        );
+        for value in [
+            "aiweb://user@settings/app",
+            "aiweb://settings/app?run=x",
+            "aiweb://settings/app#x",
+            "aiweb://settings/command",
+            "https://settings/accounts",
+        ] {
+            assert_eq!(settings_link(&Url::parse(value).unwrap()), None);
+        }
     }
     #[test]
     fn origin_policy() {

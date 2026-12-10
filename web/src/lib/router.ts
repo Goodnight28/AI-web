@@ -1,9 +1,11 @@
 import { useSyncExternalStore } from 'react';
+import type { Engine } from './types';
+import { openDesktopSettings } from './desktop';
 
 export type Route =
   | { name: 'home' }
   | { name: 'new' }
-  | { name: 'session'; id: string; tab?: 'changes' | 'browser'; message?: string; engine?: 'claude' | 'codex' }
+  | { name: 'session'; id: string; tab?: 'changes' | 'browser'; message?: string; engine?: Engine }
   | { name: 'terminal'; id: string }
   | { name: 'files'; path: string | null; line?: number }
   | { name: 'schedules' }
@@ -22,7 +24,7 @@ function parse(path: string, search = ''): Route {
     return {
       name: 'session', id: m[1],
       ...(message && message.length <= 512 ? { message } : {}),
-      ...(engine === 'claude' || engine === 'codex' ? { engine } : {}),
+      ...(engine === 'claude' || engine === 'codex' || engine === 'gemini' ? { engine } : {}),
     };
   }
   const chatTab = /^\/s\/([0-9a-f-]{36})\/(changes|browser)\/?$/.exec(path);
@@ -88,6 +90,7 @@ export function onSamePage(fn: () => void) {
 
 /** `state` rides in history.state: survives reloads and back/forward, stays out of the URL. */
 export function navigate(path: string, replace = false, state: unknown = null) {
+  if (openDesktopSettings(path)) return;
   if (path === here() && state === null) {
     samePageListeners.forEach((fn) => fn());
     return;

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import type { LoginProviderAdapter } from '../login-browser.ts';
+import { LoginBrowserError, type LoginProviderAdapter } from '../login-browser.ts';
 import { connectGemini, geminiEnvironment } from './transport.ts';
 
 // agy opens the authorization URL with the system browser and listens for
@@ -23,10 +23,11 @@ async function openBrowser(dir: string, open: (url: string) => Promise<void>, si
   return open(url);
 }
 
-export function geminiLoginAdapter(binary: () => string, onSuccess: () => void): LoginProviderAdapter {
+export function geminiLoginAdapter(binary: () => string, onSuccess: () => void, manualLoginInProgress = () => false): LoginProviderAdapter {
   return {
     async begin(open, signal, display) {
       signal.throwIfAborted();
+      if (manualLoginInProgress()) throw new LoginBrowserError(409, 'Сначала завершите вход Gemini по коду.');
       if (!display) throw new Error('Для входа Gemini нужен дисплей Chromium');
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gemini-login-'));
       const controller = new AbortController();

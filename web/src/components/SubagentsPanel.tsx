@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../lib/api';
 import { EngineContext } from '../lib/engine';
+import { useFileLinks } from '../lib/files';
 import { modelLabel } from '../lib/format';
 import { mergeSubagentWindow, subagentWindowQuery } from '../lib/subagents';
 import type { Engine, SubagentInfo, WindowResult } from '../lib/types';
@@ -10,7 +11,7 @@ import { IconBot, IconX } from './icons';
 const LABEL: Record<SubagentInfo['status'], string> = { running: 'Работает', waiting: 'Ожидает', completed: 'Готов', stopped: 'Остановлен', failed: 'Ошибка', unknown: 'Статус неизвестен' };
 const active = (a: SubagentInfo) => a.status === 'running' || a.status === 'waiting';
 
-function SubagentChat({ parentId, agent, agentId, engine, onClose }: { parentId: string; agent?: SubagentInfo; agentId: string; engine: Engine; onClose(): void }) {
+function SubagentChat({ parentId, agent, agentId, engine, cwd, onClose }: { parentId: string; agent?: SubagentInfo; agentId: string; engine: Engine; cwd?: string | null; onClose(): void }) {
   const base = `/api/sessions/${parentId}/subagents/${encodeURIComponent(agentId)}`;
   const [data, setData] = useState<WindowResult | null>(null);
   const dataRef = useRef<WindowResult | null>(null);
@@ -18,7 +19,9 @@ function SubagentChat({ parentId, agent, agentId, engine, onClose }: { parentId:
   const [error, setError] = useState('');
   const [older, setOlder] = useState(false);
   const retry = useRef<() => void>(() => {});
-  const scroll = useRef<HTMLDivElement>(null);
+  const scroll = useRef<HTMLDivElement | null>(null);
+  const [scrollEl, setScrollEl] = useState<HTMLDivElement | null>(null);
+  useFileLinks(scrollEl, cwd);
   const sticky = useRef(true);
   const restore = useRef<{ height: number; top: number } | null>(null);
 
@@ -80,19 +83,26 @@ function SubagentChat({ parentId, agent, agentId, engine, onClose }: { parentId:
       </div>
       {agent?.task && <div className="subagent-chat-task">{agent.task}</div>}
       {error && <div className="subagent-error" role="alert">{error} <button className="link-btn" onClick={() => retry.current()}>Повторить</button></div>}
-      <div className="subagent-messages" ref={scroll} onScroll={() => { const el = scroll.current; if (el) sticky.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}>
+      <div
+        className="subagent-messages"
+        ref={(node) => {
+          scroll.current = node;
+          setScrollEl(node);
+        }}
+        onScroll={() => { const el = scroll.current; if (el) sticky.current = el.scrollHeight - el.scrollTop - el.clientHeight < 80; }}
+      >
         {data?.start ? <button className="link-btn subagent-older" disabled={older} onClick={() => void loadOlder()}>{older ? 'Загрузка…' : 'Показать раньше'}</button> : null}
         {!data && !error && <div className="subagent-empty"><span className="spinner" /> Загрузка чата…</div>}
         {data && !data.items.length && <div className="subagent-empty">Сообщений пока нет</div>}
         <EngineContext.Provider value={engine}>
-          {data?.items.map((item, i) => <MessageRow key={item.uuid} item={item} prevKind={data.items[i - 1]?.kind} sessionId={parentId} cwd={null} results={results} resultsVersion={version} running={running} apiBase={base} />)}
+          {data?.items.map((item, i) => <MessageRow key={item.uuid} item={item} prevKind={data.items[i - 1]?.kind} sessionId={parentId} cwd={cwd ?? null} results={results} resultsVersion={version} running={running} apiBase={base} />)}
         </EngineContext.Provider>
       </div>
     </section>
   );
 }
 
-export function SubagentsPanel({ parentId, engine }: { parentId: string; engine: Engine }) {
+export function SubagentsPanel({ parentId, engine, cwd }: { parentId: string; engine: Engine; cwd?: string | null }) {
   const [desktop, setDesktop] = useState(() => window.matchMedia('(min-width: 861px)').matches);
   const [agents, setAgents] = useState<SubagentInfo[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
@@ -131,7 +141,7 @@ export function SubagentsPanel({ parentId, engine }: { parentId: string; engine:
           {a.model && <span className="subagent-model">{modelLabel(a.model)}</span>}
         </button>)}
       </div>
-      {selected && <SubagentChat key={`${parentId}:${selected}`} parentId={parentId} agentId={selected} agent={agents.find((a) => a.id === selected)} engine={engine} onClose={() => setSelected(null)} />}
+      {selected && <SubagentChat key={`${parentId}:${selected}`} parentId={parentId} agentId={selected} agent={agents.find((a) => a.id === selected)} engine={engine} cwd={cwd} onClose={() => setSelected(null)} />}
     </aside>
   );
 }

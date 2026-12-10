@@ -76,6 +76,53 @@ test('Gemini opens through the shared browser without a manual authorization lin
   } finally { await close(); }
 });
 
+test('explicit Claude manual login works without Chromium and exposes the link only to its owner until submission', async () => {
+  const url = 'https://claude.com/oauth/authorize?state=test';
+  const { app, codes, close } = await setup(5999, url, false);
+  const headers = { 'x-owner': 'owner' };
+  const other = { 'x-owner': 'other' };
+  try {
+    const login = await app.inject({ method: 'POST', url: '/api/login-browser', headers, payload: { provider: 'claude', manual: true } });
+    assert.equal(login.statusCode, 200);
+    const session = login.json();
+    assert.equal(session.manual, true);
+    assert.equal(session.authorizationUrl, undefined);
+    assert.deepEqual((await app.inject({ url: '/api/login-browser', headers })).json().session, session);
+    const base = '/api/login-browser/' + session.id;
+    const link = (owner = headers) => app.inject({ url: base + '/authorization-url', headers: owner });
+    const submit = (code: string, owner = headers) => app.inject({ method: 'POST', url: base + '/code', headers: owner, payload: { code } });
+    assert.equal((await app.inject({ url: base + '/connection', headers })).statusCode, 409);
+    assert.equal((await link(other)).statusCode, 404);
+    assert.equal((await submit('secret', other)).statusCode, 404);
+    const redirect = await link();
+    assert.equal(redirect.statusCode, 302);
+    assert.equal(redirect.headers.location, url);
+    assert.equal(redirect.headers['cache-control'], 'no-store');
+    assert.equal(redirect.headers['referrer-policy'], 'no-referrer');
+    assert.equal((await submit('line\nbreak')).statusCode, 400);
+    assert.equal((await submit(' code#test ')).statusCode, 200);
+    assert.equal((await app.inject({ url: base, headers })).json().codeSubmitted, true);
+    assert.equal((await submit('duplicate')).statusCode, 409);
+    assert.equal((await link()).statusCode, 409);
+    assert.deepEqual(codes, ['code#test']);
+  } finally { await close(); }
+});
+
+test('manual Claude login never redirects outside approved hosts or after cancellation', async () => {
+  const { app, close } = await setup(5999, 'https://evil.test/');
+  const headers = { 'x-owner': 'owner' };
+  try {
+    const session = (await app.inject({ method: 'POST', url: '/api/login-browser', headers, payload: { provider: 'claude', manual: true } })).json();
+    const base = '/api/login-browser/' + session.id;
+    const link = () => app.inject({ url: base + '/authorization-url', headers });
+    const redirect = await link();
+    assert.equal(redirect.statusCode, 502);
+    assert.equal(redirect.headers.location, undefined);
+    await app.inject({ method: 'POST', url: base + '/cancel', headers });
+    assert.equal((await link()).statusCode, 409);
+  } finally { await close(); }
+});
+
 test('WebSocket rejects wrong Origin and foreign owner before tunneling', async () => {
   const { app, start, close } = await setup();
   try {

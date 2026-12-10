@@ -38,11 +38,13 @@ export interface BrowserLoginStatus extends BrowserSize {
   error?: string;
   requestId?: string;
   connectorId?: string;
+  manual?: boolean;
   codeSubmitted?: boolean;
   googleClientIdReady?: boolean;
 }
 interface Session {
   view: BrowserLoginStatus;
+  authorizationUrl?: string;
   owner: string;
   runtime?: BrowserRuntime;
   startingAttempt?: Promise<LoginAttempt>;
@@ -70,8 +72,9 @@ export class LoginBrowser {
   };
   constructor(options: LoginBrowser['options']) { this.options = options; }
 
-  async start(provider: LoginProvider, owner: string, size: BrowserSize, requestId?: string, connectorId?: string): Promise<BrowserLoginStatus> {
+  async start(provider: LoginProvider, owner: string, size: BrowserSize, requestId?: string, connectorId?: string, manual = false): Promise<BrowserLoginStatus> {
     if (this.stopped) throw new LoginBrowserError(503, 'Сервис входа остановлен');
+    if (manual && provider !== 'claude') throw new LoginBrowserError(400, 'Этот способ входа доступен только для Claude.');
     if (provider !== 'connector') connectorId = undefined;
     const adapter = provider === 'connector' ? connectorId && this.options.connectorLogin?.(connectorId) : this.options.providers[provider];
     if (!adapter) throw new LoginBrowserError(503, 'Подключение недоступно.');
@@ -82,6 +85,7 @@ export class LoginBrowser {
     this.sessions.clear();
     const bounded = (n: number, min: number, max: number) => Math.max(min, Math.min(max, Number.isFinite(n) ? Math.round(n) : min));
     const view: BrowserLoginStatus = { id: randomUUID(), provider, state: 'starting', width: bounded(size.width, 360, 1440), height: bounded(size.height, 480, 1200), ...(requestId ? { requestId } : {}), ...(connectorId ? { connectorId } : {}) };
+    if (manual) view.manual = true;
     const timeoutMs = this.options.timeoutMs ?? 600_000;
     const expires = Date.now() + timeoutMs;
     const s: Session = { view, owner, controller: new AbortController(), timer: setInterval(() => {
@@ -91,19 +95,22 @@ export class LoginBrowser {
     s.timer.unref();
     this.sessions.set(view.id, s);
     try {
-      s.runtime = await this.options.createRuntime({
-        width: view.width, height: view.height, devicePixelRatio: size.devicePixelRatio,
-      });
-      if (!active(s)) { await s.runtime.close(); return { ...view }; }
-      s.runtime.onExit?.(() => { void this.finish(s, 'failed', 'Браузер закрылся. Попробуйте войти ещё раз.'); });
-      if (provider === 'claude' && !s.runtime.readClipboard) {
-        await this.finish(s, 'failed', 'На VPS недоступен буфер обмена Chromium. Обновите установку браузера.');
-        return { ...view };
+      if (!manual) {
+        s.runtime = await this.options.createRuntime({
+          width: view.width, height: view.height, devicePixelRatio: size.devicePixelRatio,
+        });
+        if (!active(s)) { await s.runtime.close(); return { ...view }; }
+        s.runtime.onExit?.(() => { void this.finish(s, 'failed', 'Браузер закрылся. Попробуйте войти ещё раз.'); });
+        if (provider === 'claude' && !s.runtime.readClipboard) {
+          await this.finish(s, 'failed', 'На VPS недоступен буфер обмена Chromium. Обновите установку браузера.');
+          return { ...view };
+        }
       }
       s.startingAttempt = adapter.begin(async (url) => {
         s.controller.signal.throwIfAborted();
-        await s.runtime!.open(url, provider);
-      }, s.controller.signal, s.runtime.display);
+        if (manual) s.authorizationUrl = url;
+        else await s.runtime!.open(url, provider);
+      }, s.controller.signal, s.runtime?.display);
       s.attempt = await s.startingAttempt;
       // Attach rejection handler before any cancellation can settle the attempt.
       void s.attempt.done.then(
@@ -116,7 +123,8 @@ export class LoginBrowser {
       return { ...view };
     } catch (error) {
       if (view.state === 'canceled') return { ...view };
-      if (active(s)) await this.finish(s, 'failed', (provider.startsWith('google-') || provider === 'connector') && error instanceof LoginBrowserError ? error.message : 'Не удалось открыть браузер для входа. Попробуйте ещё раз.');
+      if (active(s)) await this.finish(s, 'failed', (provider === 'gemini' || provider.startsWith('google-') || provider === 'connector') && error instanceof LoginBrowserError ? error.message : 'Не удалось открыть браузер для входа. Попробуйте ещё раз.');
+      if (provider === 'gemini' && error instanceof LoginBrowserError) throw error;
       throw new LoginBrowserError(503, view.error || 'Не удалось открыть браузер для входа');
     }
   }
@@ -141,6 +149,24 @@ export class LoginBrowser {
     return { port: s.runtime.port, password: s.runtime.password };
   }
   async cancel(id: string, owner: string): Promise<void> { await this.finish(this.require(id, owner), 'canceled'); }
+  private manualSession(id: string, owner: string) {
+    const s = this.require(id, owner);
+    if (!s.view.manual || this.options.isAlive?.(owner) === false) throw new LoginBrowserError(404, 'Вход не найден');
+    if (s.view.state !== 'pending' || s.view.codeSubmitted || !s.authorizationUrl) throw new LoginBrowserError(409, 'Вход по коду сейчас недоступен.');
+    return s;
+  }
+  authorizationUrl(id: string, owner: string): string {
+    return this.manualSession(id, owner).authorizationUrl!;
+  }
+  submitCode(id: string, owner: string, raw: unknown): void {
+    const s = this.manualSession(id, owner);
+    if (!s.attempt?.submitCode) throw new LoginBrowserError(409, 'Ввод кода сейчас недоступен.');
+    const code = typeof raw === 'string' ? raw.trim() : '';
+    if (!/^[\x21-\x7e]{1,4096}$/.test(code)) throw new LoginBrowserError(400, 'Некорректный код.');
+    s.attempt.submitCode(code);
+    s.view.codeSubmitted = true;
+    s.authorizationUrl = undefined;
+  }
   async importGoogleClient(id: string, owner: string, field: ClientField): Promise<void> {
     const s = this.require(id, owner);
     const unavailable = () => new LoginBrowserError(409, 'Настройка Google сейчас недоступна.');
@@ -169,6 +195,7 @@ export class LoginBrowser {
   private async finish(s: Session, state: 'success' | 'failed' | 'canceled', error?: string): Promise<void> {
     if (!active(s)) { await s.closing; return; }
     s.view.state = state;
+    s.authorizationUrl = undefined;
     if (error) s.view.error = error;
     clearInterval(s.timer);
     if (state !== 'success') s.controller.abort();

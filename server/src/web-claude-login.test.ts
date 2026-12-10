@@ -7,7 +7,7 @@ import { pathToFileURL } from 'node:url';
 const playwright = process.env.CW_PLAYWRIGHT_MODULE;
 const executablePath = process.env.CW_BROWSER_EXECUTABLE;
 
-test('Claude stays in the VPS browser and submits only a request to use its clipboard', {
+test('Claude defaults to the VPS clipboard and uses local codes only in explicit manual sessions', {
   skip: !playwright || !executablePath,
 }, async (t) => {
   const web = path.resolve(import.meta.dirname, '../../web');
@@ -25,7 +25,7 @@ test('Claude stays in the VPS browser and submits only a request to use its clip
         import { LoginBrowser } from '/src/components/LoginBrowser.tsx';
         import '/src/styles.css';
         createRoot(document.querySelector('main')).render(React.createElement(LoginBrowser, {
-          provider: 'claude', onClose() {}, onSuccess() { document.title = 'Connected'; },
+          provider: 'claude', manual: location.hash === '#manual', onClose() {}, onSuccess() { document.title = 'Connected'; },
         }));
       ` : null,
     }],
@@ -90,6 +90,44 @@ test('Claude stays in the VPS browser and submits only a request to use its clip
       state = 'success';
       await page.waitForFunction(() => document.title === 'Connected');
       assert.deepEqual(unexpected, [], 'no external link or local code endpoint');
+    } finally { await page.close(); }
+  });
+
+  await t.test('manual mode submits a code without contacting the remote browser and restores the active mode', async () => {
+    const page = await browser.newPage({ viewport: { width: 375, height: 700 } });
+    page.setDefaultTimeout(10000);
+    const submissions: unknown[] = [];
+    const unexpected: string[] = [];
+    let active = false;
+    let success = false;
+    await page.route(origin, (route: any) => route.fulfill({
+      contentType: 'text/html', body: '<main></main><script type="module" src="/login-fixture.js"></script>',
+    }));
+    await page.route('**/api/**', (route: any) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      const session = { id: 'manual', provider: 'claude', manual: true, state: success ? 'success' : 'pending', codeSubmitted: submissions.length > 0 };
+      if (path === '/api/login-browser' && request.method() === 'GET') return route.fulfill({ json: { available: false, session: active ? session : undefined } });
+      if (path === '/api/login-browser' && request.postDataJSON().manual === true) active = true;
+      else if (path.endsWith('/code')) submissions.push(request.postDataJSON());
+      else if (path !== '/api/login-browser/manual' && !path.endsWith('/cancel')) unexpected.push(path);
+      return route.fulfill({ json: session });
+    });
+    try {
+      await page.goto(origin + '#manual');
+      const link = page.getByRole('link', { name: 'Открыть Claude в новой вкладке' });
+      assert.equal(await link.getAttribute('href'), '/api/login-browser/manual/authorization-url');
+      assert.equal(active, true);
+      await page.evaluate(() => history.replaceState(null, '', '/'));
+      await page.reload();
+      await page.getByLabel('Код из Claude').fill('fixture-code');
+      await page.getByRole('button', { name: 'Подтвердить' }).click();
+      await page.getByText('Проверяем подключение к Claude…').waitFor();
+      assert.deepEqual(submissions, [{ code: 'fixture-code' }]);
+      assert.equal(await page.locator('.login-browser-screen').count(), 0);
+      success = true;
+      await page.waitForFunction(() => document.title === 'Connected');
+      assert.deepEqual(unexpected, []);
     } finally { await page.close(); }
   });
 });

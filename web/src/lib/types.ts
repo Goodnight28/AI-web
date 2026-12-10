@@ -1,4 +1,5 @@
 import type { ComputerInfo, ComputerBindingView } from '../../../server/src/computer/protocol.ts';
+
 export interface UsageBucket {
   cost: number;
   input: number;
@@ -49,12 +50,6 @@ export interface ClientBlock {
   liveOutput?: string;
   /** Live execution status for an in-flight tool block. */
   status?: 'pending' | 'in_progress' | 'completed' | 'failed';
-}
-
-export interface ChatFile {
-  batch: string;
-  slot: string;
-  name: string;
 }
 
 export interface ChatFile {

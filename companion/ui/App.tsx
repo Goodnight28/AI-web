@@ -97,6 +97,7 @@ function App() {
     await run('connection', snapshot!.connectionWanted ? bridge.disconnect : bridge.connect);
   }
   const connected = snapshot.state === 'Подключён';
+  const inAccounts = snapshot.workspace === 'preferences' && snapshot.preferencesPage === 'accounts';
   const connecting = snapshot.state === 'Подключаемся…';
   const groups = groupMcps(draft.mcps);
   const externalMcps = groups.filter((group) => group.config.id !== DESKTOP_MCP_ID);
@@ -133,13 +134,15 @@ function App() {
       {snapshot.update.state==='downloading'&&<span className="desktop-device">Обновление · {snapshot.update.progress}%</span>}
       {snapshot.update.state==='ready'&&<Button className="primary" onClick={()=>safely(run('update',()=>bridge.update('install')))}>Перезапустить и обновить</Button>}
     </div>
+    {snapshot.workspace === 'preferences' && <nav className="preferences-nav" aria-label="Разделы настроек">{([['app', 'Приложение'], ['accounts', 'Аккаунты и доступ']] as const).map(([value, label]) => <Button key={value} className={snapshot.preferencesPage === value ? 'active' : 'quiet'} aria-current={snapshot.preferencesPage === value ? 'page' : undefined} onClick={() => safely(run('workspace', () => bridge.settingsPage(value)))}>{label}</Button>)}</nav>}
+    {inAccounts && <main className="chat-placeholder account-placeholder">{snapshot.accounts?.state !== 'ready' && <div className="chat-empty"><Icon name="lock" /><h1>{snapshot.accounts?.state === 'error' ? 'Не удалось открыть аккаунты' : snapshot.settings.webUrl ? 'Открываем аккаунты и доступ' : 'Укажите сайт AI-web'}</h1><p>{snapshot.accounts?.error || 'Аккаунты Claude, Codex и Gemini, компьютеры и активные устройства.'}</p>{snapshot.accounts?.state === 'error' && <Button onClick={() => safely(run('workspace', () => bridge.settingsPage('accounts')))}>Повторить</Button>}{!snapshot.settings.webUrl && <Button onClick={() => safely(run('workspace', () => bridge.settingsPage('app')))}>Настроить адрес</Button>}</div>}</main>}
     {snapshot.workspace==='chat'&&<main className="chat-placeholder">
       {snapshot.chat.browserLogin?<div className="chat-empty browser-login" aria-live="polite"><Icon name="lock" /><h1>{snapshot.chat.browserLogin.state==='error'?'Не удалось войти':snapshot.chat.browserLogin.state==='starting'?'Открываем браузер':'Завершите вход в браузере'}</h1>
         {snapshot.chat.browserLogin.state==='error'?<><p role="alert">{snapshot.chat.browserLogin.error}</p><Button className="primary" onClick={()=>safely(run('browser-login',()=>bridge.browserLogin('start')))}>Начать заново</Button></>:<><p>Войдите на сайте AI-web и подтвердите запрос с этим кодом.</p>{snapshot.chat.browserLogin.code&&<strong className="login-match-code" aria-label="Код подтверждения">{snapshot.chat.browserLogin.code}</strong>}<p>{snapshot.chat.browserLogin.name}<br />{snapshot.settings.webUrl}</p>{snapshot.chat.browserLogin.state==='waiting'&&<Button className="primary" onClick={()=>safely(run('browser-login',()=>bridge.browserLogin('open')))}>Открыть браузер ещё раз</Button>}</>}
         <Button className="quiet" onClick={()=>safely(run('browser-login',()=>bridge.browserLogin('cancel')))}>Отмена</Button>
       </div>:snapshot.chat.state==='setup'?<ServerSetup state={snapshot.vps} receive={receive} openSite={openSite} />:snapshot.chat.state==='loading'?<div className="chat-empty"><Icon name="chat" /><h1>Открываем чаты</h1><p>{snapshot.settings.webUrl}</p></div>:snapshot.chat.state==='error'?<div className="chat-empty"><Icon name="link" /><h1>Сайт AI-web недоступен</h1><p>{snapshot.chat.error}</p><Button className="primary" onClick={()=>safely(run('site',bridge.chatReload))}>Повторить</Button><Button className="quiet" onClick={()=>safely(run('workspace',()=>bridge.workspace('preferences')))}>Настроить адрес</Button></div>:null}
     </main>}
-    <div className="local-workspace" hidden={snapshot.workspace==='chat'}>
+    <div className="local-workspace" hidden={snapshot.workspace==='chat' || inAccounts}>
     <div className={'settings-layout'+(snapshot.workspace==='preferences'?' preferences-layout':'')}>
       <aside className="side-nav"><div className="app-brand"><Icon name="connect" />Этот Mac</div><p className="nav-caption">ЭТОТ КОМПЬЮТЕР</p>
         <nav className="nav-items" aria-label="Разделы">{nav.map((item) => <button key={item.id} type="button" className={section === item.id ? 'active' : ''} aria-current={section === item.id ? 'page' : undefined} onClick={() => setSection(item.id)}><Icon name={item.icon} />{item.name}{'count' in item && <span className="nav-badge" aria-hidden="true">{item.count}</span>}</button>)}</nav>

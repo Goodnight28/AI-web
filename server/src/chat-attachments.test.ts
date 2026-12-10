@@ -53,4 +53,5 @@ test('chat attachments reject invalid names, malformed data and excess files', (
   const large = { name: 'large.bin', data: Buffer.alloc(10 * 1024 * 1024 + 1).toString('base64') };
   assert.throws(() => parseChatUploads([large], null, true), { status: 413 });
   assert.deepEqual(parseChatUploads([large], null), [large]);
+  assert.throws(() => parseChatUploads([large, large], null), { status: 413 });
 });

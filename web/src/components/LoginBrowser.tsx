@@ -17,6 +17,7 @@ interface LoginStatus {
   state: 'starting' | 'pending' | 'success' | 'failed' | 'canceled';
   error?: string;
   requestId?: string;
+  manual?: boolean;
   codeSubmitted?: boolean;
   googleClientIdReady?: boolean;
 }
@@ -55,6 +56,7 @@ function ClaudeLoginForm({ session }: { session: LoginStatus | null }) {
   const [sending, setSending] = useState(false);
   const [submitted, setSubmitted] = useState(false);
   const [error, setError] = useState('');
+  const [code, setCode] = useState('');
   const checking = submitted || session?.codeSubmitted;
 
   async function submit() {
@@ -62,7 +64,10 @@ function ClaudeLoginForm({ session }: { session: LoginStatus | null }) {
     setSending(true);
     setError('');
     try {
-      await api.post(`/api/login-browser/${session.id}/clipboard-code`, {});
+      if (session.manual) {
+        await api.post(`/api/login-browser/${session.id}/code`, { code: code.trim() });
+        setCode('');
+      } else await api.post(`/api/login-browser/${session.id}/clipboard-code`, {});
       setSubmitted(true);
     } catch (e) {
       setError((e as Error).message);
@@ -72,7 +77,16 @@ function ClaudeLoginForm({ session }: { session: LoginStatus | null }) {
   }
 
   return <div className="login-browser-code">
-    {checking ? <p role="status">Проверяем подключение к Claude…</p> : <>
+    {checking ? <p role="status">Проверяем подключение к Claude…</p> : session?.manual ? <>
+      {session.state === 'pending' ? <>
+        <a href={`/api/login-browser/${session.id}/authorization-url`} target="_blank" rel="noopener noreferrer">Открыть Claude в новой вкладке</a>
+        <form onSubmit={(event) => { event.preventDefault(); void submit(); }}>
+          <input type="password" autoComplete="off" autoCapitalize="none" spellCheck={false} aria-label="Код из Claude" placeholder="Вставьте код из Claude" value={code} onChange={(event) => setCode(event.target.value)} />
+          <button className="btn btn-primary" disabled={sending || !code.trim()}>Подтвердить</button>
+        </form>
+      </> : <p role="status">Готовим ссылку для входа…</p>}
+      {error && <span role="alert">{error}</span>}
+    </> : <>
       <p>Когда Claude покажет код, нажмите «Copy» в браузере выше. Затем подключите аккаунт здесь.</p>
       <button className="btn btn-primary" disabled={session?.state !== 'pending' || sending} onClick={() => void submit()}>
         {sending ? 'Передаём код на VPS…' : 'Подключить Claude'}
@@ -82,11 +96,11 @@ function ClaudeLoginForm({ session }: { session: LoginStatus | null }) {
   </div>;
 }
 
-type LoginProps = { onClose: () => void; onSuccess: () => void } & (
+type LoginProps = { manual?: boolean; onClose: () => void; onSuccess: () => void } & (
   | { provider: Engine | GoogleLogin; connectorId?: never; connectorName?: never }
   | { provider: 'connector'; connectorId: string; connectorName: string }
 );
-export function LoginBrowser({ provider, connectorId, connectorName, onClose, onSuccess }: LoginProps) {
+export function LoginBrowser({ provider, manual = false, connectorId, connectorName, onClose, onSuccess }: LoginProps) {
   const [session, setSession] = useState<LoginStatus | null>(null);
   const [error, setError] = useState('');
   const [keyboard, setKeyboard] = useState(false);
@@ -101,7 +115,8 @@ export function LoginBrowser({ provider, connectorId, connectorName, onClose, on
   }, []);
   const dialog = useRef<HTMLDivElement>(null);
   const input = useRef<HTMLInputElement>(null);
-  const remote = useRemoteBrowser(session?.state === 'pending' ? `/api/login-browser/${session.id}` : undefined);
+  const manualMode = provider === 'claude' && (session ? !!session.manual : manual);
+  const remote = useRemoteBrowser(!manualMode && session?.state === 'pending' ? `/api/login-browser/${session.id}` : undefined);
   const { connected, screen, rfb } = remote;
   const id = useRef<string>();
   const lastText = useRef('');
@@ -159,7 +174,7 @@ export function LoginBrowser({ provider, connectorId, connectorName, onClose, on
         const bounds = screen.current?.getBoundingClientRect();
         posted = true;
         const s = await api.post<LoginStatus>('/api/login-browser', {
-          provider, connectorId, requestId, width: bounds?.width || 1000, height: bounds?.height || 740,
+          provider, ...(manual && provider === 'claude' ? { manual: true } : {}), connectorId, requestId, width: bounds?.width || 1000, height: bounds?.height || 740,
           devicePixelRatio: window.devicePixelRatio || 1,
         });
         adopt(s);
@@ -174,7 +189,7 @@ export function LoginBrowser({ provider, connectorId, connectorName, onClose, on
     void start();
     window.addEventListener('pagehide', cancel);
     return () => { alive = false; clearTimeout(timer); window.removeEventListener('pagehide', cancel); cancel(); id.current = undefined; };
-  }, [provider, connectorId, attempt]);
+  }, [provider, manual, connectorId, attempt]);
 
   useEffect(() => {
     const previous = document.activeElement as HTMLElement | null;
@@ -217,13 +232,14 @@ export function LoginBrowser({ provider, connectorId, connectorName, onClose, on
   const displayError = error || (pending ? remote.error : '');
   return createPortal(
     <div className="login-browser-backdrop" style={viewport ? { height: viewport.height, top: viewport.top, bottom: 'auto' } : undefined}>
-      <div className="login-browser-dialog" role="dialog" aria-modal="true" aria-labelledby="browser-login-title" tabIndex={-1} ref={dialog}>
+      <div className={`login-browser-dialog${manualMode ? ' manual' : ''}`} role="dialog" aria-modal="true" aria-labelledby="browser-login-title" tabIndex={-1} ref={dialog}>
         <header className="login-browser-head">
           <span className={`settings-provider-mark ${provider}`}><ProviderIcon size={25} /></span>
-          <div><h2 id="browser-login-title">{provider === 'google-sheets-setup' ? 'Включить Google Sheets' : provider === 'google-setup' ? 'Настроить Google Cloud' : `Войти в ${name}`}</h2>{!error && <p>{connected ? hint : 'Подключение к браузеру на VPS…'}</p>}</div>
+          <div><h2 id="browser-login-title">{provider === 'google-sheets-setup' ? 'Включить Google Sheets' : provider === 'google-setup' ? 'Настроить Google Cloud' : `Войти в ${name}`}</h2>{!error && <p>{manualMode ? 'Войдите в своём браузере и вставьте полученный код.' : connected ? hint : 'Подключение к браузеру на VPS…'}</p>}</div>
           <button className="icon-btn" onClick={onClose} aria-label="Закрыть вход"><IconX size={20} /></button>
         </header>
         {displayError && <div className="login-browser-message" role="status"><span>{displayError}</span>{pending && <button className="btn btn-small" onClick={() => { setError(''); remote.retry(); }}><IconReset size={15} /> Подключиться</button>}</div>}
+        {!manualMode && <>
         <div className="login-browser-viewport">
           {!connected && !displayError && <div className="login-browser-loading"><span className="spinner" /> Открываем страницу входа…</div>}
           <div className="login-browser-screen" ref={screen} aria-label={`Браузер для входа в ${name}`} />
@@ -237,8 +253,9 @@ export function LoginBrowser({ provider, connectorId, connectorName, onClose, on
           <button className="link-btn login-browser-cancel" disabled={closing} onClick={provider === 'google-sheets-setup' ? finishSetup : onClose}>{provider === 'google-sheets-setup' ? 'Готово' : 'Отмена'}</button>
         </div>
         {keyboard && <div className="login-browser-keyboard"><label htmlFor="browser-keyboard">Сначала выберите поле на странице выше</label><input id="browser-keyboard" ref={input} type="password" maxLength={4096} autoComplete="off" autoCapitalize="none" autoCorrect="off" spellCheck={false} value={text} placeholder="Введите или вставьте текст" onCompositionStart={() => { composing.current = true; }} onCompositionEnd={(e) => { composing.current = false; sendText(e.currentTarget.value); }} onChange={(e) => sendText(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); remoteKey(0xff0d); } else if (e.key === 'Backspace' && !text) { e.preventDefault(); remoteKey(0xff08); } }} /></div>}
+        </>}
         {provider === 'google-setup' && !error && <GoogleSetup key={session?.id} session={session} />}
-        {provider === 'claude' && !error && <ClaudeLoginForm key={session?.id} session={session} />}
+        {provider === 'claude' && !error && (manualMode && !session ? <p role="status" className="login-browser-code">Готовим ссылку для входа…</p> : <ClaudeLoginForm key={session?.id} session={session} />)}
         {!pending && error && <div className="login-browser-failed"><button className="btn" onClick={() => {
           setSession(null);
           setError('');
