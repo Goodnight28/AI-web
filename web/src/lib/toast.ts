@@ -45,5 +45,6 @@ export function useToasts() {
 /** One-shot hand-offs between views (new chat → chat view). */
 export const handoff: {
   newChatCwd?: string;
+  newChatMac?: boolean;
   pending?: { sessionId: string; uuid: string; text: string; images: string[]; files: { name: string }[] };
 } = {};

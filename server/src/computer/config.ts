@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { DATA_DIR } from '../config.ts';
 import type { McpServerStdio } from '@agentclientprotocol/sdk';
 import type { SessionSettings } from '../state.ts';
 
@@ -14,9 +15,21 @@ export function computerInstructions(workspace?: SessionSettings['computerWorksp
 export function computerMcpConfig(bindingId: string) {
   return { command: process.execPath, args: [path.resolve(import.meta.dirname, '../cli.ts'), 'computer', 'mcp', bindingId] };
 }
-export function claudeComputerOptions(bindingId: string | undefined) {
-  return bindingId ? { mcpServers: { computer: computerMcpConfig(bindingId) } } : {};
+// Every VPS session gets one stable MCP entry. Even a client that caches tools/list
+// can discover and call newly enabled tools without restarting a conversation.
+function connectorConfig() {
+  return { command: process.execPath, args: [path.resolve(import.meta.dirname, '../connector-stdio.ts'), DATA_DIR] };
 }
+
+export function claudeComputerOptions(bindingId: string | undefined) {
+  return { mcpServers: { ...(bindingId ? { computer: computerMcpConfig(bindingId) } : {}), aiweb: connectorConfig() } };
+}
+
+// Legacy Codex on Mac must never receive a server socket path.
+export function withConnectorConfig(config: Record<string, unknown> | undefined) {
+  return { ...config, 'mcp_servers.aiweb': connectorConfig() };
+}
+
 export function withComputerConfig(bindingId: string | undefined, config: Record<string, any> | undefined, workspace?: SessionSettings['computerWorkspace']) {
   if (!bindingId) return config;
 
@@ -24,5 +37,7 @@ export function withComputerConfig(bindingId: string | undefined, config: Record
 }
 
 export function geminiComputerServers(bindingId: string | undefined): McpServerStdio[] {
-  return bindingId ? [{ name: 'computer', ...computerMcpConfig(bindingId), env: [] }] : [];
+  const servers: McpServerStdio[] = bindingId ? [{ name: 'computer', ...computerMcpConfig(bindingId), env: [] }] : [];
+  servers.push({ name: 'aiweb', ...connectorConfig(), env: [] });
+  return servers;
 }

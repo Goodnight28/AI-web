@@ -149,10 +149,16 @@ export function setTerminals(terminals: TerminalItem[]) {
 }
 
 export function patchSession(id: string, patch: Partial<SessionItem>) {
-  const cur = state.sessions.get(id);
-  if (!cur) return;
+  patchSessions([id], patch);
+}
+
+export function patchSessions(ids: string[], patch: Partial<SessionItem>) {
+  if (!ids.some((id) => state.sessions.has(id))) return;
   const sessions = new Map(state.sessions);
-  sessions.set(id, { ...cur, ...patch });
+  for (const id of ids) {
+    const cur = sessions.get(id);
+    if (cur) sessions.set(id, { ...cur, ...patch });
+  }
   set({ sessions });
 }
 

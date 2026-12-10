@@ -8,7 +8,10 @@ import {randomUUID} from 'node:crypto';
 import {INSTALL_SCRIPT} from '../src/update-core.ts';
 const run=promisify(execFile),previous=process.env.AI_WEB_PREVIOUS_APP;
 const version=JSON.parse(await fs.readFile(new URL('../package.json',import.meta.url),'utf8')).version;
-if(!previous)throw new Error('Set AI_WEB_PREVIOUS_APP to an owned 1.3.x app fixture');
+if(!previous)throw new Error('Set AI_WEB_PREVIOUS_APP to a previous AI-web app fixture');
+const info=async app=>(await run('/usr/bin/plutil',['-extract','CFBundleShortVersionString','raw',path.join(app,'Contents/Info.plist')])).stdout.trim();
+const previousVersion=await info(previous);
+assert.notEqual(previousVersion,version,'Use a different version to exercise the upgrade');
 const stage=path.resolve(import.meta.dirname,'../release/AI-web-darwin-arm64/AI-web.app');
 const root=await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(),'ai-web-tauri-install-'))),target=path.join(root,'AI-web.app'),backup=path.join(root,'.AI-web.app.previous'),profile=path.join(root,'profile');
 const executable=path.join(target,'Contents/MacOS/AI-web');let old;let replacementPid;
@@ -24,9 +27,8 @@ try{
  old.kill('SIGTERM');await installer;
  const acknowledged=JSON.parse(await fs.readFile(receipt,'utf8'));replacementPid=acknowledged.pid;
  assert.equal(acknowledged.version,version);assert.equal(JSON.parse(await fs.readFile(path.join(profile,'settings.json'))).id,'tauri-fixture');
- const info=async app=>(await run('/usr/bin/plutil',['-extract','CFBundleShortVersionString','raw',path.join(app,'Contents/Info.plist')])).stdout.trim();
- assert.equal(await info(target),version);assert.equal(await info(backup),'1.3.2');
+ assert.equal(await info(target),version);assert.equal(await info(backup),previousVersion);
  await run('/usr/bin/codesign',['--verify','--deep','--strict',target]);
  await ownedStop(replacementPid);
- console.log(`Actual Electron 1.3.2 → Tauri ${version} install passed: previous host exit, native UI receipt, preserved ID, verified bundle and retained rollback app`);
+ console.log(`Actual ${previousVersion} → Tauri ${version} install passed: previous host exit, native UI receipt, preserved ID, verified bundle and retained rollback app`);
 }catch(error){console.error(await fs.readFile(path.join(profile,'updates/relaunch.log'),'utf8').catch(()=>''));throw error;}finally{if(old?.exitCode===null)old.kill('SIGKILL');if(replacementPid)await ownedStop(replacementPid);const {stdout:processes}=await run('/bin/ps',['-axo','pid=,comm=']);for(const line of processes.split('\n')){const m=/^\s*(\d+)\s+(.+)$/.exec(line);if(m&&m[2].startsWith(root+'/'))try{process.kill(Number(m[1]),'SIGTERM');}catch{}}await fs.rm(root,{recursive:true,force:true});}

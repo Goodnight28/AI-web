@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import type RFB from '@novnc/novnc';
 import { api } from './api';
-import { bindBrowserCommandKey } from './browserKeyboard';
+import { bindBrowserCommandKey, bindBrowserPaste, bindLoginKeyboard } from './browserKeyboard';
+import { toast } from './toast';
 
-export function useRemoteBrowser(endpoint?: string, viewOnly = false) {
+export function useRemoteBrowser(endpoint?: string, viewOnly = false, localPaste = false) {
   const screen = useRef<HTMLDivElement>(null);
   const rfb = useRef<RFB | null>(null);
   const [connected, setConnected] = useState(false);
@@ -18,6 +19,7 @@ export function useRemoteBrowser(endpoint?: string, viewOnly = false) {
     let active = true;
     let client: RFB | undefined;
     let releaseCommandKey: (() => void) | undefined;
+    let releasePaste: (() => void) | undefined;
     let reconnect: ReturnType<typeof setTimeout>;
     const connect = async () => {
       try {
@@ -34,14 +36,30 @@ export function useRemoteBrowser(endpoint?: string, viewOnly = false) {
         client.resizeSession = false;
         client.clipViewport = false;
         client.background = '#f7f6f3';
-        client.qualityLevel = 7;
+        client.qualityLevel = endpoint.startsWith('/api/login-browser/') ? 9 : 7;
         client.compressionLevel = 2;
-        if (!viewOnly && /Mac|iPhone|iPad/.test(navigator.platform)) {
-          releaseCommandKey = bindBrowserCommandKey(host, (down) => client?.sendKey(0xffe3, 'ControlLeft', down));
-        }
-        client.addEventListener('connect', () => { if (active) { setConnected(true); setError(''); } });
+        client.addEventListener('connect', () => {
+          if (!active) return;
+          const mac = /Mac|iPhone|iPad/.test(navigator.platform);
+          if (!viewOnly && endpoint.startsWith('/api/login-browser/')) {
+            releasePaste = bindLoginKeyboard(host, mac, key => client?.sendKey(key),
+              () => toast('Для входа вставьте одну строку до 4096 символов без табуляции.', 'error'));
+          } else if (!viewOnly && localPaste) {
+            releasePaste = bindBrowserPaste(host, mac, (text) => api.post(endpoint + '/paste', { text }), () => {
+              client?.sendKey(0xffe3, 'ControlLeft', true);
+              client?.sendKey(0x76, 'KeyV');
+              client?.sendKey(0xffe3, 'ControlLeft', false);
+            }, () => toast('Не удалось вставить текст в Chromium.', 'error'));
+          }
+          if (!viewOnly && mac) {
+            releaseCommandKey = bindBrowserCommandKey(host, (down) => client?.sendKey(0xffe3, 'ControlLeft', down));
+          }
+          setConnected(true);
+          setError('');
+        });
         client.addEventListener('disconnect', () => {
           if (!active) return;
+          releasePaste?.();
           setConnected(false);
           setError('Восстанавливаем соединение с браузером…');
           reconnect = setTimeout(() => setAttempt((a) => a + 1), 1500);
@@ -53,11 +71,12 @@ export function useRemoteBrowser(endpoint?: string, viewOnly = false) {
     return () => {
       active = false;
       clearTimeout(reconnect);
+      releasePaste?.();
       releaseCommandKey?.();
       client?.disconnect();
       if (rfb.current === client) rfb.current = null;
     };
-  }, [endpoint, attempt, viewOnly]);
+  }, [endpoint, attempt, viewOnly, localPaste]);
 
   return { screen, rfb, connected, error, retry: () => setAttempt((a) => a + 1) };
 }

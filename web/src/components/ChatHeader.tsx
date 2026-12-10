@@ -7,18 +7,19 @@ import { filesUrl } from '../lib/files';
 import { usesComputerFiles } from '../lib/computers';
 import { navigate } from '../lib/router';
 import { openTerminal } from '../lib/terminals';
+import { ChatMoveDialog } from './ChatMoveDialog';
 import { ScrollingTitle } from './ScrollingTitle';
 import type { RunnerState, SessionItem } from '../lib/types';
 import { IconArchive, IconClaude, IconCopy, IconEdit, IconFolder, IconMenu, IconMore, IconOpenAI, IconSparkle, IconTerminal, IconUnarchive } from './icons';
 
 export function ChatTabs({ id, tab }: { id: string; tab?: 'changes' | 'browser' }) {
-  const remote = useStore((s) => usesComputerFiles(s.sessions.get(id)?.computer));
-  if (remote && !tab) return null;
+  const mac = useStore((s) => s.sessions.get(id)?.target === 'mac' || usesComputerFiles(s.sessions.get(id)?.computer));
+  if (mac && !tab) return null;
   return (
     <nav className="chat-tabs" aria-label="Разделы чата">
       <button type="button" aria-current={!tab ? 'page' : undefined} onClick={() => navigate(`/s/${id}`)}>Чат</button>
-      {!remote && <button type="button" aria-current={tab === 'changes' ? 'page' : undefined} onClick={() => navigate(`/s/${id}/changes`)}>Изменения</button>}
-      {!remote && <button type="button" aria-current={tab === 'browser' ? 'page' : undefined} onClick={() => navigate(`/s/${id}/browser`)}>Браузер</button>}
+      {!mac && <button type="button" aria-current={tab === 'changes' ? 'page' : undefined} onClick={() => navigate(`/s/${id}/changes`)}>Изменения</button>}
+      {!mac && <button type="button" aria-current={tab === 'browser' ? 'page' : undefined} onClick={() => navigate(`/s/${id}/browser`)}>Браузер</button>}
     </nav>
   );
 }
@@ -57,6 +58,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState('');
   const [menu, setMenu] = useState(false);
+  const [move, setMove] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -68,12 +70,13 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
     return () => document.removeEventListener('mousedown', close);
   }, [menu]);
 
+  const mac = session?.target === 'mac';
+  const computer = session?.computer;
+  const remote = mac || usesComputerFiles(computer);
+  const online = useStore((s) => computer ? s.computers.find((item) => item.id === computer.computerId)?.online : false);
   const engine = chatEngine(session ?? runner);
   const Mark = engine === 'gemini' ? IconSparkle : engine === 'codex' ? IconOpenAI : IconClaude;
-  const cost = engine === 'gemini' ? null : session?.cost ?? runner?.lastResult?.costUsd ?? null;
-  const computer = session?.computer;
-  const macFiles = usesComputerFiles(computer);
-  const online = useStore((s) => computer ? s.computers.find((item) => item.id === computer.computerId)?.online : false);
+  const cost = mac || engine === 'gemini' ? null : session?.cost ?? runner?.lastResult?.costUsd ?? null;
 
   async function saveTitle() {
     const t = title.trim();
@@ -123,6 +126,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
           )}
           <div className="chat-sub">
             {computer && <span className="badge" title={online ? 'Компьютер подключён' : 'Компьютер отключён'}>{computer.workspace === 'vps' && 'MCP · '}{computer.name}{(computer.targets?.length ?? 1) > 1 ? ` +${computer.targets.length - 1}` : online ? '' : ' · не в сети'}</span>}
+            {mac && <span className="badge" title="Команды и MCP выполняются на Mac">Мой Mac</span>}
             <span className="ellipsis" title={session?.cwd || runner?.cwd || ''}>{names[session?.cwd || runner?.cwd || ''] || shortPath(session?.cwd || runner?.cwd, home)}</span>
             {session?.live && (
               <span className="badge" title="Открыт в терминале">
@@ -151,6 +155,11 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
               >
                 <IconEdit size={14} /> Переименовать
               </button>
+              {session && !remote && (
+                <button role="menuitem" onClick={() => { setMenu(false); setMove(true); }}>
+                  <IconFolder size={14} /> Перенести в другую папку
+                </button>
+              )}
               <button
                 role="menuitem"
                 onClick={() => {
@@ -161,7 +170,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
                 {session?.archived ? <IconUnarchive size={14} /> : <IconArchive size={14} />}
                 {session?.archived ? 'Вернуть из архива' : 'В архив'}
               </button>
-              {engine === 'claude' && !computer && (
+              {engine === 'claude' && !mac && !computer && (
                 <button
                   role="menuitem"
                   onClick={() => {
@@ -172,7 +181,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
                   <IconTerminal size={14} /> Продолжить в терминале
                 </button>
               )}
-              {!macFiles && <button
+              {!remote && <button
                 role="menuitem"
                 onClick={() => {
                   setMenu(false);
@@ -181,7 +190,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
               >
                 <IconTerminal size={14} /> Терминал в папке чата
               </button>}
-              {!macFiles && (session?.cwd || runner?.cwd) && (
+              {!remote && (session?.cwd || runner?.cwd) && (
                 <button
                   role="menuitem"
                   onClick={() => {
@@ -206,6 +215,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
         </div>
       </div>
       <ChatTabs id={id} />
+      {move && session && <ChatMoveDialog chats={[session]} onClose={() => setMove(false)} />}
     </header>
   );
 }

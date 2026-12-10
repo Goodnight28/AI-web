@@ -13,6 +13,7 @@ export const CLAUDE_JSON = process.env.CLAUDE_CONFIG_DIR
   : path.join(HOME, '.claude.json');
 /** Own CODEX_HOME for the Codex engine: its auth and sessions stay apart from the user's ~/.codex. */
 export const CODEX_HOME_DIR = path.join(DATA_DIR, 'codex-home');
+export const CODEX_MAC_SOCKET = path.join(DATA_DIR, 'codex-mac.sock');
 export const WEB_DIST = path.resolve(import.meta.dirname, '..', '..', 'web', 'dist');
 
 export const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
@@ -48,6 +49,8 @@ export interface Config {
   claudePath: string;
   /** Codex CLI pinned by deploy/install-codex.sh. */
   codexPath: string;
+  /** Default working directory on the Mac connected via the private reverse SSH socket. */
+  codexMac?: { cwd: string };
   geminiPath: string;
   maxRunners: number;
   runnerIdleMinutes: number;

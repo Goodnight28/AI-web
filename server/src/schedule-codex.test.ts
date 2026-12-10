@@ -22,7 +22,6 @@ async function rig(loggedIn: boolean, bot = false, restart = false) {
   fs.writeFileSync(telegram, '');
   const preload = path.join(dir, 'telegram.mjs');
   fs.writeFileSync(preload, String.raw`import fs from 'node:fs';
-import path from 'node:path';
 const inbox = ${JSON.stringify(inbox)};
 const log = ${JSON.stringify(telegram)};
 let messageId = 100;

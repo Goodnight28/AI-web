@@ -1,4 +1,5 @@
 import type { ChatRunner, Engine, RunnerFactory, UserContent } from '../engine.ts';
+import { chatPromptPreview } from '../chat-attachments.ts';
 import { redactConfig } from './env-sync.ts';
 import type { HistoryIndex } from '../transcripts.ts';
 import type { AppState, PermissionMode, SessionSettings } from '../state.ts';
@@ -8,6 +9,7 @@ import type { CodexCatalog } from './catalog.ts';
 import { CodexHistory } from './history.ts';
 import type { CodexHost } from './host.ts';
 import { CodexRunner, permissionToCodex } from './runner.ts';
+import { oneLine } from '../transcripts.ts';
 import { withComputerConfig } from '../computer/config.ts';
 
 /** Режимы разрешений, которые предлагаются Codex-чатам. */
@@ -30,15 +32,16 @@ type AccountApi = Pick<CodexAccount, 'isLoggedIn' | 'models' | 'fastTier'>;
 export interface CodexChatDeps {
   host: HostApi;
   account: AccountApi;
-  catalog: Pick<CodexCatalog, 'sync'>;
+  catalog?: Pick<CodexCatalog, 'sync'>;
   state: { data: Pick<AppState, 'engines' | 'sessionSettings' | 'codexDefaults'>; save(): void };
+  macChats?: AppState['macChats'];
   bindComputer?: (bindingId: string, sessionId: string) => void;
   unbindComputer?: (bindingId: string) => void;
   runners: {
     hasRoom(): boolean;
     fullMessage(): string;
     get(id: string): ChatRunner | undefined;
-    start(o: { engine: 'codex'; sessionId: string; cwd: string; resume?: string; threadLoaded?: boolean; settings: SessionSettings }): ChatRunner;
+    start(o: { engine: 'codex'; sessionId: string; cwd: string; resume?: string; threadLoaded?: boolean; settings: SessionSettings; target?: 'mac' }): ChatRunner;
   };
 }
 
@@ -177,13 +180,19 @@ export async function openCodexChat(d: CodexChatDeps, o: OpenChat): Promise<stri
   const id = res?.thread?.id;
   if (typeof id !== 'string' || !UUID_RE.test(id)) throw new ChatError(502, 'Codex вернул неожиданный id чата');
   const settings: SessionSettings = { ...s, engine: 'codex' };
+  const target = d.macChats ? 'mac' : undefined;
+  if (d.macChats) {
+    const prompt = typeof o.content === 'string' ? o.content : o.content.find((b) => b.type === 'text')?.text;
+    const now = Date.now();
+    d.macChats[id] = { cwd: o.cwd, title: oneLine(chatPromptPreview(prompt ?? ''), 90) || 'Новый чат', createdAt: now, updatedAt: now };
+  }
   if (settings.computerBinding) d.bindComputer?.(settings.computerBinding, id);
   d.state.data.engines[id] = 'codex';
   d.state.data.sessionSettings[id] = settings;
   d.state.save();
-  d.catalog.sync();
+  d.catalog?.sync();
   try {
-    const runner = d.runners.start({ engine: 'codex', sessionId: id, cwd: o.cwd, resume: id, threadLoaded: true, settings });
+    const runner = d.runners.start({ engine: 'codex', sessionId: id, cwd: o.cwd, resume: id, threadLoaded: true, settings, ...(target ? { target } : {}) });
     if (o.goal) {
       try {
         await (runner as CodexRunner).sendWithGoal(o.content, o.goal, o.uuid);
@@ -197,11 +206,11 @@ export async function openCodexChat(d: CodexChatDeps, o: OpenChat): Promise<stri
     delete d.state.data.engines[id];
     delete d.state.data.sessionSettings[id];
     if (settings.computerBinding) d.unbindComputer?.(settings.computerBinding);
+    if (d.macChats) delete d.macChats[id];
     d.state.save();
     throw new ChatError(409, err instanceof Error ? err.message : String(err));
   }
-  const { computerBinding: _binding, computerWorkspace: _workspace, ...defaults } = settings;
-  d.state.data.codexDefaults = defaults;
+  if (!d.macChats) { const { computerBinding: _binding, computerWorkspace: _workspace, ...defaults } = settings; d.state.data.codexDefaults = defaults; }
   d.state.save();
   return id;
 }
@@ -209,14 +218,14 @@ export async function openCodexChat(d: CodexChatDeps, o: OpenChat): Promise<stri
 /** Истории Codex-чатов: по одной на тред, пока жив тот же app-server. */
 export class CodexHistories {
   private map = new Map<string, { server: AppServer; h: CodexHistory }>();
-  private server: () => AppServer | null;
+  private server: (id: string) => AppServer | null;
   private inUse: (id: string) => boolean;
   private max: number;
   private users: { claim(threadId: string, item: any): void; uuidOf(threadId: string, itemId: string): string | undefined };
 
   /** `inUse` — чат открыт у кого-то или идёт в нём ход: такую историю не выбрасываем. */
   constructor(
-    server: () => AppServer | null,
+    server: (id: string) => AppServer | null,
     inUse: (id: string) => boolean,
     max = 50,
     /** раннер чата опознаёт свои сообщения среди элементов истории (см. `CodexRunner.claimUser`) */
@@ -230,7 +239,7 @@ export class CodexHistories {
 
   /** История чата; без запущенного app-server — `null`. После его перезапуска — новая, с другой эпохой (клиенты перечитают). */
   forId(id: string): CodexHistory | null {
-    const server = this.server();
+    const server = this.server(id);
     if (!server) return null;
     const cur = this.map.get(id);
     if (cur?.server === server) return cur.h;
@@ -306,7 +315,7 @@ export async function codexThreadCwd(server: AppServer, id: string): Promise<str
  * не должно обгонять сохранённое). `effort: undefined` в `next` — сброс усилия, не подходящего новой модели.
  */
 export async function updateCodexSettings(
-  d: Pick<CodexChatDeps, 'host' | 'account' | 'state' | 'runners'>,
+  d: Pick<CodexChatDeps, 'host' | 'account' | 'state' | 'runners' | 'macChats'>,
   id: string,
   body: unknown,
 ): Promise<SessionSettings> {
@@ -314,8 +323,7 @@ export async function updateCodexSettings(
   const next = parseCodexSettings(body, models, d.state.data.sessionSettings[id]);
   const settings: SessionSettings = { ...d.state.data.sessionSettings[id], ...next, engine: 'codex' };
   d.state.data.sessionSettings[id] = settings;
-  const { computerBinding: _binding, computerWorkspace: _workspace, ...defaults } = settings;
-  d.state.data.codexDefaults = defaults;
+  if (!d.macChats) { const { computerBinding: _binding, computerWorkspace: _workspace, ...defaults } = settings; d.state.data.codexDefaults = defaults; }
   d.state.save();
   const runner = d.runners.get(id);
   if (runner) {

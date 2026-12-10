@@ -1,6 +1,10 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
+import path from 'node:path';
+import WebSocket from 'ws';
 import { redactUrls } from './env-sync.ts';
+import type { InitializeResponse } from './gen/InitializeResponse.ts';
 
 // Клиент `codex app-server`: JSON по строке в stdin/stdout, без поля "jsonrpc".
 
@@ -8,9 +12,19 @@ const KILL_TIMEOUT_MS = 3000;
 const EXIT_DRAIN_MS = 1000;
 
 type Pending = { resolve: (v: any) => void; reject: (e: Error) => void; timer: NodeJS.Timeout; method: string };
+type AppServerOptions = {
+  codexPath: string;
+  codexHome: string;
+  args?: string[];
+  env?: Record<string, string>;
+  requestTimeoutMs?: number;
+  killTimeoutMs?: number;
+  socketPath?: string;
+};
 
 export class AppServer {
   private proc: ChildProcessWithoutNullStreams | null = null;
+  private ws: WebSocket | null = null;
   private nextId = 1;
   private pending = new Map<number | string, Pending>();
   private notifHandlers = new Set<(method: string, params: any) => void>();
@@ -18,11 +32,12 @@ export class AppServer {
   private exitHandlers: ((code: number | null) => void)[] = [];
   private buf = '';
   private _running = false;
+  private _remoteHome: string | undefined;
 
-  private opts: { codexPath: string; codexHome: string; args?: string[]; env?: Record<string, string>; requestTimeoutMs?: number; killTimeoutMs?: number };
+  private opts: AppServerOptions;
   private failReason: string | null = null;
 
-  constructor(opts: { codexPath: string; codexHome: string; args?: string[]; env?: Record<string, string>; requestTimeoutMs?: number; killTimeoutMs?: number }) {
+  constructor(opts: AppServerOptions) {
     this.opts = opts;
   }
 
@@ -30,10 +45,63 @@ export class AppServer {
     return this._running;
   }
 
+  get isMac(): boolean {
+    return Boolean(this.opts.socketPath);
+  }
+
+  get remoteHome(): string | undefined {
+    return this._remoteHome;
+  }
+
   async start(): Promise<void> {
-    if (this.proc) throw new Error('app-server уже запущен');
+    if (this.proc || this.ws) throw new Error('app-server уже запущен');
     this.buf = '';
     this.failReason = null;
+    try {
+      if (this.opts.socketPath) await this.connectSocket(this.opts.socketPath);
+      else this.startProcess();
+      const info = await this.request<InitializeResponse>('initialize', {
+        clientInfo: { name: 'claude-web', title: 'Claude Web', version: '1' },
+        capabilities: { experimentalApi: true },
+      }, this.isMac ? 5000 : undefined);
+      if (this.isMac && info?.platformOs !== 'macos') throw new Error('Подключённый Codex запущен не на macOS');
+      if (this.isMac && typeof info?.codexHome === 'string' && path.posix.isAbsolute(info.codexHome)) {
+        this._remoteHome = info.codexHome;
+      }
+      this.write({ method: 'initialized' });
+    } catch (e) {
+      const transport = this.ws ?? this.proc;
+      this.stop();
+      if (transport) this.onClosed(transport, null);
+      throw e;
+    }
+  }
+
+  private async connectSocket(socketPath: string): Promise<void> {
+    // The HTTP upgrade goes exclusively through the private, SSH-forwarded Unix socket.
+    const ws = new WebSocket('ws://localhost/', {
+      createConnection: () => createConnection(socketPath),
+      handshakeTimeout: 4000,
+    });
+    this.ws = ws;
+    ws.on('message', (data) => {
+      if (this.ws === ws) this.onLine(data.toString());
+    });
+    ws.on('error', (e) => {
+      if (this.ws === ws) this.failReason = `Соединение с Mac: ${e.message}`;
+    });
+    ws.once('close', () => this.onClosed(ws, null));
+    await new Promise<void>((resolve, reject) => {
+      ws.once('error', reject);
+      ws.once('open', () => {
+        ws.off('error', reject);
+        this._running = true;
+        resolve();
+      });
+    });
+  }
+
+  private startProcess(): void {
     const proc = spawn(this.opts.codexPath, this.opts.args ?? ['app-server'], {
       env: { ...process.env, ...this.opts.env, CODEX_HOME: this.opts.codexHome },
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -70,17 +138,6 @@ export class AppServer {
       exitDrain.unref();
     });
     proc.once('close', finish);
-    try {
-      await this.request('initialize', {
-        clientInfo: { name: 'claude-web', title: 'Claude Web', version: '1' },
-        capabilities: { experimentalApi: true },
-      });
-      this.write({ method: 'initialized' });
-    } catch (e) {
-      this.stop();
-      this.onClosed(proc, null); // не ждём close: повторный start() должен работать сразу
-      throw e;
-    }
   }
 
   request<T = unknown>(method: string, params?: unknown, timeoutMs?: number): Promise<T> {
@@ -120,6 +177,7 @@ export class AppServer {
   }
 
   stop(): void {
+    this.ws?.terminate();
     const proc = this.proc;
     if (!proc) return;
     proc.kill('SIGTERM');
@@ -133,8 +191,9 @@ export class AppServer {
   }
 
   private writeLine(line: string): void {
-    if (!this._running || !this.proc) return;
-    this.proc.stdin.write(line + '\n');
+    if (!this._running) return;
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(line);
+    else this.proc?.stdin.write(line + '\n');
   }
 
   private onData(proc: ChildProcessWithoutNullStreams, d: string): void {
@@ -144,20 +203,23 @@ export class AppServer {
     while ((i = this.buf.indexOf('\n')) >= 0) {
       const line = this.buf.slice(0, i).trim();
       this.buf = this.buf.slice(i + 1);
-      if (!line) continue;
-      let msg: any;
-      try {
-        msg = JSON.parse(line);
-      } catch {
-        console.error('[codex] не JSON в stdout:', redactUrls(line).slice(0, 200));
-        continue;
-      }
-      if (msg === null || typeof msg !== 'object') {
-        console.error('[codex] неожиданное сообщение в stdout:', redactUrls(line).slice(0, 200));
-        continue;
-      }
-      this.onMessage(msg);
+      if (line) this.onLine(line);
     }
+  }
+
+  private onLine(line: string): void {
+    let msg: any;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      console.error('[codex] не JSON:', redactUrls(line).slice(0, 200));
+      return;
+    }
+    if (msg === null || typeof msg !== 'object') {
+      console.error('[codex] неожиданное сообщение:', redactUrls(line).slice(0, 200));
+      return;
+    }
+    this.onMessage(msg);
   }
 
   private onMessage(msg: any): void {
@@ -189,10 +251,12 @@ export class AppServer {
     }
   }
 
-  private onClosed(proc: ChildProcessWithoutNullStreams, code: number | null): void {
-    if (this.proc !== proc) return;
+  private onClosed(transport: ChildProcessWithoutNullStreams | WebSocket, code: number | null): void {
+    if (this.proc !== transport && this.ws !== transport) return;
     this.proc = null;
+    this.ws = null;
     this._running = false;
+    this._remoteHome = undefined;
     const reason = this.failReason ?? 'app-server завершился';
     for (const p of this.pending.values()) {
       clearTimeout(p.timer);

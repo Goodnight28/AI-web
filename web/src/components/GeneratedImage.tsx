@@ -1,3 +1,4 @@
+import { ChatImage } from './ChatImage';
 import type { ToolResult } from '../lib/types';
 
 export function GeneratedImage({ result, sessionId, running, apiBase }: { result?: ToolResult; sessionId: string; running: boolean; apiBase?: string }) {
@@ -11,9 +12,7 @@ export function GeneratedImage({ result, sessionId, running, apiBase }: { result
         const src = `${apiBase || `/api/sessions/${sessionId}`}/image/${encodeURIComponent(image.ref.slice(0, split))}/${image.ref.slice(split + 1)}`;
         return (
           <figure key={image.ref}>
-            <a href={src} target="_blank" rel="noreferrer" aria-label="Открыть изображение">
-              <img src={src} alt="Изображение" loading="lazy" />
-            </a>
+            <ChatImage src={src} alt="Изображение" />
             <figcaption><a className="link-btn" href={src} download>Скачать</a></figcaption>
           </figure>
         );

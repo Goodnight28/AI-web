@@ -473,6 +473,10 @@ export class CodexRunner implements ChatRunner {
     if (text.trim() || !blocks.some((b) => b.type === 'image')) input.push({ type: 'text', text, text_elements: [] });
     for (const b of blocks) {
       if (b.type !== 'image') continue;
+      if (this.server.isMac) {
+        input.push({ type: 'image', url: `data:${b.source.media_type};base64,${b.source.data}` });
+        continue;
+      }
       fs.mkdirSync(this.tmpDir, { recursive: true, mode: 0o700 });
       const file = path.join(this.tmpDir, `${randomUUID()}.${IMAGE_EXT[b.source.media_type] ?? 'img'}`);
       fs.writeFileSync(file, Buffer.from(b.source.data, 'base64'), { mode: 0o600 });
@@ -553,6 +557,8 @@ export class CodexRunner implements ChatRunner {
         threadId: this.sessionId,
         clientUserMessageId: msg.uuid,
         input,
+        // An already loaded thread can retain its old directory when resumed.
+        cwd: this.cwd,
         model: s.model,
         effort: s.effort,
         approvalPolicy,

@@ -91,11 +91,11 @@ test('goals use the message input and retain ordinary drafts', { skip: !playwrig
       await page.goto(origin);
       const input = page.locator('.composer textarea');
       await input.fill('Обычный черновик');
-      await page.locator('.composer input[type=file]').setInputFiles({
+      await page.locator('.composer input[type=file]').setInputFiles([{
         name: 'draft.png', mimeType: 'image/png',
         buffer: Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64'),
-      });
-      await page.locator('.attachment').waitFor();
+      }, ...(isNew ? [{ name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('draft') }] : [])]);
+      await page.locator('.attachment').first().waitFor();
       await page.locator('.goal-pill').click();
       assert.equal(await page.getByRole('dialog', { name: 'Цель Codex' }).count(), 0, 'goal mode uses no popover');
       assert.equal(await input.inputValue(), '', 'creation opens in the existing input');
@@ -104,7 +104,7 @@ test('goals use the message input and retain ordinary drafts', { skip: !playwrig
       await input.fill('/help Добавить поиск по чатам');
       await page.getByRole('button', { name: 'Отмена', exact: true }).click();
       assert.equal(await input.inputValue(), 'Обычный черновик');
-      assert.equal(await page.locator('.attachment').count(), 1, 'cancel retains message attachments');
+      assert.equal(await page.locator('.attachment').count(), isNew ? 2 : 1, 'cancel retains message attachments');
       await page.locator('.goal-pill').click();
       await input.fill('/help Добавить поиск по чатам');
       await page.locator('.send-btn:not(.stop)').click();
@@ -114,6 +114,7 @@ test('goals use the message input and retain ordinary drafts', { skip: !playwrig
         assert.deepEqual(created[0].goal, { objective: '/help Добавить поиск по чатам' });
         assert.equal(created[0].text, '/help Добавить поиск по чатам');
         assert.deepEqual(created[0].images, []);
+        assert.deepEqual(created[0].files ?? [], [], 'goal creation excludes draft documents too');
       } else {
         await page.locator('.goal-strip').waitFor();
         assert.deepEqual(writes, [{ objective: '/help Добавить поиск по чатам', status: 'active' }]);

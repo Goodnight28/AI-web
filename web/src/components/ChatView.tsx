@@ -41,6 +41,7 @@ import { QueuePanel } from './QueuePanel';
 import { PermissionCard } from './PermissionCard';
 import { ChatHeader } from './ChatHeader';
 import { ContextMeter, ModelEffortPicker, ModePicker } from './ChatControls';
+import { useMacModels } from '../lib/mac';
 import { GoalStrip, useGoal } from './GoalControl';
 import { SelectionQuoteBar, SelectionQuotePopover, useSelectionQuote } from './SelectionQuote';
 import { IconChevron, IconDown, IconTerminal } from './icons';
@@ -354,6 +355,8 @@ function useStickToBottom() {
 export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   const session = useStore((s) => s.sessions.get(id));
   const boot = useStore((s) => s.bootstrap);
+  const mac = session?.target === 'mac';
+  const macModels = useMacModels(mac);
   const [data, setData] = useState<ChatData>(EMPTY);
   const dataRef = useRef<ChatData>(EMPTY);
   const results = useRef(new Map<string, ToolResult>());
@@ -363,7 +366,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   const [settings, setSettings] = useState<SessionSettings>({});
   const [settingsLoaded, setSettingsLoaded] = useState(false);
   const [pending, setPending] = useState<PendingMsg[]>([]);
-  const [commands, setCommands] = useState<SlashCommand[]>([]);
+  const [commandList, setCommandList] = useState<{ key: string; commands: SlashCommand[] }>();
   const [positioned, setPositioned] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const virtuoso = useRef<VirtuosoHandle>(null);
@@ -486,6 +489,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     loadingTail.current++;
     try {
       const w = await api.get<WindowResult>(`/api/sessions/${id}/messages?tail=${PAGE}`);
+      setLoadError(null);
       results.current.clear();
       addResults(w.toolResults);
       commit({ items: w.items, start: w.start, total: w.total, epoch: w.epoch, loaded: true, missing: Boolean(w.missing) });
@@ -551,7 +555,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     setSettingsLoaded(false);
     setPositioned(false);
     setLoadError(null);
-    setCommands([]);
+    setCommandList(undefined);
     stick.current = true;
     const h = handoff.pending;
     if (h && h.sessionId === id) {
@@ -593,10 +597,13 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         case 'tool_results':
           addResults(msg.results);
           break;
-        case 'reset':
-          if (!dataRef.current.loaded || msg.epoch !== dataRef.current.epoch) void loadTail();
-          else void fetchAfter();
+        case 'reset': {
+          const reload = !dataRef.current.loaded || msg.epoch !== dataRef.current.epoch ? loadTail() : fetchAfter();
+          void reload.catch((err: Error) => {
+            if (!cancelled && !dataRef.current.loaded) setLoadError(err.message);
+          });
           break;
+        }
         case 'runner':
           wsRunnerSeen = true;
           setRunner(msg.state);
@@ -760,12 +767,13 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
 
   // What a (re)started process will actually use: explicit choice, else Claude Code's own defaults.
   const engine = chatEngine(session ?? runner);
+  const models = mac ? macModels.models : engineData(boot, engine).models;
   const goal = useGoal(engine === 'codex' ? id : undefined, runner?.goal, runner?.goalError);
   const effective = useMemo(() => {
     // Claude Code's settings.json says nothing about Codex chats.
     const d = engine === 'claude' ? boot?.defaults : undefined;
     const model = runner?.settings.model ?? settings.model ?? d?.model;
-    const resolved = engineData(boot, engine).models.find((m) => m.value === model)?.resolvedModel || model;
+    const resolved = models.find((m) => m.value === model)?.resolvedModel || model;
     const effort =
       runner?.settings.effort ??
       settings.effort ??
@@ -775,7 +783,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     const defaultEffort = ((resolved && d?.modelSettings[resolved]?.effortLevel) || d?.effortLevel) as SessionSettings['effort'];
     const fast = runner?.settings.fast ?? settings.fast ?? false;
     return { model, effort, permissionMode, defaultEffort, fast, resolved: runner?.model || resolved };
-  }, [runner, settings, boot, engine]);
+  }, [runner, settings, boot, engine, models]);
 
   // Prompt cache: alive for its TTL after the last API call (counted from the call's first entry).
   const cache = useMemo((): { ttl?: number; expiresAt?: number } => {
@@ -821,7 +829,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
       // Codex: the server drops an effort / fast mode the new model does not have — show what is in force
       if (engine === 'codex' && r.settings) {
         setSettings(r.settings);
-        rememberCodexSettings(r.settings);
+        if (!mac) rememberCodexSettings(r.settings);
       }
     } catch (err) {
       // the server refused (400: not valid for this engine/model): show what is really in force
@@ -830,14 +838,16 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     }
   }
 
+  const cwd = session?.cwd || runner?.cwd || null;
+  const commandKey = `${engine}:${mac}:${cwd ?? ''}`;
+  const commands = commandList?.key === commandKey ? commandList.commands : undefined;
   const loadCommands = useCallback(() => {
-    if (commands.length) return;
-    const cwd = session?.cwd || runner?.cwd;
+    if (commands?.length) return;
     api
-      .get<{ commands: SlashCommand[] }>(`/api/commands?engine=${engine}&cwd=${encodeURIComponent(cwd || '')}&session=${id}`)
-      .then((r) => setCommands(r.commands))
+      .get<{ commands: SlashCommand[] }>(`/api/commands?engine=${engine}&cwd=${encodeURIComponent(cwd || '')}${mac ? '&target=mac' : ''}`)
+      .then((r) => setCommandList({ key: commandKey, commands: r.commands }))
       .catch(() => {});
-  }, [commands.length, session?.cwd, runner?.cwd, engine]);
+  }, [commandKey, commands?.length, cwd, engine, mac]);
 
   async function archive(archived: boolean) {
     await api.post(`/api/sessions/${id}/archive`, { archived });
@@ -874,7 +884,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         toast(`Модель: ${arg}`, 'ok');
         return true;
       case 'effort': {
-        const levels = effortLevelsFor(engine, engineData(boot, engine).models, effective.model, effective.resolved, boot?.efforts);
+        const levels = effortLevelsFor(engine, models, effective.model, effective.resolved, boot?.efforts);
         if (!levels.includes(arg)) {
           toast(`Effort: ${levels.join(', ') || 'недоступен для этой модели'}`);
           return false;
@@ -964,7 +974,6 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     }
   }
 
-  const cwd = session?.cwd || runner?.cwd || null;
   const [body, setBody] = useState<HTMLDivElement | null>(null);
   useFileLinks(body, cwd);
   const selectionQuote = useSelectionQuote(body, id, Boolean(engine === 'codex' && goal.draft));
@@ -1070,7 +1079,13 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     return (
       <div className="chat">
         <ChatHeader id={id} onMenu={onMenu} session={session} onArchive={archive} onRename={rename} runner={runner} />
-        <div className="empty-chat">{loadError}</div>
+        <div className="empty-chat">
+          {loadError}
+          {mac && <> <button className="link-btn" onClick={() => {
+            macModels.retry();
+            void loadTail().catch((error: Error) => setLoadError(error.message));
+          }}>Повторить</button></>}
+        </div>
       </div>
     );
   }
@@ -1157,6 +1172,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
       </EngineContext.Provider>
       <Composer
         draftKey={draftKey}
+        mac={mac}
         onSend={send}
         onStop={running ? interrupt : undefined}
         running={running}
@@ -1166,7 +1182,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         onRemoveQuote={removeQuote}
         inputRef={composerInputRef}
         quoteInputRefs={quoteInputRefs}
-        commands={commands}
+        commands={commands ?? []}
         onNeedCommands={loadCommands}
         controls={
           <>
@@ -1182,6 +1198,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
               fastState={runner?.fast}
               onFast={(fast, model) => void updateSettings({ fast, ...(model ? { model } : {}) })}
               engine={engine}
+              availableModels={mac ? models : undefined}
             />
             <ModePicker loading={!settingsLoaded && !runner} value={effective.permissionMode} onChange={(permissionMode) => void updateSettings({ permissionMode })} engine={engine} />
           </>

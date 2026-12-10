@@ -226,6 +226,7 @@ code { font-family: var(--mono); font-size: 0.92em; }
 .new-chat { justify-content: center; }
 /* tabs and a search button on one row; the search opens over the whole row */
 .sidebar-filters { display: flex; gap: 6px; height: 32px; flex-shrink: 0; }
+.sidebar-selection { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0; color: var(--text-2); font-size: 12px; }
 .tabs { display: flex; flex: 1; min-width: 0; gap: 2px; background: var(--surface-2); border-radius: 8px; padding: 2px; }
 .tabs button { flex: 1; min-width: 0; padding: 0 8px; border-radius: 6px; font-size: 13px; color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tabs button:hover:not(.on) { color: var(--text); }
@@ -254,6 +255,9 @@ code { font-family: var(--mono); font-size: 0.92em; }
 .session-swipe { position: relative; margin: 0 0 2px; border-radius: 8px; overflow: hidden; }
 .session-row { position: relative; display: block; width: 100%; text-align: left; padding: 6px 4px 6px 14px; border-radius: 8px; cursor: pointer; transition: transform 0.2s ease; }
 .session-row.dragging { transition: none; }
+.session-row.selectable { padding-left: 36px; }
+.session-check { position: absolute; left: 10px; top: 50%; transform: translateY(-50%); width: 16px; height: 16px; display: grid; place-items: center; border: 1px solid var(--muted); border-radius: 4px; }
+.session-row[aria-checked='true'] .session-check { color: var(--accent-fg); background: var(--accent); border-color: var(--accent); }
 /* clip-path (set inline) follows the row, so it animates with the row's transform */
 .swipe-actions { position: absolute; top: 0; right: 0; bottom: 0; display: flex; transition: clip-path 0.2s ease; }
 .session-swipe.swiping .swipe-actions { transition: none; }
@@ -271,7 +275,7 @@ code { font-family: var(--mono); font-size: 0.92em; }
 .scrolling-title-text { display: inline-block; min-width: 100%; padding-right: 12px; vertical-align: top; }
 .scrolling-title[data-overflow] { mask-image: linear-gradient(to right, #000 calc(100% - 12px), transparent); }
 @media (hover: hover) {
-  .session-row:hover .scrolling-title, .session-row:focus-within .scrolling-title { margin-right: 80px; }
+  .session-row:not(.selectable):hover .scrolling-title, .session-row:not(.selectable):focus-within .scrolling-title { margin-right: 80px; }
 }
 .session-engine { display: inline-flex; flex-shrink: 0; color: var(--text-2); }
 .session-engine.claude { color: var(--accent); }
@@ -618,6 +622,7 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 .attachment-file > svg { flex-shrink: 0; color: var(--muted); }
 .attachment-label { display: grid; min-width: 0; line-height: 1.35; }
 .attachment-size { color: var(--muted); font-size: 11px; }
+.attachment-error { margin: 8px 16px 0; color: var(--danger); font-size: 12px; }
 .attachment-file .attachment-remove { flex: 0 0 40px; width: 40px; height: 40px; }
 @media (max-width: 480px) {
   .attachments > .attachment-file { max-width: calc((100% - 8px) / 2); }
@@ -1376,6 +1381,10 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 /* Remote screen and controls are separate, including on iOS. */
 .login-browser-backdrop { position: fixed; inset: 0; z-index: 90; background: rgb(0 0 0 / 40%); display: grid; place-items: center; padding: 20px; }
 .login-browser-dialog { display: flex; flex-direction: column; width: min(1060px, 100%); height: min(950px, calc(100dvh - 40px)); min-height: 0; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 16px; box-shadow: var(--shadow); overflow: hidden; outline: none; }
+.login-browser-dialog.manual { width: min(460px, 100%); height: auto; max-height: 100%; }
+.login-browser-dialog.manual .login-browser-code { border: 0; padding: 18px; }
+.login-browser-dialog.manual form { display: flex; flex-wrap: wrap; gap: 8px; width: 100%; }
+.login-browser-dialog.manual input { flex: 1 1 180px; min-width: 0; font-size: 16px; }
 .login-browser-head { display: flex; align-items: center; gap: 12px; padding: 14px 18px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
 .login-browser-head > div { flex: 1; min-width: 0; }
 .login-browser-head h2 { font-size: 17px; margin: 0; }
@@ -1392,10 +1401,10 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 .login-browser-keyboard { padding: 0 14px 10px; flex-shrink: 0; }
 .login-browser-keyboard label { display: block; font-size: 12px; color: var(--muted); margin: 0 0 5px; }
 .login-browser-keyboard input { width: 100%; font-size: 16px; min-height: 44px; }
-.login-browser-code { padding: 0 16px 12px; flex-shrink: 0; }
-.login-browser-code > .link-btn { font-size: 12px; }
-.login-browser-code form { display: flex; gap: 8px; margin-top: 8px; }
-.login-browser-code input { flex: 1; min-width: 0; font-size: 16px; }
+.login-browser-code { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 16px; padding: 10px 14px; border-top: 1px solid var(--border); font-size: 14px; line-height: 1.4; overflow-y: auto; }
+.login-browser-code p { flex: 1 1 280px; margin: 0; }
+.login-browser-code .btn { justify-content: center; min-height: 44px; }
+.login-browser-code [role="alert"] { width: 100%; color: var(--danger); }
 .login-browser-failed { padding: 16px; text-align: center; }
 
 /* Repository changes */
@@ -1439,6 +1448,10 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 .work-browser-start > svg { color: var(--accent); }
 .work-browser-start h3, .work-browser-start p { margin: 0; }
 .work-browser-start p { color: var(--text-2); }
+.work-browser-address { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 6px 12px; border-bottom: 1px solid var(--border); }
+.work-browser-address input { flex: 1; min-width: 0; min-height: 40px; font-size: 16px; }
+.work-browser-address button { min-height: 40px; }
+.work-browser-address [role="alert"] { width: 100%; color: var(--danger); font-size: 13px; }
 .work-browser-viewport { min-height: 0; overflow: hidden; }
 .work-browser-tools { position: relative; padding-bottom: max(8px, env(safe-area-inset-bottom)); }
 .work-browser-input { position: absolute; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
@@ -1471,6 +1484,8 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
   .settings-devices.card { padding-left: 15px; padding-right: 15px; }
   .settings-devices > summary { min-height: 82px; gap: 12px; }
   .login-browser-backdrop { padding: 0; }
+  .login-browser-code { padding: 8px 10px; font-size: 13px; }
+  .login-browser-code .btn { width: 100%; }
   .login-browser-dialog { width: 100%; height: 100%; border: 0; border-radius: 0; padding-top: env(safe-area-inset-top); padding-bottom: env(safe-area-inset-bottom); }
   .login-browser-head { padding: 8px 12px; gap: 8px; }
   .login-browser-head .settings-provider-mark { width: 32px; height: 32px; }

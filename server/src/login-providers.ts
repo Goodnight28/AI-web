@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import { spawn, execFile } from 'node:child_process';
 import type { CodexAccount } from './codex/account.ts';
-import type { LoginAttempt, LoginProviderAdapter } from './login-browser.ts';
+import { LoginBrowserError, type LoginAttempt, type LoginProviderAdapter } from './login-browser.ts';
 import { validLoginUrl } from './login-browser-runtime.ts';
 
 export interface ProviderAccount { installed: boolean; loggedIn: boolean; plan?: string }
@@ -14,13 +14,21 @@ export function claudeAccountInfo(value: unknown): ProviderAccount {
   return { installed: true, loggedIn: a.loggedIn, ...(a.loggedIn && names[plan.toLowerCase()] ? { plan: names[plan.toLowerCase()] } : {}) };
 }
 
+function subscriptionEnv() {
+  const env = { ...process.env };
+  delete env.ANTHROPIC_API_KEY;
+  delete env.ANTHROPIC_AUTH_TOKEN;
+  delete env.CLAUDE_CODE_OAUTH_TOKEN;
+  return env;
+}
+
 export class ClaudeLogin implements LoginProviderAdapter {
   private cli: () => string;
   constructor(cli: () => string) { this.cli = cli; }
   async status(): Promise<ProviderAccount> {
     if (!fs.existsSync(this.cli())) return { installed: false, loggedIn: false };
     const stdout = await new Promise<string>((resolve, reject) => {
-      execFile(this.cli(), ['auth', 'status', '--json'], { timeout: 7000, maxBuffer: 64 * 1024 }, (error, out) => {
+      execFile(this.cli(), ['auth', 'status', '--json'], { env: subscriptionEnv(), cwd: os.homedir(), timeout: 7000, maxBuffer: 64 * 1024 }, (error, out) => {
         // Logged out CLIs may exit non-zero with a perfectly valid JSON status.
         if (out) resolve(out);
         else reject(new Error('Не удалось проверить вход в Claude'));
@@ -30,21 +38,31 @@ export class ClaudeLogin implements LoginProviderAdapter {
   }
   async logout(): Promise<void> {
     await new Promise<void>((resolve, reject) => {
-      execFile(this.cli(), ['auth', 'logout'], { timeout: 7000, maxBuffer: 64 * 1024 }, (err) => err ? reject(new Error('Не удалось выйти из Claude')) : resolve());
+      execFile(this.cli(), ['auth', 'logout'], { env: subscriptionEnv(), cwd: os.homedir(), timeout: 7000, maxBuffer: 64 * 1024 }, (err) => err ? reject(new Error('Не удалось выйти из Claude')) : resolve());
     });
   }
   async begin(open: (url: string) => Promise<void>): Promise<LoginAttempt> {
-    const env = { ...process.env, BROWSER: '/bin/true' };
-    // Subscription login should not accidentally select a configured API key.
-    for (const key of Object.keys(env)) if (/^ANTHROPIC_(API_KEY|AUTH_TOKEN)$|^CLAUDE_CODE_OAUTH_TOKEN$/.test(key)) delete (env as Record<string, string | undefined>)[key];
-    const child = spawn('/usr/bin/prlimit', ['--core=0', '--', this.cli(), 'auth', 'login', '--claudeai'], { env, cwd: os.homedir(), stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    const env = { ...subscriptionEnv(), BROWSER: '/bin/true' };
+    const args = [this.cli(), 'auth', 'login', '--claudeai'];
+    // Keep core dumps disabled on the Linux server. macOS has no prlimit.
+    const [command, ...argv] = process.platform === 'darwin' ? args : ['/usr/bin/prlimit', '--core=0', '--', ...args];
+    const child = spawn(command, argv, { env, cwd: os.homedir(), stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     let settle!: () => void; let fail!: (error: Error) => void;
     const done = new Promise<void>((r, j) => { settle = r; fail = j; });
     void done.catch(() => {});
     let closed = false;
     const exited = new Promise<void>((r) => {
       child.once('error', () => { closed = true; fail(new Error('Claude не запустился')); r(); });
-      child.once('exit', (code) => { closed = true; code === 0 ? settle() : fail(new Error('Вход в Claude не завершён')); r(); });
+      child.once('exit', (code) => {
+        closed = true;
+        r();
+        if (code !== 0) {
+          fail(new LoginBrowserError(502, 'Claude не завершил вход. Начните вход заново и используйте новый код.'));
+          return;
+        }
+        const unconfirmed = new LoginBrowserError(502, 'Не удалось подтвердить подключение Claude. Обновите статус аккаунта.');
+        void this.status().then((account) => account.loggedIn ? settle() : fail(unconfirmed), () => fail(unconfirmed));
+      });
     });
     const cancel = async () => {
       if (closed) return;
@@ -54,6 +72,10 @@ export class ClaudeLogin implements LoginProviderAdapter {
       await exited; clearTimeout(timer);
     };
     child.stderr.resume(); // Never log CLI output: it can contain OAuth codes.
+    child.stdin.on('error', () => fail(new LoginBrowserError(502, 'Не удалось передать код в Claude. Начните вход заново.')));
+    let expectedState: string | null = null;
+    let manualCallback = false;
+    let submitted = false;
     let buffer = '';
     try {
       await new Promise<void>((resolve, reject) => {
@@ -67,12 +89,34 @@ export class ClaudeLogin implements LoginProviderAdapter {
           const match = buffer.match(/https:\/\/[^\s\x1b]+(?=[\s\x1b])/);
           if (!match) return;
           const url = match[0];
-          if (!validLoginUrl(url)) { finish(); reject(new Error('Недопустимая страница входа')); return; }
+          if (!validLoginUrl(url, 'claude')) { finish(); reject(new Error('Недопустимая страница входа')); return; }
+          const params = new URL(url).searchParams;
+          expectedState = params.get('state');
+          manualCallback = params.get('redirect_uri')?.endsWith('/oauth/code/callback') === true;
           opening = true; finish();
           void open(url).then(resolve, reject);
         });
       });
-      return { done, cancel, submitCode(code) { if (!closed) child.stdin.write(code + '\n'); } };
+      return {
+        done, cancel,
+        submitCode(code) {
+          if (closed || !child.stdin.writable) throw new LoginBrowserError(409, 'Вход уже завершён. Обновите статус аккаунта.');
+          if (submitted) throw new LoginBrowserError(409, 'Код уже отправлен. Дождитесь ответа Claude.');
+          // Claude leaves the process running after an incomplete manual code.
+          // Reject it before writing so the same sign-in can still be completed.
+          if (manualCallback || code.includes('#')) {
+            const parts = code.split('#');
+            if (parts.length !== 2 || !parts[0] || !parts[1] || /\s/.test(code)) {
+              throw new LoginBrowserError(400, 'Скопируйте код Claude целиком, включая # и всё после него.');
+            }
+            if (expectedState && parts[1] !== expectedState) {
+              throw new LoginBrowserError(400, 'Код не подходит для этого входа. Скопируйте код из текущей вкладки Claude целиком.');
+            }
+          }
+          submitted = true;
+          child.stdin.write(code + '\n');
+        },
+      };
     } catch (e) { await cancel(); throw e; }
   }
 }

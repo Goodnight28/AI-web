@@ -1,3 +1,4 @@
+import { ChatImage } from './ChatImage';
 import { memo, useContext, useState } from 'react';
 import { copyWithToast, handleMarkdownClick } from '../lib/markdown';
 import { compact, ENGINE_NAMES, fmtTime, modelLabel } from '../lib/format';
@@ -160,11 +161,7 @@ export const MessageRow = memo(function MessageRow({ item, prevKind, sessionId, 
                   {item.images.map((img) => {
                     const [uuid, block] = img.ref.split(':');
                     const src = `${base}/image/${encodeURIComponent(uuid)}/${block}`;
-                    return (
-                      <a key={img.ref} href={src} target="_blank" rel="noreferrer">
-                        <img src={src} alt="Вложение" loading="lazy" />
-                      </a>
-                    );
+                    return <ChatImage key={img.ref} src={src} alt="Вложение" />;
                   })}
                 </div>
               ) : null}

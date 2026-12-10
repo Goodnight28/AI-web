@@ -190,6 +190,7 @@ export class Runner implements ChatRunner {
   readonly sessionId: string;
   readonly cwd: string;
   private q: Query;
+  private readonly done: Promise<void>;
   private input = new InputQueue();
   private abort = new AbortController();
   private pendingMap = new Map<string, PendingEntry>();
@@ -257,7 +258,7 @@ export class Runner implements ChatRunner {
         },
       },
     });
-    void this.loop();
+    this.done = this.loop();
     if (s.fast) this.checkFastSoon();
   }
 
@@ -484,6 +485,7 @@ export class Runner implements ChatRunner {
     for (const p of this.pendingMap.values()) p.resolve({ behavior: 'deny', message: 'Session closed' });
     this.pendingMap.clear();
     setTimeout(() => this.abort.abort(), 5000).unref();
+    return this.done;
   }
 
   /** State with all queued stream deltas flushed first, so the snapshot never runs ahead of them. */
@@ -705,17 +707,20 @@ export class RunnerManager {
   private emit: Emit;
   private onChange: () => void;
   private factories: Partial<Record<Engine, RunnerFactory>>;
+  private macFactory?: RunnerFactory;
 
   constructor(
     getConfig: () => Config,
     emit: Emit,
     onChange: () => void,
     factories: Partial<Record<Engine, RunnerFactory>> = {},
+    macFactory?: RunnerFactory,
   ) {
     this.getConfig = getConfig;
     this.emit = emit;
     this.onChange = onChange;
     this.factories = { claude: (o) => new Runner(o), ...factories };
+    this.macFactory = macFactory;
     setInterval(() => this.reapIdle(), 60_000).unref();
   }
 
@@ -748,17 +753,17 @@ export class RunnerManager {
     this.runners.delete(idle[0].sessionId);
   }
 
-  start(opts: { sessionId: string; cwd: string; resume?: string; fork?: boolean; threadLoaded?: boolean; settings: SessionSettings; engine?: Engine }): ChatRunner {
+  start(opts: { sessionId: string; cwd: string; resume?: string; fork?: boolean; threadLoaded?: boolean; settings: SessionSettings; engine?: Engine; target?: 'mac' }): ChatRunner {
     const existing = this.runners.get(opts.sessionId);
     if (existing) return existing;
-    if (!fs.existsSync(opts.cwd) || !fs.statSync(opts.cwd).isDirectory()) {
+    if (!opts.target && (!fs.existsSync(opts.cwd) || !fs.statSync(opts.cwd).isDirectory())) {
       throw new Error(`Рабочая папка не существует: ${opts.cwd}`);
     }
     const engine = opts.engine ?? 'claude';
-    const factory = this.factories[engine];
+    const factory = opts.target === 'mac' ? this.macFactory : this.factories[engine];
     if (!factory) throw new Error('Движок Codex не настроен');
     this.makeRoom();
-    const { engine: _, ...rest } = opts;
+    const { engine: _, target: _target, ...rest } = opts;
     const runner = factory({
       ...rest,
       config: this.getConfig(),

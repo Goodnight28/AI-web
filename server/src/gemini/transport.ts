@@ -11,8 +11,9 @@ export function geminiEnvironment(): NodeJS.ProcessEnv {
 export function connectGemini(binary: string, cwd: string, handlers?: {
   update(value: SessionNotification): void;
   permission(value: RequestPermissionRequest): Promise<RequestPermissionResponse>;
-}) {
-  const process = spawn(binary, ['acp'], { cwd, env: geminiEnvironment(), stdio: ['pipe', 'pipe', 'ignore'] });
+}, env = geminiEnvironment()) {
+  const process = spawn(binary, ['acp'], { cwd, env, stdio: ['pipe', 'pipe', 'ignore'] });
+  const exited = new Promise<void>((resolve) => process.once('close', () => resolve()));
   const connection = client()
     .onNotification('session/update', ({ params }) => handlers?.update(params))
     .onRequest('session/request_permission', ({ params }) => handlers?.permission(params) ?? { outcome: { outcome: 'cancelled' } })
@@ -32,9 +33,12 @@ export function connectGemini(binary: string, cwd: string, handlers?: {
     },
     close() {
       connection.close();
-      process.kill('SIGTERM');
-      const timeout = setTimeout(() => process.kill('SIGKILL'), 1500).unref();
-      process.once('exit', () => clearTimeout(timeout));
+      if (!process.killed && process.exitCode === null && process.signalCode === null && process.pid) {
+        process.kill('SIGTERM');
+        const timeout = setTimeout(() => process.kill('SIGKILL'), 1500).unref();
+        void exited.then(() => clearTimeout(timeout));
+      }
+      return exited;
     },
   };
 }

@@ -83,7 +83,8 @@ FAKE_APPSERVER_LOG="${dir}/proto$n.jsonl" exec "${process.execPath}" "${FAKE}" "
     return fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
   };
   const methods = (n: number) => proto(n).map((m) => m.method);
-  const runners = new RunnerManager(() => cfg, () => {}, () => {}, { codex: codexRunnerFactory(host, account) });
+  const factory = codexRunnerFactory(host, account);
+  const runners = new RunnerManager(() => cfg, () => {}, () => {}, { codex: factory }, factory);
   const st = { data: { engines: {} as Record<string, 'claude' | 'codex'>, sessionSettings: {} as Record<string, SessionSettings>, codexDefaults: undefined as SessionSettings | undefined }, save: () => void saves++ };
   let saves = 0;
   let syncs = 0;
@@ -141,6 +142,24 @@ test('создание: thread/start заранее, id чата = id треда
     await waitFor(() => r.methods(1).includes('turn/start'), 'turn/start');
     assert.ok(!r.methods(1).includes('thread/resume'), 'тред уже загружен: resume не нужен');
     assert.equal(fs.existsSync(path.join(r.dir, 'launches.log')) && fs.readFileSync(path.join(r.dir, 'launches.log'), 'utf8').trim().split('\n').length, 1);
+  } finally {
+    r.done();
+  }
+});
+
+test('Mac chat saves its computer and sends the turn from a Mac-only directory', async () => {
+  const cwd = '/Users/example/mac-only-project';
+  const r = rig([[
+    { expect: { method: 'thread/start', params: { cwd } }, reply: { result: { thread: { id: T } } } },
+    turnStart({ cwd }),
+  ]]);
+  const macChats: NonNullable<CodexChatDeps['macChats']> = {};
+  try {
+    await openCodexChat({ ...r.deps, macChats }, { cwd, settings: {}, content: 'Read project' });
+    assert.equal(macChats[T].cwd, cwd);
+    assert.equal(r.st.data.engines[T], 'codex');
+    assert.equal(r.st.data.codexDefaults, undefined);
+    await waitFor(() => r.methods(1).includes('turn/start'), 'turn/start');
   } finally {
     r.done();
   }
@@ -292,7 +311,7 @@ test('чат без раннера: пустой раннер делает threa
   const cwd = os.tmpdir();
   const r = rig([[
     { expect: { method: 'thread/resume', params: { threadId: T, cwd, excludeTurns: true } }, reply: { result: {} } },
-    turnStart(),
+    turnStart({ cwd }),
     { expect: { method: 'turn/steer', params: { threadId: T } }, reply: { result: { turnId: 't1' } }, async: true },
   ]]);
   try {
@@ -301,6 +320,7 @@ test('чат без раннера: пустой раннер делает threa
     assert.ok(!r.methods(1).includes('thread/resume'), 'пока ничего не отправлено, resume не нужен');
     runner.send('снова');
     await waitFor(() => r.methods(1).includes('turn/start'), 'turn/start');
+    assert.equal(r.proto(1).find((m) => m.method === 'turn/start').params.cwd, cwd);
     assert.deepEqual(r.methods(1).filter((m) => m === 'thread/resume' || m === 'turn/start'), ['thread/resume', 'turn/start']);
     // повторный старт возвращает тот же раннер
     assert.equal(r.runners.start({ engine: 'codex', sessionId: T, cwd, resume: T, settings: {} }), runner);

@@ -55,6 +55,13 @@ export interface SidebarOrder {
   chats: Record<string, string[]>;
 }
 
+export interface MacChat {
+  cwd: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface GeminiContext {
   used: number;
   size: number;
@@ -78,6 +85,8 @@ export interface AppState {
   computerBindings: Record<string, ComputerBinding>;
   archived: Record<string, number>;
   sessionSettings: Record<string, SessionSettings>;
+  /** Рабочие папки перенесённых чатов. История остаётся в хранилище движка. */
+  sessionFolders: Record<string, string>;
   /** keyed by sha256(cookie token) */
   webSessions: Record<string, WebSession>;
   knownIps: string[];
@@ -96,6 +105,7 @@ export interface AppState {
   schedules: ScheduledTask[];
   /** chats run by a non-Claude engine, by chat id; absent = Claude */
   engines: Record<string, Engine>;
+  macChats: Record<string, MacChat>;
   /** the time zone of the browser that last opened the app: `claude-web schedule` times go by it */
   browserZone?: string;
 }
@@ -105,6 +115,7 @@ const EMPTY: AppState = {
   computerBindings: {},
   archived: {},
   sessionSettings: {},
+  sessionFolders: {},
   webSessions: {},
   knownIps: [],
   totpLastStep: 0,
@@ -113,6 +124,7 @@ const EMPTY: AppState = {
   chatBot: { bot: '', topics: {}, unlockedAt: 0, offset: 0 },
   schedules: [],
   engines: {},
+  macChats: {},
 };
 
 class StateStore {

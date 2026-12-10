@@ -1,0 +1,18 @@
+.card.google-connectors { padding: 18px 20px; font-size: 13px; line-height: 1.45; }
+.google-services { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 180px), 1fr)); gap: 16px; }
+.google-service, .google-status, .google-write, .google-actions { display: flex; align-items: center; gap: 10px; }
+.google-api-help { color: var(--text-2); }
+.google-description { margin: 16px 0 0; color: var(--text-2); }
+.google-controls { display: grid; gap: 10px; margin-top: 16px; padding-top: 15px; border-top: 1px solid var(--border); }
+.google-write { cursor: pointer; min-height: 32px; }
+.google-write input { width: 17px; height: 17px; margin: 0; padding: 0; flex: none; accent-color: var(--accent); box-shadow: none; }
+.google-actions { flex-wrap: wrap; gap: 8px 16px; }
+.google-actions button, .google-setup button { min-height: 40px; }
+.google-setup .link-btn { font-size: 13px; }
+.google-setup { max-height: 36%; }
+@media (max-width: 640px) {
+  .card.google-connectors { padding: 16px; }
+  .google-services { grid-template-columns: 1fr; }
+  .google-actions button { width: 100%; justify-content: center; min-height: 44px; }
+  .google-setup .link-btn { width: 100%; }
+}

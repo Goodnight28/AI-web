@@ -16,9 +16,11 @@ export function registerGeminiAccount(app: FastifyInstance, options: {
   binary(): string;
   owner(req: FastifyRequest): string;
   isAlive(owner: string): boolean;
+  loginInProgress(): boolean;
   closeRunners(): void;
 }) {
   let attempt: Attempt | undefined;
+  const isLoggingIn = () => !!attempt && !['success', 'failed'].includes(attempt.view.state);
   function stop() {
     const current = attempt;
     attempt = undefined;
@@ -33,6 +35,7 @@ export function registerGeminiAccount(app: FastifyInstance, options: {
   }
   app.get('/api/gemini/account', async () => geminiAccount(options.binary(), true));
   app.post('/api/gemini/login', async (req, reply) => {
+    if (options.loginInProgress()) return reply.code(409).send({ error: 'Сначала завершите вход Gemini в браузере VPS' });
     const owner = options.owner(req);
     const binary = options.binary();
     if (!fs.existsSync(binary)) return reply.code(503).send({ error: 'Antigravity CLI не установлен на сервере' });
@@ -98,7 +101,7 @@ export function registerGeminiAccount(app: FastifyInstance, options: {
     try { owned(req); stop(); return { ok: true }; } catch (error) { return browserRouteError(reply, error); }
   });
   app.post('/api/gemini/logout', async (_req, reply) => {
-    if (attempt && !['success', 'failed'].includes(attempt.view.state)) return reply.code(409).send({ error: 'Дождитесь завершения входа Gemini' });
+    if (isLoggingIn() || options.loginInProgress()) return reply.code(409).send({ error: 'Дождитесь завершения входа Gemini' });
     const connection = connectGemini(options.binary(), os.homedir());
     try {
       await connection.initialize();
@@ -109,5 +112,5 @@ export function registerGeminiAccount(app: FastifyInstance, options: {
     } catch { return reply.code(503).send({ error: 'Не удалось выйти из Gemini' }); }
     finally { connection.close(); }
   });
-  return stop;
+  return Object.assign(stop, { isLoggingIn });
 }

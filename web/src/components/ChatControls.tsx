@@ -103,6 +103,7 @@ export function ModelEffortPicker({
   onFast,
   engine = 'claude',
   loading = false,
+  availableModels,
 }: {
   model?: string;
   resolved?: string;
@@ -118,12 +119,13 @@ export function ModelEffortPicker({
   /** whose models to offer; absent means Claude */
   engine?: Engine;
   loading?: boolean;
+  availableModels?: ModelInfo[];
 }) {
   const boot = useStore((s) => s.bootstrap);
-  const models = engineData(boot, engine).models;
+  const models = availableModels ?? engineData(boot, engine).models;
   const { open, setOpen, ref, popRef } = usePopover();
   const [view, setView] = useState<'effort' | 'models'>('effort');
-  if (loading || !boot || (engine === 'codex' && boot.codex?.pending) || !models.length) return <PickerSkeleton />;
+  if (loading || !boot || (!availableModels && engine === 'codex' && boot.codex?.pending) || !models.length) return <PickerSkeleton />;
   // `resolved` is the model of the last answer, so right after a model switch it is still the old one: the choice wins.
   const info = pickModel(models, model, resolved);
   // Codex without a chosen model: the levels of its default model.

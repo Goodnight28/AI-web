@@ -160,7 +160,7 @@ export class CodexHistory implements HistoryIndex {
   private loading: Promise<void> | null = null;
   private failedAt = 0;
   private chain: Promise<unknown> = Promise.resolve();
-  private server: Pick<AppServer, 'request'>;
+  private server: Pick<AppServer, 'request'> & Partial<Pick<AppServer, 'isMac'>>;
   private threadId: string;
   private rolloutPath?: string;
   private needsPathRefresh = false;
@@ -171,7 +171,7 @@ export class CodexHistory implements HistoryIndex {
   /** наш uuid сообщения пользователя по id элемента (знает раннер); без него — `clientId ?? id` */
   private userUuidOf: (itemId: string) => string | undefined;
 
-  constructor(server: Pick<AppServer, 'request'>, threadId: string, retryMs = RETRY_MS, userUuidOf: (itemId: string) => string | undefined = () => undefined) {
+  constructor(server: Pick<AppServer, 'request'> & Partial<Pick<AppServer, 'isMac'>>, threadId: string, retryMs = RETRY_MS, userUuidOf: (itemId: string) => string | undefined = () => undefined) {
     this.userUuidOf = userUuidOf;
     this.server = server;
     this.threadId = threadId;
@@ -181,6 +181,8 @@ export class CodexHistory implements HistoryIndex {
   get total() {
     return this.items.length;
   }
+
+  private get isMac() { return this.server.isMac === true; }
 
   get resultCount() {
     return this.resultOrder.length;
@@ -212,7 +214,7 @@ export class CodexHistory implements HistoryIndex {
     let turns: any[] = [];
     try {
       const r = await this.server.request<any>('thread/read', { threadId: this.threadId, includeTurns: true });
-      this.rolloutPath = r?.thread?.path ?? undefined;
+      this.rolloutPath = this.isMac ? undefined : r?.thread?.path ?? undefined;
       turns = r?.thread?.turns ?? [];
       this.needsPathRefresh = !this.rolloutPath && turns.length === 0;
       await this.refreshTurnMetadata();
@@ -254,7 +256,7 @@ export class CodexHistory implements HistoryIndex {
   }
 
   private async refreshRolloutPath() {
-    if (!this.needsPathRefresh) return;
+    if (this.isMac || !this.needsPathRefresh) return;
     this.needsPathRefresh = false;
     try {
       const r = await this.server.request<any>('thread/read', { threadId: this.threadId, includeTurns: false });
@@ -408,9 +410,15 @@ export class CodexHistory implements HistoryIndex {
   async image(uuid: string, block: number): Promise<ChatImage | null> {
     const source = this.imageSources.get(`${uuid}:${block}`);
     if (!source) return null;
-    if (source.input.type === 'imageGeneration') return generatedImage(source.input);
-    const image = source.input.type === 'image' ? inlineImage(source.input.url) : await localImage(source.input.path);
-    if (image) return image;
+    const readImage = this.isMac ? async (path: string) => {
+      try {
+        const { dataBase64 } = await this.server.request<{ dataBase64: string }>('fs/readFile', { path }, 5000);
+        return inlineImage(`data:image/png;base64,${dataBase64}`);
+      } catch { return null; }
+    } : localImage;
+    if (source.input.type === 'imageGeneration') return generatedImage(source.input, readImage);
+    const image = source.input.type === 'image' ? inlineImage(source.input.url) : await readImage(source.input.path);
+    if (image || this.isMac) return image;
     if (!this.rolloutPath) {
       try {
         const r = await this.server.request<any>('thread/read', { threadId: this.threadId, includeTurns: false });

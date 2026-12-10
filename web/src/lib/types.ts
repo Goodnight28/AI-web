@@ -14,6 +14,7 @@ export interface SessionItem {
   id: string;
   /** absent means 'claude' */
   engine?: Engine;
+  target?: 'mac';
   computer?: ComputerBindingView;
   cwd: string | null;
   projectDir: string;
@@ -313,6 +314,7 @@ export interface ProcInfo {
 export interface Bootstrap {
   computers?: ComputerInfo[];
   home: string;
+  codexMac?: { cwd: string };
   defaults: {
     model?: string;
     effortLevel?: string;

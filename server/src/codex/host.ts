@@ -14,6 +14,7 @@ const STABLE_MS = 60_000; // столько процесс должен прож
 interface HostOptions {
   getConfig: () => Config;
   codexHome: string;
+  socketPath?: string;
   extraArgs?: () => string[];
   /** окружение проекта для треда: `config` уходит в `thread/start` / `thread/resume`, `skillRoot` — в `skills/extraRoots/set` */
   projectEnv?: (cwd: string) => { config?: Record<string, unknown>; skillRoot?: string | null } | Promise<{ config?: Record<string, unknown>; skillRoot?: string | null }>;
@@ -50,7 +51,8 @@ export class CodexHost {
   }
 
   installed(): boolean {
-    return fs.existsSync(this.opts.getConfig().codexPath);
+    const config = this.opts.getConfig();
+    return this.opts.socketPath ? Boolean(config.codexMac) : fs.existsSync(config.codexPath);
   }
 
   /** Запустить app-server, если он ещё не запущен. Параллельные вызовы делят один запуск. */
@@ -63,7 +65,15 @@ export class CodexHost {
     const cur = this.server();
     if (cur) return Promise.resolve(cur);
     if (this.starting) return this.starting;
-    if (!this.installed()) return Promise.reject(new Error('Codex не установлен'));
+    if (!this.installed()) return Promise.reject(new Error('Codex не установлен или отключён'));
+    const socket = this.opts.socketPath;
+    if (socket) {
+      try {
+        if (!fs.lstatSync(socket).isSocket()) return Promise.reject(new Error('Туннель к Mac отключён'));
+      } catch {
+        return Promise.reject(new Error('Туннель к Mac отключён'));
+      }
+    }
     this.clearTimer();
     const p = this.spawn().finally(() => {
       if (this.starting === p) this.starting = null;
@@ -74,12 +84,16 @@ export class CodexHost {
 
   private async spawn(): Promise<AppServer> {
     const cfg = this.opts.getConfig();
-    fs.mkdirSync(this.opts.codexHome, { recursive: true, mode: 0o700 });
-    fs.chmodSync(this.opts.codexHome, 0o700);
+    const socket = this.opts.socketPath;
+    if (!socket) {
+      fs.mkdirSync(this.opts.codexHome, { recursive: true, mode: 0o700 });
+      fs.chmodSync(this.opts.codexHome, 0o700);
+    }
     const srv = new AppServer({
       codexPath: cfg.codexPath,
       codexHome: this.opts.codexHome,
-      args: ['app-server', ...(this.opts.extraArgs?.() ?? [])],
+      args: socket ? undefined : ['app-server', ...(this.opts.extraArgs?.() ?? [])],
+      socketPath: socket,
     });
     srv.onServerRequest((method, params) => this.route(method, params));
     srv.onExit(() => this.onExit(srv));

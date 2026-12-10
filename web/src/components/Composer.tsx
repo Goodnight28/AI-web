@@ -103,6 +103,7 @@ export function Composer({
   meter,
   goal,
   onCreateGoal,
+  mac,
   quotes,
   onChangeQuoteComment,
   onRemoveQuote,
@@ -125,6 +126,7 @@ export function Composer({
   meter?: React.ReactNode;
   goal?: GoalController;
   onCreateGoal?: (patch: GoalPatch) => Promise<boolean>;
+  mac?: boolean;
   quotes?: DraftQuote[];
   onChangeQuoteComment?: (id: string, comment: string) => void;
   onRemoveQuote?: (id: string) => void;
@@ -140,6 +142,10 @@ export function Composer({
   }
   const voiceGoal = useRef<{ control: GoalController; key: number } | null>(null);
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const maxMB = mac ? 10 : 20;
+  const maxBytes = maxMB * 1024 * 1024;
+  const attachmentBytes = attachments.reduce((sum, item) => sum + item.file.size, 0);
+  const attachmentsTooLarge = attachmentBytes > maxBytes;
   const previews = useRef(new Set<string>());
   const [sel, setSel] = useState(0);
   const [sending, setSending] = useState(false);
@@ -283,7 +289,7 @@ export function Composer({
       finally { setSending(false); }
       return;
     }
-    if ((!t && !hasQuoteComments && !attachments.length) || sending || voice === 'starting' || voice === 'recording') return;
+    if ((!t && !hasQuoteComments && !attachments.length) || attachmentsTooLarge || sending || voice === 'starting' || voice === 'recording') return;
     setSending(true);
     try {
       const ok = await onSend(t, attachments.map((item) => item.file), queue && running);
@@ -359,14 +365,14 @@ export function Composer({
   function addFiles(files: FileList | File[]) {
     if (goalDraft || sending) return;
     const out: Attachment[] = [];
-    let size = attachments.reduce((sum, item) => sum + item.file.size, 0);
+    let size = attachmentBytes;
     let sizeExceeded = false;
     for (const file of Array.from(files)) {
       if (attachments.length + out.length >= MAX_ATTACHMENTS) {
         toast('К сообщению можно прикрепить до 8 файлов', 'error');
         break;
       }
-      if (size + file.size > 20 * 1024 * 1024) {
+      if (size + file.size > maxBytes) {
         sizeExceeded = true;
         continue;
       }
@@ -375,7 +381,7 @@ export function Composer({
       if (preview) previews.current.add(preview);
       out.push({ id: uuid(), file, preview });
     }
-    if (sizeExceeded) toast('Общий размер вложений — до 20 МБ', 'error');
+    if (sizeExceeded) toast(`Общий размер вложений — до ${maxMB} МБ`, 'error');
     if (out.length) setAttachments([...attachments, ...out]);
   }
 
@@ -500,6 +506,9 @@ export function Composer({
             ))}
           </div>
         )}
+        {!goalDraft && attachmentsTooLarge && (
+          <div className="attachment-error" role="status">Общий размер вложений — до {maxMB} МБ</div>
+        )}
         <textarea
           ref={(el) => {
             ta.current = el;
@@ -578,7 +587,7 @@ export function Composer({
                     setSendMenu(true);
                   }
                 }}
-                disabled={sending || Boolean(goalDraft && (goal?.saving || voice !== 'idle')) || !hasContent}
+                disabled={sending || (goalDraft ? goal?.saving || voice !== 'idle' : attachmentsTooLarge) || !hasContent}
                 aria-label={goalDraft ? goalDraft.editing ? 'Сохранить цель' : 'Запустить цель' : running ? 'Отправить сразу' : 'Отправить'}
                 title={coarse ? undefined : goalDraft ? goalDraft.editing ? 'Сохранить цель' : 'Запустить цель' : running ? `Отправить сразу (Enter) · в очередь — ${queueKey}` : 'Отправить (Enter) · перенос — Shift+Enter'}
               >

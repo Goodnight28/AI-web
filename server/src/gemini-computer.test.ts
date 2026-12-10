@@ -155,8 +155,9 @@ test('Gemini API → ACP → computer MCP → selected Mac enforces routing, per
     assert.equal((await records()).filter(row => row.method === 'session/load').at(-1).params.mcpServers[0].args.at(-1), binding);
 
     // A folderless Mac can provide MCP while the agent works in an ordinary VPS project.
-    const project = path.join(directory, 'vps-project');
-    await fs.mkdir(project);
+    const macChatId = id;
+    const project = path.join(directory, 'vps-project'), movedProject = path.join(directory, 'vps-moved');
+    await fs.mkdir(project); await fs.mkdir(movedProject);
     c.manifest.roots = []; c.manifest.commands = false; c.manifest.rootlessMcp = true;
     await register(c);
     const vpsComputer = { workspace: 'vps', targets: [{ computerId: c.manifest.id, rootId: '', cwd: '', mcpIds: ['shared'] }], primaryComputerId: c.manifest.id, fileComputerId: c.manifest.id };
@@ -176,19 +177,28 @@ test('Gemini API → ACP → computer MCP → selected Mac enforces routing, per
     assert.equal((await api('/api/sessions')).sessions.find((chat: any) => chat.id === id)?.cwd, project);
     const vpsSetup = (await records()).filter(row => row.method === 'session/new').at(-1);
     assert.equal(vpsSetup.params.cwd, project);
+    assert.deepEqual(vpsSetup.params.mcpServers.map((server: { name: string }) => server.name).sort(), ['aiweb', 'computer']);
     assert.match(vpsSetup.params.systemPrompt.content[0].text, /native working directory on the VPS/);
     const vpsTools = (await records()).filter(row => row.method === 'fixture/tools').at(-1).names;
     assert.ok(vpsTools.includes('call_mcp')); assert.ok(!vpsTools.includes('run_command') && !vpsTools.includes('read_file'));
     assert.equal((await savedState()).geminiDefaults.computerWorkspace, undefined);
+    // A Mac project in the selection must not prevent a VPS chat from moving.
+    const batch = await api('/api/sessions/move', { ids: [macChatId, id, id], cwd: movedProject });
+    assert.equal(batch.results.length, 2);
+    assert.equal(batch.results[0].status, 409);
+    assert.deepEqual(batch.results[1], { id, status: 200, changed: true });
+    assert.deepEqual(await api('/api/sessions/' + id + '/move', { cwd: movedProject }), { cwd: movedProject });
     await stop(); await fs.writeFile(caps, JSON.stringify({ resume: true, systemPrompt: false }));
     await start(); for (const machine of machines) await register(machine);
-    assert.equal((await api('/api/sessions/' + id)).session.cwd, project);
-    await api('/api/sessions/' + id + '/send', { text: JSON.stringify({ nativeMarker: 'after restart', actions: [remoteEcho] }) });
+    assert.equal((await api('/api/sessions/' + id)).session.cwd, movedProject);
+    await api('/api/sessions/' + id + '/send', { text: JSON.stringify({ nativeMarker: 'after move', actions: [remoteEcho] }) });
     assert.equal((await finished(id)).runner.lastResult.isError, false);
     assert.equal(value((await answer(id))[0]).mac, 'C');
-    assert.equal(await fs.readFile(path.join(project, 'native-marker.txt'), 'utf8'), 'after restart');
+    assert.equal(await fs.readFile(path.join(movedProject, 'native-marker.txt'), 'utf8'), 'after move');
+    assert.equal(await fs.readFile(path.join(project, 'native-marker.txt'), 'utf8'), 'in VPS project');
     const vpsResume = (await records()).filter(row => row.method === 'session/resume').at(-1);
-    assert.equal(vpsResume.params.cwd, project);
+    assert.equal(vpsResume.params.cwd, movedProject);
+    assert.deepEqual(vpsResume.params.mcpServers, vpsSetup.params.mcpServers);
     const vpsPrompt = (await records()).filter(row => row.method === 'session/prompt').at(-1);
     assert.match(vpsPrompt.params.prompt[0].text, /native working directory on the VPS/);
 

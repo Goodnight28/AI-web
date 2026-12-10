@@ -2,11 +2,13 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { DATA_DIR } from './config.ts';
+import type { AppServer } from './codex/appserver.ts';
 import type { UserContent } from './engine.ts';
 
 const DIRECTORY = 'chat-attachments';
-const MAX_MB = 20;
-const ROOT = path.resolve(DATA_DIR, DIRECTORY);
+// Mac app-server caps a WebSocket message at 16 MiB, including base64 and JSON.
+const MAX_LOCAL_MB = 20;
+const MAX_MAC_MB = 10;
 const MAX_ATTACHMENTS = 8;
 const BATCH = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SLOT = /^[0-7]$/;
@@ -40,14 +42,16 @@ function fileRef(batch: string, slot: string, name: string): ChatFile | null {
   return BATCH.test(batch) && SLOT.test(slot) && validName(name) ? { batch, slot, name } : null;
 }
 
-export function parseChatUploads(value: unknown, content: UserContent | null): Upload[] {
-  if (value === undefined) return [];
+export function parseChatUploads(value: unknown, content: UserContent | null, mac = false): Upload[] {
+  if (value === undefined && !mac) return [];
+  if (value === undefined) value = [];
   if (!Array.isArray(value)) throw new AttachmentError(400, 'Некорректный список вложений');
   const pictures = Array.isArray(content) ? content.filter((b) => b.type === 'image') : [];
   if (value.length + pictures.length > MAX_ATTACHMENTS) {
     throw new AttachmentError(400, 'К сообщению можно прикрепить до 8 файлов');
   }
   let total = pictures.reduce((bytes, image) => bytes + Buffer.byteLength(image.source.data, 'base64'), 0);
+  const limit = mac ? MAX_MAC_MB : MAX_LOCAL_MB;
   const files = value.map((file) => {
     if (!validName(file?.name)) throw new AttachmentError(400, 'Некорректное имя вложения');
     const data = file.data;
@@ -57,21 +61,35 @@ export function parseChatUploads(value: unknown, content: UserContent | null): U
     total += Buffer.byteLength(data, 'base64');
     return { name: file.name, data };
   });
-  if (total > MAX_MB * 1024 * 1024) throw new AttachmentError(413, `Вложения занимают больше ${MAX_MB} МБ`);
+  if (total > limit * 1024 * 1024) throw new AttachmentError(413, `Вложения занимают больше ${limit} МБ`);
   return files;
 }
 
-export async function saveChatUploads(content: UserContent | null, files: Upload[]) {
+function rootOn(remote?: AppServer): string {
+  if (!remote) return path.resolve(DATA_DIR, DIRECTORY);
+  if (!remote.remoteHome) throw new AttachmentError(503, 'Codex на Mac не сообщил путь для загрузки файлов');
+  return path.posix.join(remote.remoteHome, DIRECTORY);
+}
+
+export async function saveChatUploads(content: UserContent | null, files: Upload[], remote?: AppServer) {
   if (!files.length) return { content, discard: undefined };
-  const dir = path.join(ROOT, randomUUID());
-  const discard = () => fs.rm(dir, { recursive: true, force: true });
+  const dir = path.join(rootOn(remote), randomUUID());
+  const discard = async () => {
+    if (remote) await remote.request('fs/remove', { path: dir, recursive: true, force: true }, 5000);
+    else await fs.rm(dir, { recursive: true, force: true });
+  };
   const paths: string[] = [];
   try {
     for (const [i, file] of files.entries()) {
       const folder = path.join(dir, String(i));
       const target = path.join(folder, file.name);
-      await fs.mkdir(folder, { recursive: true, mode: 0o700 });
-      await fs.writeFile(target, Buffer.from(file.data, 'base64'), { flag: 'wx', mode: 0o600 });
+      if (remote) {
+        await remote.request('fs/createDirectory', { path: folder, recursive: true });
+        await remote.request('fs/writeFile', { path: target, dataBase64: file.data });
+      } else {
+        await fs.mkdir(folder, { recursive: true, mode: 0o700 });
+        await fs.writeFile(target, Buffer.from(file.data, 'base64'), { flag: 'wx', mode: 0o600 });
+      }
       paths.push(target);
     }
   } catch (err) {
@@ -114,11 +132,15 @@ export function chatPromptPreview(prompt: string): string {
   return text.trim() || files?.map((file) => file.name).join(', ') || '';
 }
 
-export async function readChatUpload(batch: string, slot: string, name: string): Promise<Buffer | null> {
+export async function readChatUpload(batch: string, slot: string, name: string, remote?: AppServer): Promise<Buffer | null> {
   const ref = fileRef(batch, slot, name);
   if (!ref) return null;
-  const target = path.join(ROOT, ref.batch, ref.slot, ref.name);
+  const target = path.join(rootOn(remote), ref.batch, ref.slot, ref.name);
   try {
+    if (remote) {
+      const { dataBase64 } = await remote.request<{ dataBase64: string }>('fs/readFile', { path: target });
+      return Buffer.from(dataBase64, 'base64');
+    }
     return await fs.readFile(target);
   } catch {
     return null;

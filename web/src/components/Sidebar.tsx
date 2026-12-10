@@ -11,6 +11,7 @@ import { ENGINE_NAMES, baseName, chatEngine, money, relTime, shortPath } from '.
 import type { Activity, Engine, SessionItem, TerminalItem } from '../lib/types';
 import {
   IconArchive,
+  IconCheck,
   IconChevron,
   IconClock,
   IconClaude,
@@ -29,6 +30,7 @@ import {
   IconX,
 } from './icons';
 import { AccessMenu } from './AccessMenu';
+import { ChatMoveDialog } from './ChatMoveDialog';
 import { RateLimitMini } from './RateLimits';
 import { cancelDrag, dragByMouse, dragByTouch, dragPointer, holdScrollWhileDragging, setDragHost, snapToHeld, useDragView, type DragItem } from './rowDrag';
 import { SystemMini } from './SystemPage';
@@ -40,7 +42,7 @@ const PROJECT_CHAT_LIMIT = 4;
 
 /** `index`: position among the groups shown, or among the chats shown in the group, for dragging. */
 type ListRow =
-  | { type: 'group'; cwd: string; name: string; count: number; collapsed: boolean; custom: boolean; index: number }
+  | { type: 'group'; cwd: string; name: string; count: number; collapsed: boolean; custom: boolean; index: number; mac?: boolean }
   | { type: 'more'; cwd: string; expanded: boolean }
   | { type: 'session'; s: SessionItem; index: number; markArchived: boolean };
 
@@ -252,6 +254,8 @@ const SessionRow = memo(function SessionRow({
   act,
   held,
   markArchived,
+  selected,
+  onSelect,
 }: {
   s: SessionItem;
   index: number;
@@ -260,11 +264,13 @@ const SessionRow = memo(function SessionRow({
   held: boolean;
   /** search results mix both tabs */
   markArchived: boolean;
+  selected?: boolean;
+  onSelect?: (id: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
   const group = groupKey(s);
   const reorder = useMemo((): DragItem => ({ kind: 'chat', key: s.id, group }), [s.id, group]);
-  const swipe = useSwipe(s.id, !editing, reorder);
+  const swipe = useSwipe(s.id, !editing && !onSelect, reorder);
   const open = swipe.open;
   const running = act && (act.status === 'running' || act.status === 'starting');
   const waiting = act && (act.status === 'requires_action' || act.pending > 0);
@@ -290,7 +296,9 @@ const SessionRow = memo(function SessionRow({
   }
 
   function onClick() {
-    if (!swipe.consumeClick() && !editing) navigate(`/s/${s.id}`);
+    if (swipe.consumeClick() || editing) return;
+    if (onSelect) onSelect(s.id);
+    else navigate(`/s/${s.id}`);
   }
 
   return (
@@ -301,40 +309,49 @@ const SessionRow = memo(function SessionRow({
       data-drag-group={group}
       data-drag-index={index}
     >
-      <SwipeActions open={open} offset={swipe.offset}>
-        <button
-          className="swipe-btn rename"
-          tabIndex={open ? 0 : -1}
-          onClick={() => {
-            setOpenRow(null);
-            setEditing(true);
-          }}
-        >
-          <IconEdit size={17} />
-          Имя
-        </button>
-        <button
-          className="swipe-btn archive"
-          tabIndex={open ? 0 : -1}
-          onClick={() => {
-            setOpenRow(null);
-            void archive();
-          }}
-        >
-          {s.archived ? <IconUnarchive size={17} /> : <IconArchive size={17} />}
-          {s.archived ? 'Вернуть' : 'В архив'}
-        </button>
-      </SwipeActions>
+      {!onSelect && (
+        <SwipeActions open={open} offset={swipe.offset}>
+          <button
+            className="swipe-btn rename"
+            tabIndex={open ? 0 : -1}
+            onClick={() => {
+              setOpenRow(null);
+              setEditing(true);
+            }}
+          >
+            <IconEdit size={17} />
+            Имя
+          </button>
+          <button
+            className="swipe-btn archive"
+            tabIndex={open ? 0 : -1}
+            onClick={() => {
+              setOpenRow(null);
+              void archive();
+            }}
+          >
+            {s.archived ? <IconUnarchive size={17} /> : <IconArchive size={17} />}
+            {s.archived ? 'Вернуть' : 'В архив'}
+          </button>
+        </SwipeActions>
+      )}
       <div
-        className={`session-row${active ? ' active' : ''}${swipe.swiping ? ' dragging' : ''}`}
+        className={`session-row${active ? ' active' : ''}${swipe.swiping ? ' dragging' : ''}${onSelect ? ' selectable' : ''}`}
         style={swipe.style}
-        role="button"
+        role={onSelect ? 'checkbox' : 'button'}
+        aria-label={onSelect ? s.title : undefined}
+        aria-checked={onSelect ? Boolean(selected) : undefined}
         tabIndex={0}
         onClick={onClick}
-        onKeyDown={(e) => e.key === 'Enter' && !editing && navigate(`/s/${s.id}`)}
-        onPointerDown={(e) => !editing && dragByMouse(e, reorder)}
+        onKeyDown={(e) => {
+          if (e.currentTarget !== e.target || (e.key !== 'Enter' && !(onSelect && e.key === ' '))) return;
+          e.preventDefault();
+          onClick();
+        }}
+        onPointerDown={(e) => !editing && !onSelect && dragByMouse(e, reorder)}
         {...swipe.handlers}
       >
+        {onSelect && <span className="session-check" aria-hidden="true">{selected && <IconCheck size={12} />}</span>}
         <div className="session-title">
           {waiting && <span className="dot dot-warn" title="Ждёт вашего ответа" />}
           {s.live && <IconTerminal size={13} className="live-icon" aria-label="Открыт в терминале" />}
@@ -361,7 +378,7 @@ const SessionRow = memo(function SessionRow({
             <span className="session-cost">{s.cost ? money(s.cost) : ''}</span>
           </div>
         )}
-        {!editing && (
+        {!editing && !onSelect && (
           <div className="row-actions">
             <button
               className="icon-btn tiny"
@@ -488,6 +505,7 @@ function GroupRow({ row, home, held, onToggle }: { row: Extract<ListRow, { type:
             onClick={(e) => {
               e.stopPropagation();
               handoff.newChatCwd = row.cwd;
+              handoff.newChatMac = row.mac;
               navigate('/new');
             }}
           >
@@ -638,6 +656,9 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
   const loadingMore = useRef<AbortController | null>(null);
   const searchInput = useRef<HTMLInputElement>(null);
   const [tab, setTab] = useState<'active' | 'archive'>('active');
+  const [selecting, setSelecting] = useState(false);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [moveOpen, setMoveOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(readCollapsed);
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
   const held = useDragView();
@@ -732,7 +753,7 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
       // While searching every group is open, so matches are never hidden.
       const isCollapsed = draggedGroup !== null || (!q && collapsed.has(cwd));
       const custom = Boolean(cwd && names[cwd]);
-      out.push({ type: 'group', cwd, name: custom ? names[cwd] : cwd ? baseName(cwd) : 'Без папки', count: list.length, collapsed: isCollapsed, custom, index: index++ });
+      out.push({ type: 'group', cwd, name: custom ? names[cwd] : cwd ? baseName(cwd) : 'Без папки', count: list.length, collapsed: isCollapsed, custom, index: index++, mac: list.every((s) => s.target === 'mac') });
       if (!isCollapsed) {
         const expanded = expandedGroups.has(cwd);
         const visible = q || expanded ? list : list.slice(0, PROJECT_CHAT_LIMIT);
@@ -756,7 +777,7 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
     }
   }, []);
 
-  const dragEnabled = !query.trim();
+  const dragEnabled = !query.trim() && !selecting;
   useEffect(() => setDragHost({ scroller: () => scroller.current, enabled: dragEnabled, onEnd: onDragEnd }));
   useEffect(() => {
     const off = holdScrollWhileDragging(listEl.current!);
@@ -797,6 +818,47 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
     setSearching(false);
     setHistorySearch(undefined);
   };
+
+  const selectedChats = useMemo(() => {
+    const chats: SessionItem[] = [];
+    for (const id of selected) {
+      const chat = sessions.get(id);
+      if (chat) chats.push(chat);
+    }
+    return chats;
+  }, [selected, sessions]);
+  const toggleChat = useCallback((id: string) => {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+  }, []);
+
+  function toggleSelection() {
+    if (selecting) setSelected(new Set());
+    else {
+      cancelDrag();
+      setOpenRow(null);
+    }
+    setSelecting(!selecting);
+  }
+
+  function chatsMoved(ids: string[], cwd: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      for (const id of ids) next.delete(id);
+      return next;
+    });
+    if (ids.length === selectedChats.length) setSelecting(false);
+    setCollapsed((prev) => {
+      if (!prev.has(cwd)) return prev;
+      const next = new Set(prev);
+      next.delete(cwd);
+      return next;
+    });
+    setExpandedGroups((prev) => new Set(prev).add(cwd));
+  }
 
   const activeId = route.name === 'session' ? route.id : null;
   const listRows = useMemo(() => {
@@ -881,12 +943,27 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
                 Архив
               </button>
             </div>
-            <button className="search-btn" onClick={openSearch} title="Поиск по чатам и сообщениям" aria-label="Поиск по чатам и сообщениям">
-              <IconSearch size={15} />
+            {!selecting && (
+              <button className="search-btn" onClick={openSearch} title="Поиск по чатам и сообщениям" aria-label="Поиск по чатам и сообщениям">
+                <IconSearch size={15} />
+              </button>
+            )}
+            <button className="btn btn-small" onClick={toggleSelection}
+              aria-label={selecting ? 'Завершить выбор чатов' : 'Выбрать чаты'} aria-pressed={selecting}
+              disabled={!selecting && !sessions.size}>
+              {selecting ? 'Готово' : 'Выбрать'}
             </button>
           </>
         )}
       </div>
+      {selecting && (
+        <div className="sidebar-selection">
+          <span role="status">{selectedChats.length ? `Выбрано ${selectedChats.length}` : 'Отметьте чаты'}</span>
+          <button className="btn btn-small btn-primary" disabled={!selectedChats.length} onClick={() => setMoveOpen(true)}>
+            <IconFolder size={14} /> Перенести
+          </button>
+        </div>
+      )}
       <div className="session-list" ref={listEl}>
         {!loaded ? (
           <div className="empty-note">Загрузка…</div>
@@ -941,6 +1018,8 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
                   act={activity[r.s.id]}
                   held={held?.moving === true && held.item.key === r.s.id}
                   markArchived={r.markArchived}
+                  selected={selecting && selected.has(r.s.id)}
+                  onSelect={selecting ? toggleChat : undefined}
                 />
               );
             }}
@@ -961,6 +1040,9 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
           </button>}
         </div>
       </div>
+      {moveOpen && (
+        <ChatMoveDialog chats={selectedChats} onClose={() => setMoveOpen(false)} onMoved={chatsMoved} />
+      )}
     </aside>
   );
 }

@@ -1,5 +1,6 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { Modal } from './Modal';
 import { api, ApiError } from '../lib/api';
 import { compactDiff } from '../lib/diff';
 import { useFileDrag } from '../lib/fileDrag';
@@ -84,23 +85,6 @@ function useStoredFlag(key: string, initial: boolean): [boolean, (v: boolean) =>
 }
 
 // ---------- small building blocks ----------
-
-function Modal({ title, onClose, wide, dismissible = true, children }: { title: string; onClose: () => void; wide?: boolean; dismissible?: boolean; children: React.ReactNode }) {
-  useEffect(() => {
-    const k = (e: KeyboardEvent) => e.key === 'Escape' && dismissible && onClose();
-    window.addEventListener('keydown', k);
-    return () => window.removeEventListener('keydown', k);
-  }, [onClose, dismissible]);
-  return createPortal(
-    <div className="modal-scrim" onMouseDown={(e) => dismissible && e.target === e.currentTarget && onClose()}>
-      <div className={`modal${wide ? ' wide' : ''}`} role="dialog" aria-modal="true" aria-label={title}>
-        <h3 className="modal-title">{title}</h3>
-        {children}
-      </div>
-    </div>,
-    document.body,
-  );
-}
 
 function NameDialog({ title, initial = '', action, onSubmit, onClose }: {
   title: string;
