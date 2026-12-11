@@ -98,14 +98,14 @@ test('a human can click and type in the chat browser, return the same page, and 
     await interact('h');
     await button('Клавиатура');
     await until('text input did not receive focus', async () => await js('document.activeElement?.getAttribute("aria-label") === "Ввод в браузер агента"'));
-    await run('Input.insertText', { text: 'Привет' });
+    await run('Input.insertText', { text: 'Привет, é🙂' });
     await sleep(250);
     await button('Вернуть управление агенту'); await ready(false);
-    assert.deepEqual(await checkField(), { url: targetUrl, clicks: 1, text: 'hПривет' });
+    assert.deepEqual(await checkField(), { url: targetUrl, clicks: 1, text: 'hПривет, é🙂' });
     await interact('v');
-    assert.deepEqual(await checkField(), { url: targetUrl, clicks: 1, text: 'hПривет' });
+    assert.deepEqual(await checkField(), { url: targetUrl, clicks: 1, text: 'hПривет, é🙂' });
     await control('cdp', chat, 'Input.insertText', JSON.stringify({ text: 'i' }));
-    assert.equal((await checkField()).text, 'hПриветi');
+    assert.equal((await checkField()).text, 'hПривет, é🙂i');
     await control('cdp', chat, 'Runtime.evaluate', JSON.stringify({
       expression: `document.body.innerHTML='<a href="/next" target="_blank" style="position:fixed;inset:0">Next page</a>'`,
     }));

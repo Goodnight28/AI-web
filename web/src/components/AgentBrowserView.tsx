@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
 import { useAgentBrowserControl } from '../lib/agentBrowserControl';
-import { browserTextKeys } from '../lib/browserKeyboard';
+import { sendLinuxBrowserText } from '../lib/browserKeyboard';
 import { copyWithToast } from '../lib/markdown';
 import { useRemoteBrowser } from '../lib/remoteBrowser';
 import { ChatPageHeader } from './ChatHeader';
@@ -34,7 +34,7 @@ export function AgentBrowserView({ id, onMenu }: { id: string; onMenu: () => voi
   function sendText(value: string) {
     setText(value);
     if (composing.current || !own || !remote.connected || !remote.rfb.current) return;
-    for (const key of browserTextKeys(sent.current, value)) remote.rfb.current.sendKey(key);
+    sendLinuxBrowserText(remote.rfb.current, sent.current, value);
     sent.current = value;
   }
   function clearText() { sent.current = ''; setText(''); }

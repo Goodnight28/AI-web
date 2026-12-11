@@ -33,7 +33,7 @@ test('agent browser offers exclusive handoff, returns to viewing, and releases o
           }
           focus(){this.canvas.focus();}
           disconnect(){this.canvas.remove();this.dispatchEvent(new Event('disconnect'));}
-          sendKey(k){if (!this.viewOnly) window.inputEvents.push(k);}
+          sendKey(k,code,down){if (!this.viewOnly) window.inputEvents.push(down === undefined ? k : [code,down]);}
         }` : module === '\0/agent-browser-fixture.js' ? `
           import React from 'react'; import {createRoot} from 'react-dom/client';
           import {AgentBrowserView} from '/src/components/AgentBrowserView.tsx'; import '/src/styles.css';
@@ -97,7 +97,10 @@ test('agent browser offers exclusive handoff, returns to viewing, and releases o
       await first.getByRole('button', { name: 'Клавиатура' }).click();
       const input = first.getByLabel('Ввод в браузер агента');
       await input.fill('я'); await input.press('Enter');
-      assert.deepEqual(await first.evaluate(() => (window as any).inputEvents), ['click', 'a', 0x0100044f, 0xff0d]);
+      assert.deepEqual(await first.evaluate(() => (window as any).inputEvents), [
+        'click', 'a', ['ControlLeft', true], ['ShiftLeft', true], 0x55,
+        ['ShiftLeft', false], ['ControlLeft', false], ...[...'44f'].map(digit => digit.charCodeAt(0)), 0xff0d, 0xff0d,
+      ]);
       assert.equal(await first.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
       await first.getByRole('button', { name: 'Вернуть управление агенту' }).click();
       await view(first);

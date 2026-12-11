@@ -12,6 +12,25 @@ export function browserTextKeys(before: string, after: string): number[] {
   ];
 }
 
+/** Type through Chromium's Linux input method so new characters need no X11 keymap update. */
+export function sendLinuxBrowserText(keyboard: { sendKey(key: number, code?: string, down?: boolean): void }, before: string, after: string) {
+  for (const key of browserTextKeys(before, after)) {
+    const unicodeKeysym = key >= 0x01000000;
+    if (!unicodeKeysym && (key < 0x80 || key > 0xff)) {
+      keyboard.sendKey(key); // ASCII or an editing key such as Backspace.
+      continue;
+    }
+    const codePoint = unicodeKeysym ? key - 0x01000000 : key;
+    keyboard.sendKey(0xffe3, 'ControlLeft', true);
+    keyboard.sendKey(0xffe1, 'ShiftLeft', true);
+    keyboard.sendKey(0x55, 'KeyU');
+    keyboard.sendKey(0xffe1, 'ShiftLeft', false);
+    keyboard.sendKey(0xffe3, 'ControlLeft', false);
+    for (const digit of codePoint.toString(16)) keyboard.sendKey(digit.charCodeAt(0));
+    keyboard.sendKey(0xff0d); // Confirm this Unicode code point.
+  }
+}
+
 /** Keep Mac Command shortcuts consistent with Chromium running on Linux. */
 export function bindBrowserCommandKey(target: HTMLElement, sendControl: (down: boolean) => void): () => void {
   const held = new Set<string>();
