@@ -198,6 +198,66 @@ export function runtimeEnvironment(dir: string, display: string, libraryPath?: s
     XDG_CACHE_HOME: path.join(dir, 'cache'), XDG_DATA_HOME: path.join(dir, 'data'), XDG_RUNTIME_DIR: path.join(dir, 'run') };
 }
 
+// A new VNC server and password for each controller, on the agent's existing X display.
+// Its lifetime is independent of the view-only server, Chromium and Xvfb.
+function agentController(bin: string, dir: string, env: NodeJS.ProcessEnv) {
+  let stopped = false;
+  let current: { close(): Promise<void> } | undefined;
+  return {
+    async open() {
+      if (stopped || current) throw new LoginBrowserError(409, 'Управление браузером сейчас недоступно.');
+      const password = randomBytes(6).toString('base64');
+      const file = path.join(dir, 'control-' + randomBytes(12).toString('hex'));
+      fs.writeFileSync(file, password + '\n', { mode: 0o600, flag: 'wx' });
+      // -autoport asks this child to bind and report its own available port.
+      // Never discover the controller by probing an address that another process could occupy.
+      const child = spawn('/usr/bin/prlimit', ['--core=0', '--', bin,
+        '-display', env.DISPLAY!, '-auth', env.XAUTHORITY!, '-localhost', '-listen', '127.0.0.1', '-no6',
+        '-autoport', String(randomInt(20000, 48000)), '-passwdfile', file, '-noremote', '-forever',
+        '-nosel', '-noclipboard', '-noxdamage', '-quiet',
+      ], { cwd: dir, env, stdio: ['ignore', 'pipe', 'ignore'] });
+      const closed = new Promise<void>((resolve) => child.once('close', () => resolve()));
+      let closing: Promise<void> | undefined;
+      function close(): Promise<void> {
+        return closing ??= (async () => {
+          if (child.exitCode === null && child.signalCode === null && child.pid) child.kill('SIGTERM');
+          const force = setTimeout(() => {
+            if (child.exitCode === null && child.signalCode === null && child.pid) child.kill('SIGKILL');
+          }, 1200).unref();
+          try { await closed; } finally {
+            clearTimeout(force);
+            fs.rmSync(file, { force: true });
+            if (current === slot) current = undefined;
+          }
+        })();
+      }
+      const slot = current = { close };
+      void closed.then(close);
+      try {
+        const port = await new Promise<number>((resolve, reject) => {
+          const fail = () => reject(new LoginBrowserError(503, 'Не удалось открыть управление браузером.'));
+          const timer = setTimeout(fail, 8000).unref();
+          let output = '';
+          const read = (chunk: Buffer) => {
+            output = (output + chunk.toString('ascii')).slice(-1024);
+            const value = Number(output.match(/(?:^|\n)PORT=(\d+)\r?\n/)?.[1]);
+            if (value > 0 && value <= 65535) { clearTimeout(timer); child.stdout.off('data', read); resolve(value); }
+          };
+          child.stdout.on('data', read);
+          child.on('error', fail);
+          void closed.then(() => { clearTimeout(timer); fail(); });
+        });
+        if (stopped || closing || child.exitCode !== null || child.signalCode !== null) throw new LoginBrowserError(409, 'Браузер закрывается.');
+        return { port, password, close };
+      } catch (error) {
+        await close();
+        throw error;
+      }
+    },
+    async stop() { stopped = true; await current?.close(); },
+  };
+}
+
 /** Real graphical Chromium. All logs go to /dev/null: they may contain OAuth URLs. */
 export async function createBrowserRuntime(size: BrowserSize, options: { dir?: string; workspace?: boolean; agent?: boolean } = {}): Promise<BrowserRuntime> {
   const displaySize = browserDisplay(size);
@@ -222,6 +282,7 @@ export async function createBrowserRuntime(size: BrowserSize, options: { dir?: s
   do { display = randomInt(1000, 16000); } while (fs.existsSync(`/tmp/.X11-unix/X${display}`) || fs.existsSync(`/tmp/.X${display}-lock`));
   const env = runtimeEnvironment(dir, `:${display}`, cfg.libraryPath);
   if (workspaceHome || options.agent) env.HOME = workspaceHome ?? dir;
+  const controller = options.agent ? agentController(cfg.x11vnc, dir, env) : undefined;
   fs.mkdirSync(env.XDG_RUNTIME_DIR!, { mode: 0o700 });
   const children: ChildProcess[] = [];
   const sessionActions = new AbortController();
@@ -245,6 +306,7 @@ export async function createBrowserRuntime(size: BrowserSize, options: { dir?: s
       exited.clear();
       sessionActions.abort();
       devtools?.close();
+      await controller?.stop();
       const browser = chrome;
       if ((workspaceHome || savedGoogle) && browser?.pid && browser.exitCode === null && browser.signalCode === null) {
         // Give Chromium a chance to save cookies and tabs before stopping its display.
@@ -289,7 +351,7 @@ export async function createBrowserRuntime(size: BrowserSize, options: { dir?: s
       '-passwdfile', passwordFile, '-forever', '-shared', '-nosel', '-noclipboard', '-quiet',
       // Use Xvfb damage hints to pick up small changes promptly on the HiDPI desktop.
       ...(workspaceHome || displaySize.density > 1 ? ['-xdamage', '-wait', '12', '-defer', '8'] : ['-noxdamage']),
-      ...(options.agent ? ['-viewonly'] : []),
+      ...(options.agent ? ['-viewonly', '-noremote', '-no6'] : []),
     ]);
     await waitUntil(() => portReady(port), children);
     return {
@@ -310,6 +372,10 @@ export async function createBrowserRuntime(size: BrowserSize, options: { dir?: s
         },
       } : {}),
       ...(options.agent ? {
+        async controlConnection() {
+          if (closing || !chrome?.pid || chrome.exitCode !== null || chrome.signalCode !== null) throw new LoginBrowserError(409, 'Браузер не открыт.');
+          return controller!.open();
+        },
         devtools: async (method: string, params?: Record<string, unknown>, sessionId?: string) => {
           if (!devtools) throw new Error('Chromium не запущен');
           return devtools.request(method, params, sessionId);

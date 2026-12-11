@@ -126,7 +126,8 @@ export function registerLoginBrowserRoutes(app: FastifyInstance, options: Option
 }
 
 export function registerBrowserSocket(app: FastifyInstance, route: string, options: BrowserAccess & {
-  connection(id: string, owner: string): { port: number };
+  connection(id: string, owner: string, req: FastifyRequest): { port: number };
+  onConnect?(id: string, owner: string, req: FastifyRequest): { validate?(): void; onPong?(): void; onDisconnect(): void };
   onRevoked(id: string, owner: string): Promise<void>;
   onPong?(id: string, owner: string): void;
 }) {
@@ -136,26 +137,52 @@ export function registerBrowserSocket(app: FastifyInstance, route: string, optio
       websocket: true,
       preValidation: async (req, reply) => {
         if (!req.headers.origin || !options.origins().has(req.headers.origin)) return reply.code(403).send({ error: 'bad origin' });
-        try { options.connection(idOf(req), options.owner(req)); } catch (e) { return browserRouteError(reply, e); }
+        try {
+          const owner = options.owner(req);
+          if (!options.isAlive(owner)) throw new LoginBrowserError(401, 'Сеанс входа завершён');
+          options.connection(idOf(req), owner, req);
+        } catch (e) { return browserRouteError(reply, e); }
       },
     }, (socket, req) => {
       const id = idOf(req); const owner = options.owner(req);
       let endpoint: { port: number };
-      try { endpoint = options.connection(id, owner); } catch { socket.close(4004, 'not found'); return; }
+      let binding: ReturnType<NonNullable<typeof options.onConnect>> | undefined;
+      try {
+        if (!options.isAlive(owner)) throw new Error();
+        endpoint = options.connection(id, owner, req);
+        binding = options.onConnect?.(id, owner, req);
+      } catch { socket.close(4004, 'not found'); return; }
       const peer = net.connect(endpoint.port, '127.0.0.1').setNoDelay(true);
-      const ping = setInterval(() => {
+      let disconnected = false;
+      const disconnect = () => {
+        if (disconnected) return;
+        disconnected = true;
+        clearInterval(ping);
+        peer.destroy();
+        binding?.onDisconnect();
+      };
+      const valid = () => {
+        if (disconnected) return false;
         if (!options.isAlive(owner)) {
+          disconnect();
           socket.close(4001, 'session ended');
           void options.onRevoked(id, owner).catch(() => {});
-        } else socket.ping();
-      }, options.sessionCheckMs ?? 15_000);
+          return false;
+        }
+        try { binding?.validate?.(); return true; } catch {
+          disconnect();
+          socket.close(4004, 'control ended');
+          return false;
+        }
+      };
+      const ping = setInterval(() => { if (valid()) socket.ping(); }, options.sessionCheckMs ?? 15_000);
       socket.on('pong', () => {
-        if (!options.isAlive(owner)) return;
-        try { options.onPong?.(id, owner); } catch { /* browser already closed */ }
+        if (!valid()) return;
+        try { binding?.onPong?.(); options.onPong?.(id, owner); } catch { /* browser already closed */ }
       });
       socket.on('message', (raw) => {
-        if (!options.isAlive(owner)) { socket.close(4001, 'session ended'); return; }
-        if (peer.writableLength > 256 * 1024) { socket.close(4008, 'too much input'); return; }
+        if (!valid()) return;
+        if (peer.writableLength > 256 * 1024) { disconnect(); socket.close(4008, 'too much input'); return; }
         const data = Array.isArray(raw) ? Buffer.concat(raw) : raw instanceof ArrayBuffer ? Buffer.from(raw) : raw;
         peer.write(data);
       });
@@ -168,10 +195,10 @@ export function registerBrowserSocket(app: FastifyInstance, route: string, optio
         socket.send(data, { binary: true }, onFrameSent);
         if (socket.bufferedAmount > 2 * 1024 * 1024) peer.pause();
       });
-      peer.on('error', () => socket.close(1011, 'connection unavailable'));
-      peer.on('close', () => { if (socket.readyState === 1) socket.close(1000, 'browser closed'); });
-      socket.on('error', () => peer.destroy());
-      socket.on('close', () => { clearInterval(ping); peer.destroy(); });
+      peer.on('error', () => { disconnect(); socket.close(1011, 'connection unavailable'); });
+      peer.on('close', () => { disconnect(); if (socket.readyState === 1) socket.close(1000, 'browser closed'); });
+      socket.on('error', disconnect);
+      socket.on('close', disconnect);
     });
   });
 }
