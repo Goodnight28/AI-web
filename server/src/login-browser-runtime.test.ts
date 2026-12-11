@@ -1,6 +1,56 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { browserClipboard, browserDisplay, validLoginUrl } from './login-browser-runtime.ts';
+import fs from 'node:fs/promises';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { once } from 'node:events';
+import { createBrowserRuntime } from './login-browser-runtime.ts';
+
+test('real agent VNC controller rotates credentials and can end independently of Chromium and its spectator', {
+  skip: process.platform !== 'linux' || !process.env.CW_TEST_AGENT_VNC_CONFIG,
+  timeout: 45_000,
+}, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dedicated-agent-vnc-'));
+  t.after(() => fs.rm(root, { force: true, recursive: true }));
+  await fs.copyFile(process.env.CW_TEST_AGENT_VNC_CONFIG!, path.join(root, 'runtime.json'));
+  const runtime = await createBrowserRuntime({width: 900, height: 600}, {dir: root, agent: true});
+  t.after(() => runtime.close());
+  const exited: boolean[] = [];
+  runtime.onExit?.(() => { exited.push(true); });
+  const banner = async (port: number) => {
+    const socket = net.connect(port, '127.0.0.1');
+    try { return (await once(socket, 'data', {signal: AbortSignal.timeout(3000)}))[0].toString().trim(); }
+    finally { socket.destroy(); }
+  };
+  await runtime.open('about:blank');
+  const targets = async () => {
+    const { targetInfos } = await runtime.devtools!('Target.getTargets');
+    assert.ok(Array.isArray(targetInfos));
+    return targetInfos.filter(target => target.type === 'page').map(target => target.targetId);
+  };
+  const original = await targets();
+  assert.ok(original.length);
+  const first = await runtime.controlConnection!();
+  assert.notEqual(first.port, runtime.port);
+  assert.notEqual(first.password, runtime.password);
+  assert.match(await banner(first.port), /^RFB 003\./);
+  await assert.rejects(runtime.controlConnection!(), {status: 409});
+  await first.close();
+  await assert.rejects(banner(first.port), {code: 'ECONNREFUSED'});
+  const second = await runtime.controlConnection!();
+  assert.notEqual(first.password, second.password);
+  await first.close(); // stale lease cleanup never closes the new controller
+  assert.match(await banner(second.port), /^RFB 003\./);
+  assert.match(await banner(runtime.port), /^RFB 003\./);
+  assert.deepEqual(await targets(), original);
+  assert.deepEqual(exited, []);
+  await runtime.close();
+  await second.close();
+  await assert.rejects(banner(second.port), {code: 'ECONNREFUSED'});
+  await assert.rejects(runtime.controlConnection!(), {status: 409});
+});
 
 test('login can only read its VPS display clipboard and agent displays have no clipboard access', () => {
   const env = { DISPLAY: ':1234', XAUTHORITY: '/private/display' };

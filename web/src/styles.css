@@ -1716,3 +1716,7 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 /* Account settings share the desktop window's single native settings header. */
 .desktop-settings-page > .chat-header { display: none; }
 .desktop-settings-page .settings-page { max-width: none; margin: 0; padding: 28px 32px 40px; gap: 28px; }
+
+.agent-browser-control { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 12px; }
+.agent-browser-control button { min-height: 44px; }
+.agent-browser-input input { min-width: 0; min-height: 44px; flex: 1 1 140px; font-size: 16px; }

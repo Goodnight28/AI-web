@@ -4,15 +4,15 @@ import { api } from './api';
 import { bindBrowserCommandKey, bindBrowserPaste, bindLoginKeyboard } from './browserKeyboard';
 import { toast } from './toast';
 
-export function useRemoteBrowser(endpoint?: string, viewOnly = false, localPaste = false) {
+export function useRemoteBrowser(endpoint?: string, viewOnly = false, localPaste = false, onConnectionLost?: (message: string) => void) {
   const screen = useRef<HTMLDivElement>(null);
   const rfb = useRef<RFB | null>(null);
-  const [connected, setConnected] = useState(false);
+  const [connectedEndpoint, setConnectedEndpoint] = useState<string>();
   const [error, setError] = useState('');
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
-    setConnected(false);
+    setConnectedEndpoint(undefined);
     setError('');
     if (!endpoint || !screen.current) return;
     const host = screen.current;
@@ -54,18 +54,21 @@ export function useRemoteBrowser(endpoint?: string, viewOnly = false, localPaste
           if (!viewOnly && mac) {
             releaseCommandKey = bindBrowserCommandKey(host, (down) => client?.sendKey(0xffe3, 'ControlLeft', down));
           }
-          setConnected(true);
+          setConnectedEndpoint(endpoint);
           setError('');
         });
         client.addEventListener('disconnect', () => {
           if (!active) return;
           releasePaste?.();
-          setConnected(false);
-          setError('Восстанавливаем соединение с браузером…');
-          reconnect = setTimeout(() => setAttempt((a) => a + 1), 1500);
+          setConnectedEndpoint(undefined);
+          if (onConnectionLost) onConnectionLost('Соединение для управления прервано.');
+          else {
+            setError('Восстанавливаем соединение с браузером…');
+            reconnect = setTimeout(() => setAttempt((a) => a + 1), 1500);
+          }
         });
-        client.addEventListener('securityfailure', () => { if (active) setError('Не удалось подключиться к браузеру.'); });
-      } catch (e) { if (active) setError((e as Error).message); }
+        client.addEventListener('securityfailure', () => { if (active) (onConnectionLost ?? setError)('Не удалось подключиться к браузеру.'); });
+      } catch (e) { if (active) (onConnectionLost ?? setError)((e as Error).message); }
     };
     void connect();
     return () => {
@@ -76,7 +79,7 @@ export function useRemoteBrowser(endpoint?: string, viewOnly = false, localPaste
       client?.disconnect();
       if (rfb.current === client) rfb.current = null;
     };
-  }, [endpoint, attempt, viewOnly, localPaste]);
+  }, [endpoint, attempt, viewOnly, localPaste, onConnectionLost]);
 
-  return { screen, rfb, connected, error, retry: () => setAttempt((a) => a + 1) };
+  return { screen, rfb, connected: !!endpoint && connectedEndpoint === endpoint, error, retry: () => setAttempt((a) => a + 1) };
 }

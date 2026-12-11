@@ -17,6 +17,7 @@ export interface BrowserRuntime {
   navigate?(url: string): Promise<void>;
   setClipboard?(text: string): Promise<void>;
   close(): Promise<void>;
+  controlConnection?(): Promise<{ port: number; password: string; close(): Promise<void> }>;
   onExit?(handler: () => void): void;
   readClipboard?(): Promise<string>;
   readClientDownload?(): string;
