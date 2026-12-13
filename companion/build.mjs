@@ -20,6 +20,9 @@ await Promise.all([
     bundle: true,
     platform: 'node',
     format: 'esm',
+    define: {
+      'process.env.AI_WEB_DEFAULT_SITE': JSON.stringify(process.env.AI_WEB_DEFAULT_SITE ?? ''),
+    },
     nodePaths: ['node_modules'],
     banner: {
       js: "import {createRequire as __connectRequire} from 'node:module';const require=__connectRequire(import.meta.url);",

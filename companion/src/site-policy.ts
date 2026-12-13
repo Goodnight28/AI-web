@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
-export const DEFAULT_SITE = 'https://203.0.113.10';
+// Адрес сервера по умолчанию подставляется при сборке из AI_WEB_DEFAULT_SITE (см. build.mjs); без него — пустой.
+export const DEFAULT_SITE = process.env.AI_WEB_DEFAULT_SITE ?? '';
 export function settingsLink(value: string): 'app' | 'accounts' | undefined {
   try { const url=new URL(value);if(url.protocol!=='aiweb:'||url.hostname!=='settings'||url.username||url.password||url.port||url.search||url.hash)return;return url.pathname==='/app'?'app':url.pathname==='/accounts'?'accounts':undefined; } catch { return; }
 }

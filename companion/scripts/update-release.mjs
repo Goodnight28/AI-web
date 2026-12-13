@@ -18,7 +18,8 @@ const downloads=path.resolve(project,'../web/public/downloads');await fs.mkdir(d
 const filename=`AI-web-${version}-mac-arm64.zip`,archive=path.join(downloads,filename),temporary=archive+'.next';
 await run('/usr/bin/ditto',['-c','-k','--sequesterRsrc','--keepParent',application,temporary]);
 await fs.rename(temporary,archive);
-const payload=await fs.readFile(archive);const origin=new URL(process.env.AI_WEB_RELEASE_ORIGIN||'https://203.0.113.10').origin;
+const payload=await fs.readFile(archive);if(!process.env.AI_WEB_RELEASE_ORIGIN)throw new Error('Set AI_WEB_RELEASE_ORIGIN to the https address of your AI-web server');
+const origin=new URL(process.env.AI_WEB_RELEASE_ORIGIN).origin;
 const release={version,platform:'darwin',arch:'arm64',bundleId:'com.aiweb.connect',url:origin+'/downloads/'+filename,sha256:createHash('sha256').update(payload).digest('hex'),size:payload.length};
 const signed={release,signature:sign(null,Buffer.from(JSON.stringify(release)),key).toString('base64')};
 const feed=path.join(downloads,'ai-web-mac-arm64-update.json');await fs.writeFile(feed+'.next',JSON.stringify(signed,null,2)+'\n');await fs.rename(feed+'.next',feed);
