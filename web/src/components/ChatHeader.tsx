@@ -125,6 +125,7 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
             </h2>
           )}
           <div className="chat-sub">
+            {session?.teamChat && <span className="badge" title="Текст чата автоматически видят все участники">Команда</span>}
             {computer && <span className="badge" title={online ? 'Компьютер подключён' : 'Компьютер отключён'}>{computer.workspace === 'vps' && 'MCP · '}{computer.name}{(computer.targets?.length ?? 1) > 1 ? ` +${computer.targets.length - 1}` : online ? '' : ' · не в сети'}</span>}
             {mac && <span className="badge" title="Команды и MCP выполняются на Mac">Мой Mac</span>}
             <span className="ellipsis" title={session?.cwd || runner?.cwd || ''}>{names[session?.cwd || runner?.cwd || ''] || shortPath(session?.cwd || runner?.cwd, home)}</span>

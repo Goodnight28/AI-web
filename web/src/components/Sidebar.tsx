@@ -18,6 +18,7 @@ import {
   IconEdit,
   IconFolder,
   IconGlobe,
+  IconTeam,
   IconPlus,
   IconOpenAI,
   IconPenWrite,
@@ -30,6 +31,7 @@ import {
   IconX,
 } from './icons';
 import { AccessMenu } from './AccessMenu';
+import { TeamSidebar, useTeamSpace } from './TeamSpace';
 import { ChatMoveDialog } from './ChatMoveDialog';
 import { RateLimitMini } from './RateLimits';
 import { cancelDrag, dragByMouse, dragByTouch, dragPointer, holdScrollWhileDragging, setDragHost, snapToHeld, useDragView, type DragItem } from './rowDrag';
@@ -353,6 +355,7 @@ const SessionRow = memo(function SessionRow({
       >
         {onSelect && <span className="session-check" aria-hidden="true">{selected && <IconCheck size={12} />}</span>}
         <div className="session-title">
+          {s.teamChat && <span title="Чат команды" role="img" aria-label="Чат команды"><IconTeam size={14}/></span>}
           {waiting && <span className="dot dot-warn" title="Ждёт вашего ответа" />}
           {s.live && <IconTerminal size={13} className="live-icon" aria-label="Открыт в терминале" />}
           <span className={`session-engine ${chatEngine(s)}`} role="img" aria-label={ENGINE_NAMES[chatEngine(s)]} title={`Чат ${ENGINE_NAMES[chatEngine(s)]}`}>
@@ -452,6 +455,7 @@ function useHoldToDrag(item: DragItem, enabled: boolean) {
 
 function GroupRow({ row, home, held, onToggle }: { row: Extract<ListRow, { type: 'group' }>; home?: string; held: boolean; onToggle: (cwd: string) => void }) {
   const [editing, setEditing] = useState(false);
+  const telegram = useStore(s => s.bootstrap?.telegramLinearFolder === row.cwd);
   const reorder = useMemo((): DragItem => ({ kind: 'group', key: row.cwd }), [row.cwd]);
   const hold = useHoldToDrag(reorder, !editing);
 
@@ -484,6 +488,7 @@ function GroupRow({ row, home, held, onToggle }: { row: Extract<ListRow, { type:
       ) : (
         <span className="group-name ellipsis">{row.name}</span>
       )}
+      {!editing && telegram && <span className="group-source" title="Личные чаты задач Linear из Telegram">Telegram</span>}
       {!editing && <span className="group-count">{row.count}</span>}
       {!editing && row.cwd && (
         <span className="row-actions">
@@ -641,6 +646,7 @@ function TerminalSection({ activeId, home }: { activeId: string | null; home?: s
 }
 
 export function Sidebar({ onClose }: { onClose: () => void }) {
+  const { active: teamView, project, setup } = useTeamSpace();
   const sessions = useStore((s) => s.sessions);
   const loaded = useStore((s) => s.sessionsLoaded);
   const activity = useStore((s) => s.activity);
@@ -777,15 +783,16 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
     }
   }, []);
 
-  const dragEnabled = !query.trim() && !selecting;
+  const dragEnabled = !teamView && !query.trim() && !selecting;
   useEffect(() => setDragHost({ scroller: () => scroller.current, enabled: dragEnabled, onEnd: onDragEnd }));
   useEffect(() => {
-    const off = holdScrollWhileDragging(listEl.current!);
+    if (teamView || !listEl.current) return;
+    const off = holdScrollWhileDragging(listEl.current);
     return () => {
       off();
       cancelDrag();
     };
-  }, []);
+  }, [teamView]);
 
   /** Puts a group header at `top` (viewport px, kept inside the list), as the list folds or unfolds under a held group. */
   const keepUnder = (cwd: string, top: number) => {
@@ -904,9 +911,13 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
           </button>
         </div>
       </div>
+      <div className="tabs scope-tabs" role="group" aria-label="Раздел чатов">
+        <button className={!teamView ? 'on' : ''} aria-pressed={!teamView} onClick={() => { if (teamView) navigate('/new'); }}>Мои чаты</button>
+        <button className={teamView ? 'on' : ''} aria-pressed={teamView} onClick={() => navigate('/team')}><IconTeam size={15}/>Команда</button>
+      </div>
       <div className="new-chat-row">
-        <button className="btn btn-primary new-chat" onClick={() => navigate('/new')}>
-          <IconPlus /> Новый чат
+        <button className="btn btn-primary new-chat" onClick={() => navigate(teamView ? project ? '/team/new' : '/team' : '/new')}>
+          <IconPlus /> {teamView ? setup ? 'Подключить команду' : 'Новый чат команды' : 'Новый чат'}
         </button>
         <button
           className={`btn schedules-btn${route.name === 'schedules' || route.name === 'schedule' ? ' on' : ''}`}
@@ -917,6 +928,7 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
           <IconClock size={17} />
         </button>
       </div>
+      {teamView ? <TeamSidebar/> : <>
       <div className="sidebar-filters">
         {searching ? (
           <div className="search">
@@ -1027,6 +1039,7 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
           />
         )}
       </div>
+      </>}
       <TerminalSection activeId={route.name === 'terminal' ? route.id : null} home={home} />
       <div className="sidebar-foot">
         <RateLimitMini />

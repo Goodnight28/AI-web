@@ -1,0 +1,70 @@
+.team-project { overflow-wrap: anywhere; }
+.team-project > * { flex-shrink: 0; }
+.team-project h3, .team-project > p, .team-line pre { margin: 0; }
+.team-project > p, .team-project small { font-size: 13px; color: var(--text-2); line-height: 1.55; }
+.team-loading { margin: auto; }
+.team-project-error {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
+  background: var(--danger-soft); color: var(--danger); padding: 14px 16px;
+  border-radius: 10px; font-size: 14px;
+}
+.team-project-error .link-btn { color: var(--text); text-decoration: underline; text-underline-offset: 3px; }
+.team-welcome {
+  width: min(100%, 440px); margin: auto; padding: 24px 0;
+  display: flex; flex-direction: column; align-items: center; text-align: center;
+}
+.team-welcome h3 { margin-top: 20px; font-size: 24px; font-weight: 600; letter-spacing: -.025em; }
+.team-welcome p { margin: 10px 0 24px; font-size: 15px; color: var(--text-2); line-height: 1.55; text-wrap: balance; }
+.team-welcome .settings-actions { justify-content: center; gap: 10px; }
+.team-welcome .btn { min-height: 42px; padding-inline: 16px; justify-content: center; white-space: normal; }
+.team-welcome .team-project-error { margin-top: 16px; }
+@media (max-width: 440px) {
+  .team-welcome .settings-actions { flex-direction: column; width: min(100%, 280px); }
+  .team-welcome .btn { min-height: 44px; }
+}
+.team-project-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.card.team-project-list { padding: 4px 16px; }
+.team-project-list button { width: 100%; padding: 15px 0; text-align: left; display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+.team-project-list button + button { border-top: 1px solid var(--border); }
+.team-project-list button:hover { color: var(--accent); }
+.team-project-list small { display: block; margin-top: 5px; }
+.team-line { font-size: 14px; padding: 12px 16px; }
+.team-line.user { border-radius: 12px; background: var(--surface-2); }
+.team-line > strong { display: block; font-size: 12px; color: var(--text-2); margin-bottom: 8px; }
+.team-line pre { white-space: pre-wrap; font: inherit; line-height: 1.55; }
+.foot-links { flex-wrap: wrap; }
+
+.tabs.scope-tabs { flex: 0 0 36px; }
+.scope-tabs button, .team-navigation button, .team-navigation-group > div, .team-repo-row strong {
+  display: flex; align-items: center; gap: 7px;
+}
+.scope-tabs button { justify-content: center; }
+.team-navigation { min-height: 0; flex: 1; overflow: auto; font-size: 13px; padding: 4px 0; }
+.team-navigation p { padding: 0 8px; line-height: 1.5; color: var(--text-2); }
+.team-navigation button { border-radius: 7px; padding: 8px; min-width: 0; text-align: left; }
+.team-navigation button:hover, .team-navigation button.on { background: var(--surface-2); }
+.team-navigation .team-overview { width: 100%; font-size: 15px; font-weight: 600; }
+.team-navigation-group { margin: 8px 0; }
+.team-navigation-group > div button:first-child { flex: 1; font-weight: 600; color: var(--text-2); }
+.team-navigation .team-nav-chat { width: 100%; flex-direction: column; align-items: flex-start; gap: 4px; padding-left: 29px; }
+.team-navigation .ellipsis { min-width: 0; max-width: 100%; }
+.team-navigation small { font-size: 12px; color: var(--text-2); }
+.team-navigation .team-add-link { color: var(--accent); margin-top: 8px; }
+.card.team-repos { padding: 0 16px; }
+.team-repo-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding: 14px 0; }
+.team-repo-row + .team-repo-row { border-top: 1px solid var(--border); }
+.team-repo-row > div { flex: 1 1 180px; }
+.team-repo-row small { display: block; margin-top: 4px; }
+.team-repo-form { display: flex; flex-direction: column; gap: 12px; font-size: 14px; min-width: 0; }
+.team-repo-form .settings-actions { margin-top: 0; }
+.team-repo-form input { min-width: 0; }
+.team-repo-choice { overflow-wrap: anywhere; }
+.team-repo-choice select { width: 100%; padding: 9px 11px; color: var(--text); }
+.chat-scope { display: flex; flex-direction: column; gap: 7px; overflow-wrap: anywhere; }
+.chat-scope .seg button { flex: 1; justify-content: center; padding: 10px 4px; }
+.chat-scope .seg button.on { color: var(--accent); background: var(--accent-soft); }
+.chat-scope p { margin: 0; font-size: 13px; line-height: 1.5; color: var(--text-2); }
+@media (max-width: 520px) {
+  .team-repo-row > div { flex-basis: 100%; }
+  .team-repo-row .btn { margin-left: auto; }
+}

@@ -1,0 +1,98 @@
+import { DatabaseSync } from 'node:sqlite';
+import { randomUUID } from 'node:crypto';
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { TeamSync } from './team/sync.ts';
+import { TeamProject } from './team/project.ts';
+import { forkPrompt, sharedText } from './team/project-types.ts';
+
+test('local session links retry across restart, never share private chats and cannot restore a deleted chat', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'sync-'));
+  const project = new TeamProject(join(root, 'project.sqlite'));
+  const file = join(root, 'links.json');
+  let online = false;
+  let value = 'Hello';
+  let reads = 0;
+  const start = () => new TeamSync(file, async id => {
+    reads++;
+    assert.equal(id, 'local');
+    return { start: 0, items: [{ kind: 'user', uuid: 'x', seq: 0, text: value }] };
+  }, async body => {
+    if (!online) throw Error();
+    assert.doesNotMatch(JSON.stringify(body), /private-folder/);
+    return project.run(1, 2, body);
+  });
+  let sync = start();
+  t.after(() => { sync.close(); project.close(); rmSync(root, { recursive: true, force: true }); });
+  const key = sync.key;
+  sync.changed('private');
+  await sync.flush();
+  assert.equal(reads, 0);
+  const repo = String(project.run(1, 2, { action: 'addRepo', name: 'UI' }).repo!.id);
+  sync.bind(repo, '/private-folder');
+  sync.track('local', 'Chat', repo);
+  await sync.flush();
+  assert.equal(sync.delayed, 1);
+  sync.close();
+  online = true;
+  sync = start();
+  assert.equal(sync.key, key);
+  assert.equal(sync.folder(repo), '/private-folder');
+  assert.equal(sync.repo('local'), repo);
+  await sync.flush();
+  const list = () => project.run(2, 2, { action: 'list' }).chats!;
+  assert.equal(list().length, 1);
+  const id = String(list()[0].id);
+  assert.equal(sync.local(id), 'local');
+  value = 'New text';
+  sync.changed('local');
+  await sync.flush();
+  assert.equal(project.run(2, 2, { action: 'read', id }).chat!.messages[0].text, value);
+  project.run(2, 2, { action: 'delete', id });
+  value = 'No resurrection';
+  sync.changed('local');
+  await sync.flush();
+  assert.equal(list().length, 0);
+  assert.equal(sync.has('local'), false);
+});
+
+test('team continuations include history only once, without tools, intermediate output or reasoning', () => {
+  const source = [{ role: 'user' as const, text: 'Question' }, { role: 'assistant' as const, text: 'Answer' }];
+  const output = sharedText([
+    { kind: 'user', text: forkPrompt(source, 'More') },
+    { kind: 'assistant', provisional: true, blocks: [{ type: 'text', text: 'draft' }] },
+    { kind: 'assistant', blocks: [{ type: 'thinking', text: 'private' }, { type: 'text', text: 'Done' }] },
+  ]);
+  assert.deepEqual(output, [...source, { role: 'user', text: 'More' }, { role: 'assistant', text: 'Done' }]);
+});
+
+test('legacy team chats remain unassigned and a chat cannot switch repositories during sync', t => {
+  const root = mkdtempSync(join(tmpdir(), 'repos-'));
+  const file = join(root, 'project.sqlite');
+  const old = new DatabaseSync(file);
+  const previous = randomUUID();
+  old.exec('CREATE TABLE chats(id TEXT PRIMARY KEY, title TEXT, author INTEGER, updated INTEGER, count INTEGER, messages TEXT)');
+  old.prepare('INSERT INTO chats VALUES (?, ?, 1, 1, 1, ?)').run(previous, 'Legacy', '[]');
+  old.close();
+  const project = new TeamProject(file);
+  t.after(() => { project.close(); rmSync(root, { recursive: true, force: true }); });
+  const register = (name: string) => project.run(1, 1, { action: 'addRepo', name }).repo!.id;
+  assert.throws(() => register('/private/path'));
+  const repo = register('API');
+  assert.equal(register('api'), repo);
+  const second = register('Web');
+  assert.equal(project.run(1, 1, { action: 'list' }).repos!.length, 2);
+  const sync = (id: string, value: unknown) => project.run(1, 1, { action: 'sync', id, repo: value,
+    title: 'Topic', messages: [{ role: 'user', text: 'Question' }] });
+  const read = (id: string) => project.run(1, 1, { action: 'read', id }).chat!.repo;
+  sync(previous, repo);
+  assert.equal(read(previous), null);
+  const id = randomUUID();
+  assert.throws(() => sync(id, randomUUID()));
+  sync(id, repo);
+  sync(id, second);
+  assert.equal(read(id), repo);
+});

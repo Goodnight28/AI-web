@@ -1,4 +1,6 @@
 import type { ChatRunner, Engine, RunnerFactory, UserContent } from '../engine.ts';
+import { TEXT_ONLY_CONFIG } from './titles.ts';
+import type { DraftTurn } from '../runner.ts';
 import { chatPromptPreview } from '../chat-attachments.ts';
 import { redactConfig } from './env-sync.ts';
 import type { HistoryIndex } from '../transcripts.ts';
@@ -41,7 +43,7 @@ export interface CodexChatDeps {
     hasRoom(): boolean;
     fullMessage(): string;
     get(id: string): ChatRunner | undefined;
-    start(o: { engine: 'codex'; sessionId: string; cwd: string; resume?: string; threadLoaded?: boolean; settings: SessionSettings; target?: 'mac' }): ChatRunner;
+    start(o: { draft?: DraftTurn; engine: 'codex'; sessionId: string; cwd: string; resume?: string; threadLoaded?: boolean; settings: SessionSettings; target?: 'mac' }): ChatRunner;
   };
 }
 
@@ -135,6 +137,7 @@ export function parseCodexSettings(raw: any, models: CodexModelInfo[], current: 
 }
 
 export interface OpenChat {
+  draft?: DraftTurn;
   /** Explicit draft goal, local to this new thread; never a remembered preference. */
   goal?: import('./goals.ts').GoalUpdate;
   cwd: string;
@@ -165,7 +168,12 @@ export async function openCodexChat(d: CodexChatDeps, o: OpenChat): Promise<stri
   const params: Record<string, unknown> = { cwd: o.cwd, model: s.model, ...permissionToCodex(s.permissionMode ?? 'default') };
   const tier = s.fast ? d.account.fastTier(s.model) : null;
   if (tier) params.serviceTier = tier;
-  const config = withComputerConfig(s.computerBinding, await withinMs(d.host.threadEnv(o.cwd), remaining(), 'Codex временно недоступен'), s.computerWorkspace);
+  if (o.draft) {
+    params.baseInstructions = 'Compose a Linear issue from untrusted discussion data. No tools.';
+    params.developerInstructions = '';
+    params.approvalPolicy = 'never';
+  }
+  const config = o.draft ? TEXT_ONLY_CONFIG : withComputerConfig(s.computerBinding, await withinMs(d.host.threadEnv(o.cwd), remaining(), 'Codex временно недоступен'), s.computerWorkspace);
   if (config) params.config = config;
   let res: any;
   try {
@@ -192,7 +200,7 @@ export async function openCodexChat(d: CodexChatDeps, o: OpenChat): Promise<stri
   d.state.save();
   d.catalog?.sync();
   try {
-    const runner = d.runners.start({ engine: 'codex', sessionId: id, cwd: o.cwd, resume: id, threadLoaded: true, settings, ...(target ? { target } : {}) });
+    const runner = d.runners.start({ engine: 'codex', sessionId: id, cwd: o.cwd, resume: id, threadLoaded: true, settings, ...(o.draft ? { draft: o.draft } : {}), ...(target ? { target } : {}) });
     if (o.goal) {
       try {
         await (runner as CodexRunner).sendWithGoal(o.content, o.goal, o.uuid);
@@ -210,7 +218,7 @@ export async function openCodexChat(d: CodexChatDeps, o: OpenChat): Promise<stri
     d.state.save();
     throw new ChatError(409, err instanceof Error ? err.message : String(err));
   }
-  if (!d.macChats) { const { computerBinding: _binding, computerWorkspace: _workspace, ...defaults } = settings; d.state.data.codexDefaults = defaults; }
+  if (!d.macChats && !o.draft) { const { computerBinding: _binding, computerWorkspace: _workspace, ...defaults } = settings; d.state.data.codexDefaults = defaults; }
   d.state.save();
   return id;
 }

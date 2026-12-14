@@ -237,6 +237,7 @@ export class CodexRunner implements ChatRunner {
   private interrupted = false;
   /** `interrupt()` вызван, ход ещё не кончился: новые запросы разрешений не показываются */
   private interrupting = false;
+  private readonly drafting: boolean;
   private lastText = '';
   private images: string[] = [];
   private pendingMap = new Map<string, PendingEntry>();
@@ -261,6 +262,7 @@ export class CodexRunner implements ChatRunner {
   lastActivity = Date.now();
 
   constructor(opts: CodexRunnerOptions) {
+    this.drafting = Boolean(opts.draft);
     this.sessionId = opts.sessionId;
     this.cwd = opts.cwd;
     this.emit = opts.emit;
@@ -561,8 +563,8 @@ export class CodexRunner implements ChatRunner {
         cwd: this.cwd,
         model: s.model,
         effort: s.effort,
-        approvalPolicy,
-        sandboxPolicy: sandboxPolicyOf(sandbox),
+        approvalPolicy: this.drafting ? 'never' : approvalPolicy,
+        sandboxPolicy: sandboxPolicyOf(this.drafting ? 'read-only' : sandbox),
       };
       const tier = this.fastTierOf(s.model);
       if (tier) {
@@ -665,7 +667,7 @@ export class CodexRunner implements ChatRunner {
       console.error(`codex ${this.sessionId.slice(0, 8)}: запрос ${method} не по этому чату — отклонён`);
       return declineFor(method);
     }
-    if (this.closed || this.interrupting || !this.busy) {
+    if (this.drafting || this.closed || this.interrupting || !this.busy) {
       // запрос без идущего хода: карточка осталась бы висеть, а хода, который её закроет, нет
       console.error(`codex ${this.sessionId.slice(0, 8)}: запрос ${method} при закрытии, прерывании или вне хода — отклонён`);
       return cancelFor(method);

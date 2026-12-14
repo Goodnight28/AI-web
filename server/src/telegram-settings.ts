@@ -80,6 +80,7 @@ export function telegramSettingsRoutes(
   auth: Pick<AuthService, 'checkTotp' | 'isAlive'>,
   getConfig: () => Config,
   commit: (role: TelegramRole, value: TelegramBinding) => void,
+  teamBotId?: () => string,
 ) {
   const attempts = new Map<TelegramRole, Pairing>();
   // CLI configurations predating the username field need a lookup for display.
@@ -119,6 +120,7 @@ export function telegramSettingsRoutes(
   }
 
   function validateCandidate(role: TelegramRole, token: string, previous: TelegramBinding, cfg: Config) {
+    if (teamBotId?.() === botId(token)) throw new SettingsError(409, 'Этот бот используется командой.');
     const current = binding(cfg, role);
     if (current.botToken !== previous.botToken || current.chatId !== previous.chatId) {
       throw new SettingsError(409, 'Настройки бота изменились. Обновите страницу и повторите привязку.');

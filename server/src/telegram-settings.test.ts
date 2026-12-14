@@ -9,7 +9,7 @@ const privateMessage = (code: string, id = 19, update = 7) => ({
   update_id: update, message: { from: { id }, chat: { id, type: 'private' }, text: code },
 });
 
-function setup(t: TestContext) {
+function setup(t: TestContext, teamBotId?: string) {
   const app = Fastify();
   const cfg = structuredClone(DEFAULT_CONFIG);
   const owners = new Set(['A', 'B']);
@@ -36,7 +36,7 @@ function setup(t: TestContext) {
   telegramSettingsRoutes(app, {
     isAlive: hash => owners.has(hash),
     checkTotp: code => { verified.push(code); return code === '123456' ? 'ok' : code === '111111' ? 'reused' : 'wrong'; },
-  }, () => cfg, commit);
+  }, () => cfg, commit, () => teamBotId ?? '');
   t.after(() => app.close());
   function post(path: string, payload = {}, owner = 'A') {
     return app.inject({ method: 'POST', url: '/api/telegram/' + path, headers: { 'x-test-owner': owner }, payload });
@@ -175,4 +175,13 @@ test('malformed tokens never reach Telegram, and errors do not reveal submitted 
   const result = await s.post('chat/pair', { token: token(7) });
   assert.equal(result.statusCode, 503);
   assert.ok(!result.body.includes(token(7)));
+});
+
+test('private bot settings cannot bind Linear or reuse the team bot', async t => {
+  const s = setup(t, '3');
+  s.cfg.chatBot = { botToken: token(1), chatId: '981', username: 'PrivateBot' };
+  assert.equal((await s.post('linear', { groupId: -123 })).statusCode, 404);
+  assert.equal((await s.post('chat/pair', { token: token(3) })).statusCode, 409);
+  assert.deepEqual(s.commits, []);
+  assert.deepEqual(s.calls, []);
 });

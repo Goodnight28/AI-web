@@ -1,3 +1,4 @@
+import { forkPrompt } from '../lib/shared-chat';
 import { ComputerPicker, type ComputerChoice } from './ComputerPicker';
 import { defaultTarget, usesComputerFiles } from '../lib/computers';
 import { useEffect, useMemo, useRef, useState } from 'react';
@@ -15,7 +16,9 @@ import { ContextMeter, ModelEffortPicker, ModePicker } from './ChatControls';
 import { GoalStrip, useGoal } from './GoalControl';
 import { Switch } from './Switch';
 import type { GoalPatch } from '../lib/goal';
-import { IconFolder, IconMenu, IconSparkle } from './icons';
+import type { SharedChat, TeamRepo } from '../../../server/src/team/project-types';
+import { TeamRepository } from './TeamRepository';
+import { IconFolder, IconMenu, IconSparkle, IconTeam, IconLock } from './icons';
 import { useMacModels } from '../lib/mac';
 
 /** Claude's starting values: the last new chat, falling back to Claude Code's settings.json. */
@@ -32,13 +35,24 @@ function claudeStart(boot: Bootstrap) {
   };
 }
 
-export function NewChat({ onMenu }: { onMenu: () => void }) {
+export function NewChat({ onMenu, team }: {
+  onMenu: () => void;
+  team?: { key: string; name: string; source?: SharedChat; repos: TeamRepo[]; repo?: string };
+}) {
   const route = useRoute();
+  const shared = team?.source;
+  const [repoId, setRepoId] = useState(team?.repo ?? (team && !shared && team.repos.length === 1 ? team.repos[0].id : ''));
+  const [editor, setEditor] = useState<'add' | 'bind'>();
+  const [saved, setSaved] = useState<TeamRepo>();
+  const repos = team?.repos ?? [];
+  const repo = repos.find(r => r.id === repoId) ?? (saved?.id === repoId ? saved : undefined);
+
   const boot = useStore((s) => s.bootstrap);
+  const botFolder = team && boot?.telegramLinearFolder;
   const sessions = useStore((s) => s.sessions);
   const names = useStore((s) => s.projectNames);
   const [cwd, setCwd] = useState(() => {
-    if (handoff.newChatMac) return '';
+    if (team || handoff.newChatMac) return '';
     const h = handoff.newChatCwd;
     handoff.newChatCwd = undefined;
     return h || '';
@@ -62,7 +76,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
   const macModels = useMacModels(mac);
   const models = mac ? macModels.models : engineData(boot, engine).models;
   const macFiles = usesComputerFiles(computer);
-  const activeCwd = macFiles ? defaultTarget(computer)?.cwd ?? '' : mac ? macCwd ?? boot?.codexMac?.cwd ?? '' : cwd;
+  const activeCwd = repoId ? repo?.cwd || '' : macFiles ? defaultTarget(computer)?.cwd ?? '' : mac ? macCwd ?? boot?.codexMac?.cwd ?? '' : cwd;
   const resolved = models.find((m) => m.value === model)?.resolvedModel || model;
   // Codex keeps no per-model default effort of its own: the server picks it.
   const defaultEffort = engine === 'claude' ? (((resolved && boot?.defaults.modelSettings[resolved]?.effortLevel) || boot?.defaults.effortLevel) as EffortLevel | undefined) : undefined;
@@ -78,7 +92,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
     if (!boot || inited.current) return;
     inited.current = true;
     const last = boot.lastUsed || {};
-    setCwd((c) => c || last.cwd || boot.home);
+    if (!team) setCwd((c) => c || last.cwd || boot.home);
     if (last.engine === 'codex' && boot.codex?.configured) pickEngine('codex');
     else if (last.engine === 'gemini' && boot.gemini?.configured) pickEngine('gemini');
     else pickEngine('claude');
@@ -86,6 +100,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
 
   // Home and /new share this form, and navigating to /new again keeps it mounted.
   useEffect(() => {
+    if (team) return;
     const applyFolder = () => {
       if (handoff.newChatCwd === undefined || (handoff.newChatMac && !boot)) return;
       if (handoff.newChatMac) {
@@ -115,7 +130,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
       const c = claudeStart(boot);
       setModel(c.model);
       setEffort(c.effort);
-      setMode(c.mode);
+      setMode(shared ? 'plan' : c.mode);
       setFast(c.fast);
     } else {
       const { models: available, modes } = engineData(boot, e);
@@ -123,7 +138,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
       const m = available.find((m) => m.value === last.model) || available.find((m) => m.isDefault) || available[0];
       setModel(m?.value);
       setEffort(last.effort && m?.supportedEffortLevels?.includes(last.effort) ? last.effort : undefined);
-      setMode(last.permissionMode && modes.includes(last.permissionMode) ? last.permissionMode : modes.includes('bypassPermissions') ? 'bypassPermissions' : modes[0] || 'default');
+      setMode(shared ? modes.includes('plan') ? 'plan' : 'default' : last.permissionMode && modes.includes(last.permissionMode) ? last.permissionMode : modes.includes('bypassPermissions') ? 'bypassPermissions' : modes[0] || 'default');
       setFast(Boolean(last.fast && m?.supportsFastMode));
     }
   }
@@ -159,9 +174,9 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
   // Folders by the chat last started in them, not the last one that wrote.
   const recent = useMemo(() => {
     const seen = new Map<string, number>();
-    for (const s of sessions.values()) if (s.cwd && !usesComputerFiles(s.computer) && (s.target === 'mac') === mac) seen.set(s.cwd, Math.max(seen.get(s.cwd) || 0, s.createdAt));
+    for (const s of sessions.values()) if (s.cwd && s.cwd !== botFolder && !usesComputerFiles(s.computer) && (s.target === 'mac') === mac) seen.set(s.cwd, Math.max(seen.get(s.cwd) || 0, s.createdAt));
     return [...seen.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([p]) => p);
-  }, [sessions, mac]);
+  }, [sessions, mac, botFolder]);
 
   function pickDir(p: string) {
     setCwd(p);
@@ -173,7 +188,15 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
   }
 
   async function send(text: string, attachments: File[], newGoal?: GoalPatch): Promise<boolean> {
-    const dir = macFiles ? activeCwd : mac ? activeCwd.trim() : cwd.trim().replace(/^~(?=\/|$)/, boot?.home || '~');
+    if (team && !team.key) {
+      toast('Откройте проект команды заново', 'error');
+      return false;
+    }
+    if (editor || (repoId && !repo?.cwd)) {
+      toast('Сначала сохраните папку репозитория на этом сервере', 'error');
+      return false;
+    }
+    const dir = (repoId || macFiles) ? activeCwd : mac ? activeCwd.trim() : cwd.trim().replace(/^~(?=\/|$)/, boot?.home || '~');
     if (!dir) {
       toast('Укажите рабочую папку', 'error');
       return false;
@@ -181,6 +204,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
     const msgUuid = makeUuid();
     try {
       const { images, files, preview } = await encodeAttachments(attachments);
+      const outgoing = shared ? forkPrompt(shared.messages, text) : text;
       const r = await api.post<{ id: string }>('/api/sessions', {
         cwd: dir,
         model,
@@ -193,12 +217,15 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
         target: mac ? 'mac' : undefined,
         worktree: !mac && !macFiles && separateBranch ? { branch: branchName.trim() || undefined } : undefined,
         goal: engine === 'codex' && newGoal ? { objective: newGoal.objective } : undefined,
-        text,
+        teamProject: team?.key,
+        teamRepo: repoId || undefined,
+        teamTitle: shared ? 'Продолжение · ' + shared.title : undefined,
+        text: outgoing,
         uuid: msgUuid,
         images: images ?? [],
         files,
       });
-      handoff.pending = { sessionId: r.id, uuid: msgUuid, text, ...preview };
+      handoff.pending = { sessionId: r.id, uuid: msgUuid, text: outgoing, ...preview };
       if (!mac && !macFiles) rememberNewChat(engine, dir, { model, effort, permissionMode: mode, fast: engine === 'codex' ? fast && supportsFast : fast });
       navigate(`/s/${r.id}`);
       return true;
@@ -218,19 +245,51 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
           <button className="icon-btn only-mobile" onClick={onMenu} aria-label="Меню">
             <IconMenu />
           </button>
-          <h2 className="chat-title">Новый чат</h2>
+          <h2 className="chat-title">{team ? 'Новый чат команды' : 'Новый чат'}</h2>
         </div>
       </header>
       <div className="new-chat-body">
         <div className="new-chat-card">
-          {!browse && (
+          {!browse && !team && (
             <div className="new-chat-hero">
               <span className="brand-mark big"><IconSparkle size={22} /></span>
               <p>С чего начнём?</p>
             </div>
           )}
-          <ComputerPicker value={computer} onChange={(value) => { if (mac) pickComputer(false); setComputer(value); if (usesComputerFiles(value)) setBrowse(false); setCommands(undefined); }} />
-          {boot?.codexMac && !computer && (
+          <div className="chat-scope">
+            <div className="seg" role="group" aria-label="Видимость чата">
+              <button className={!team ? 'on' : ''} aria-pressed={!team} onClick={() => team && navigate('/new')}><IconLock size={15}/> Личный</button>
+              <button className={team ? 'on' : ''} aria-pressed={!!team} onClick={() => !team && navigate('/team/new')}><IconTeam size={16}/> Командный</button>
+            </div>
+            {team ? <p><button className="link-btn" onClick={() => navigate('/team')}>{team.name}</button> · Сообщения и ответы увидят все участники, включая будущих.</p>
+              : <p>Только вы видите этот чат.</p>}
+            {shared && <p>Продолжение «{shared.title}». В первый запрос войдёт история обсуждения ({shared.count} сообщ.).</p>}
+          </div>
+          {team && !mac && !macFiles && <>
+            <div className="field team-repo-choice">
+              <div className="team-project-head">
+                <label htmlFor="team-repo">Репозиторий команды</label>
+                <button className="link-btn" disabled={!!editor} onClick={() => { setBrowse(false); setEditor('add'); }}>+ Добавить репозиторий</button>
+              </div>
+              <select id="team-repo" disabled={!!editor} value={repoId} onChange={e => {
+                setRepoId(e.target.value);
+                setBrowse(false);
+                setSaved(undefined);
+              }}>
+                <option value="">Без репозитория</option>
+                {repos.map(r => <option key={r.id} value={r.id}>{r.name}</option>)}
+                {repoId && !repos.some(r => r.id === repoId) && <option value={repoId}>{repo?.name || 'Репозиторий недоступен'}</option>}
+              </select>
+              {repo && !editor && <div className="team-project-head">
+                <span>{repo.cwd || 'Укажите свою копию на этом сервере'}</span>
+                <button className="link-btn" onClick={() => setEditor('bind')}>{repo.cwd ? 'Изменить папку' : 'Выбрать папку'}</button>
+              </div>}
+            </div>
+            {editor && <TeamRepository projectKey={team.key} repo={editor === 'bind' ? repo : undefined}
+              onCancel={() => setEditor(undefined)} onBound={r => { setSaved(r); setRepoId(r.id); setEditor(undefined); }} />}
+          </>}
+          {!repoId && !editor && <ComputerPicker value={computer} onChange={(value) => { if (mac) pickComputer(false); setComputer(value); if (usesComputerFiles(value)) setBrowse(false); setCommands(undefined); }} />}
+          {!repoId && !editor && boot?.codexMac && !computer && (
             <div className="field engine-field">
               <span>Компьютер</span>
               <div className="seg" role="group" aria-label="Компьютер">
@@ -261,7 +320,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
               {engine === 'gemini' && !gemini?.loggedIn && <p className="engine-hint">Войдите через Google. <button className="link-btn" onClick={() => navigate('/settings')}>Настройки Gemini</button></p>}
             </div>
           )}
-          {!macFiles && <div className="field">
+          {!repoId && !editor && !macFiles && <div className="field">
             <label htmlFor="new-chat-cwd"><IconFolder size={14} /> {computer?.workspace === 'vps' ? 'Рабочая папка на VPS' : 'Рабочая папка'}</label>
             <div className="cwd-row">
               <input id="new-chat-cwd" ref={cwdInput} list={mac ? undefined : 'cwd-suggestions'} value={activeCwd}
@@ -272,12 +331,12 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
               </button>}
             </div>
             <datalist id="cwd-suggestions">
-              {(boot?.projects || []).map((p) => <option key={p} value={p} />)}
+              {(boot?.projects || []).filter(p => p !== botFolder).map((p) => <option key={p} value={p} />)}
             </datalist>
           </div>
           }
           {browse && !macFiles && <FolderPicker value={cwd} onPick={pickDir} onClose={() => setBrowse(false)} />}
-          {!browse && !macFiles && recent.length > 0 && (
+          {!repoId && !editor && !browse && !macFiles && recent.length > 0 && (
             <div className="recent-dirs">
               {recent.map((p) => (
                 <button key={p} className={`chip-btn${p === activeCwd ? ' on' : ''}`} onClick={() => mac ? setMacCwd(p) : setCwd(p)} title={p}>
@@ -286,7 +345,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
               ))}
             </div>
           )}
-          {!browse && !mac && !macFiles && (
+          {!editor && !browse && !mac && !macFiles && (
             <section className="new-chat-worktree">
               <div className="worktree-choice">
                 <span>Новый чат в отдельной ветке</span>
@@ -306,7 +365,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
         </div>
       </div>
       <Composer
-        draftKey="draft:new"
+        draftKey={team ? 'draft:team:' + team.key + ':' + (shared?.id ?? 'new') : 'draft:new'}
         mac={mac}
         onSend={(text, files) => send(text, files)}
         onCreateGoal={patch => send(patch.objective!, [], patch)}
@@ -321,7 +380,7 @@ export function NewChat({ onMenu }: { onMenu: () => void }) {
               .catch(() => {});
         }}
         autoFocus
-        placeholder="Опишите задачу…"
+        placeholder={team ? "Сообщение для команды…" : "Опишите задачу…"}
         goal={engine === 'codex' ? goal : undefined}
         notice={engine === 'codex' ? <GoalStrip control={goal} /> : undefined}
         meter={<ContextMeter key={engine} model={model || resolved} running={false} engine={engine} />}

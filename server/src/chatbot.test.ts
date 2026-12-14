@@ -173,3 +173,18 @@ test('the replacement security bot starts polling immediately and ignores late u
   assert.ok(polled[1].signal.aborted);
   assert.equal(security.enabled, false);
 });
+
+test('personal chat bot ignores group messages and never advertises Linear in private help', async t => {
+  const s = setup(t);
+  s.deps.alert = () => assert.fail('group messages must not trigger a private security alert');
+  for (const type of ['group', 'supergroup']) {
+    for (const text of ['/groupid@MyBot', '/task export', '@MyBot заведи задачу', 'обсуждение']) {
+      await s.handle({ message: { from: { id: 2 }, chat: { type, id: -10 }, text } });
+    }
+  }
+  assert.equal(s.calls.length, 0);
+  assert.deepEqual(s.creations, []);
+  await s.handle({ message: { from: { id: 2 }, chat: { type: 'private', id: 2 }, text: '/help' } });
+  assert.match(s.calls[0].body.text, /status/);
+  assert.doesNotMatch(s.calls[0].body.text, /groupid|Linear|\/task/);
+});

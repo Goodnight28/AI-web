@@ -7,14 +7,29 @@ import os from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
+import { TeamMembers } from './team/members.ts';
+import { generateCertificate } from './team/peers.ts';
 
 const THREAD = '11111111-1111-4111-8111-111111111111';
 const SERVER = path.join(import.meta.dirname, 'index.ts');
 const FAKE = path.join(import.meta.dirname, 'codex/fake-appserver.ts');
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
 
-async function rig(loggedIn: boolean, bot = false, restart = false) {
+async function rig(loggedIn: boolean, bot: boolean | 'group' = false, restart = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-schedule-codex-'));
+  if (bot === 'group') {
+    const root = path.join(dir, 'team', 'data');
+    fs.mkdirSync(root, { recursive: true });
+    generateCertificate(root);
+    const members = new TeamMembers(path.join(root, 'members.sqlite'));
+    members.registerOwner(2);
+    members.close();
+    fs.writeFileSync(path.join(root, 'team.json'), JSON.stringify({
+      role: 'host', botToken: '3:team', username: 'test_bot', telegramId: 2, offset: 0,
+      groupId: -101, groupName: 'Test', engine: 'codex', since: Date.now() - 5000, enabledAt: Date.now(),
+      destination: { teamKey: 'DEV', teamId: 'target', apiKey: 'test-key' },
+    }));
+  }
   const protocol = path.join(dir, 'protocol.jsonl');
   const inbox = path.join(dir, 'inbox.json');
   const telegram = path.join(dir, 'telegram.jsonl');
@@ -22,9 +37,22 @@ async function rig(loggedIn: boolean, bot = false, restart = false) {
   fs.writeFileSync(telegram, '');
   const preload = path.join(dir, 'telegram.mjs');
   fs.writeFileSync(preload, String.raw`import fs from 'node:fs';
+import path from 'node:path';
+if (${bot === 'group'}) {
+  const { TailscaleNetwork } = await import(${JSON.stringify(new URL('./team/network.ts', import.meta.url).href)});
+  TailscaleNetwork.prototype.start = async () => '100.76.0.1';
+  TailscaleNetwork.prototype.serve = async () => {};
+  TailscaleNetwork.prototype.stop = async () => {};
+}
 const inbox = ${JSON.stringify(inbox)};
 const log = ${JSON.stringify(telegram)};
 let messageId = 100;
+if (process.platform !== 'linux') {
+  // The Linux host metrics module reads /proc at startup, before Telegram can poll.
+  const read = fs.readFileSync;
+  fs.readFileSync = (file, ...args) => file === '/proc/stat' ? 'cpu 1 0 0 9 0 0 0 0' :
+    file === '/proc/meminfo' ? 'MemTotal: 1024' : read(file, ...args);
+}
 if (${restart}) {
   const originalInterval = globalThis.setInterval;
   let capture = false;
@@ -47,6 +75,10 @@ if (${restart}) {
   });
 }
 globalThis.fetch = async (url, options) => {
+  if (url === 'https://api.linear.app/graphql' && options.headers.authorization === 'test-key') {
+    fs.appendFileSync(log, JSON.stringify({method: 'Linear', body: JSON.parse(options.body)}) + '\n');
+    return Response.json({data: {issueCreate: {success: true, issue: {identifier: 'DEV-1', url: 'https://linear.app/team/issue/DEV-1'}}}});
+  }
   if (!String(url).startsWith('https://api.telegram.org/')) throw new Error('unexpected external request');
   const method = String(url).split('/').at(-1);
   const body = JSON.parse(options.body);
@@ -62,7 +94,7 @@ globalThis.fetch = async (url, options) => {
   return Response.json({ok: true, result: method === 'createForumTopic' ? {message_thread_id: 8} : {message_id: ++messageId}});
 };
 `);
-  if (bot) fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ defaults: { engine: 'codex', model: 'haiku', effort: 'max', permissionMode: 'auto' }, chatBot: { bot: '1', topics: {}, unlockedAt: Date.now(), offset: 0 } }));
+  if (bot === true) fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ defaults: { engine: 'codex', model: 'haiku', effort: 'max', permissionMode: 'auto' }, chatBot: { bot: '1', topics: {}, unlockedAt: Date.now(), offset: 0 } }));
   fs.writeFileSync(protocol, '');
   const scenario = path.join(dir, 'scenario.json');
   fs.writeFileSync(scenario, JSON.stringify({ mode: 'byMethod', handlers: {
@@ -75,14 +107,14 @@ globalThis.fetch = async (url, options) => {
     'thread/name/set': { result: {} },
     'turn/start': { result: { turn: { id: 'turn', status: 'inProgress' } }, emit: [
       { method: 'turn/started', params: { threadId: THREAD, turn: { id: 'turn', status: 'inProgress' } } },
-      { method: 'item/completed', params: { threadId: THREAD, turnId: 'turn', item: { type: 'agentMessage', id: 'answer', text: 'Готово' } } },
+      { method: 'item/completed', params: { threadId: THREAD, turnId: 'turn', item: { type: 'agentMessage', id: 'answer', text: bot === 'group' ? JSON.stringify({ title: 'Экспорт', description: 'В CSV' }) : 'Готово' } } },
       { method: 'turn/completed', params: { threadId: THREAD, turn: { id: 'turn', status: 'completed', items: [] } } },
     ] },
   } }));
   const bin = path.join(dir, 'fake-codex');
   fs.writeFileSync(bin, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(FAKE)} ${quote(scenario)}\n`, { mode: 0o755 });
-  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ port: 0, host: '127.0.0.1', disableIpAllowlist: true, codexPath: bin, claudePath: '/nonexistent/fake-claude', publicOrigins: ['http://127.0.0.1'], chatBot: { botToken: bot ? '1:fake' : '', chatId: bot ? '2' : '' } }));
-  const child = spawn(process.execPath, [...(bot || restart ? ['--import', preload] : []), SERVER], { env: { ...process.env, CLAUDE_WEB_CONFIG_DIR: dir, CLAUDE_WEB_DATA_DIR: dir, CLAUDE_CONFIG_DIR: path.join(dir, 'claude'), XDG_DATA_HOME: path.join(dir, 'xdg'), FAKE_APPSERVER_LOG: protocol }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ port: 0, host: '127.0.0.1', disableIpAllowlist: true, codexPath: bin, claudePath: '/nonexistent/fake-claude', publicOrigins: ['http://127.0.0.1'], chatBot: bot === true ? { botToken: '1:fake', chatId: '2' } : undefined }));
+  const child = spawn(process.execPath, ['--import', preload, SERVER], { env: { ...process.env, CLAUDE_WEB_CONFIG_DIR: dir, CLAUDE_WEB_DATA_DIR: dir, CLAUDE_CONFIG_DIR: path.join(dir, 'claude'), XDG_DATA_HOME: path.join(dir, 'xdg'), FAKE_APPSERVER_LOG: protocol }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   let errors = '';
   child.stderr!.on('data', (chunk) => { errors += chunk; });
   const lines = createInterface({ input: child.stdout! });
@@ -201,4 +233,26 @@ test('graceful restart waits for scheduled Codex preparation before a runner exi
     assert.equal(tasks.status, 200);
     assert.equal(tasks.body.tasks[0].lastRun, undefined);
   } finally { await r.done(); await pending; }
+});
+
+test('Telegram group discussion reaches a fresh restricted Codex chat, then Linear, then the original group', { timeout: 20_000 }, async () => {
+  const r = await rig(true, 'group');
+  try {
+    const chat = { type: 'supergroup', id: -101 };
+    const date = Math.floor(Date.now() / 1000);
+    r.update({ message: { message_id: 1, chat, date, from: { id: 3 }, text: 'Договорились об экспорте CSV' } });
+    r.update({ message: { message_id: 2, chat, date, from: { id: 2 }, text: '/task@test_bot' } });
+    const final = await r.waitTelegram(x => x.method === 'sendMessage');
+    assert.equal(final.body.chat_id, -101);
+    assert.equal(final.body.reply_parameters.message_id, 2);
+    assert.match(final.body.text, /https:\/\/linear.app\/team\/issue\/DEV-1/);
+    const linear = await r.waitTelegram(x => x.method === 'Linear');
+    const { id, ...input } = linear.body.variables.input;
+    assert.match(id, /^[0-9a-f-]{36}$/);
+    assert.deepEqual(input, { teamId: 'target', title: 'Экспорт', description: 'В CSV' });
+    const turn = r.messages().find(x => x.method === 'turn/start');
+    assert.match(turn.params.input[0].text, /Договорились об экспорте CSV/);
+    assert.doesNotMatch(JSON.stringify(r.messages()), /test-key/);
+    assert.equal(turn.params.sandboxPolicy.type, 'readOnly');
+  } finally { await r.done(); }
 });

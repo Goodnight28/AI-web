@@ -810,3 +810,16 @@ test('draft quote store isolates chats, deduplicates, enforces limit, and preser
   assert.deepEqual(readDraftQuotes(keyA), []);
   assert.equal(mem.has(`quotes:${keyA}`), false);
 });
+
+test('team chat sync strips private fields, synthetic turns, tools and reasoning before creating a local continuation', async () => {
+  const { sharedText, forkPrompt } = await moduleOf('shared-chat');
+  const messages = sharedText([
+    { kind: 'user', text: 'Готово?', files: ['private'], images: ['private'] },
+    { kind: 'assistant', blocks: [{ type: 'text', text: 'Да' }, { type: 'thinking', text: 'private' },
+      { type: 'tool_use', input: { value: 'private' } }] },
+    { kind: 'system', text: 'private' }, { kind: 'assistant', synthetic: true, blocks: [{ type: 'text', text: 'private' }] },
+  ]);
+  assert.deepEqual(messages, [{ role: 'user', text: 'Готово?' }, { role: 'assistant', text: 'Да' }]);
+  assert.doesNotMatch(forkPrompt(messages, 'Проверь'), /private/);
+  assert.ok(forkPrompt(messages, 'Проверь').endsWith('Проверь'));
+});

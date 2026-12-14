@@ -423,6 +423,7 @@ class ChatBotSession {
     const cq = u.callback_query;
     const from = m?.from || cq?.from;
     const chat = m?.chat || cq?.message?.chat;
+    if (chat?.type === 'group' || chat?.type === 'supergroup') return;
     // service messages about topics the bot itself created or renamed come back with the bot as the sender
     if (String(from?.id) === this.cfg.botToken.split(':')[0] && String(chat?.id) === this.cfg.chatId) return;
     if (String(from?.id) !== this.cfg.chatId || String(chat?.id) !== this.cfg.chatId) {

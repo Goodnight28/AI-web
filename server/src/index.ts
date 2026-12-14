@@ -33,7 +33,7 @@ import { withConnectorConfig } from './computer/config.ts';
 import { registerGoogleControl } from './google-tools.ts';
 import { registerGitHubAccount } from './github-account.ts';
 import { AgentBrowser, agentBrowserConfig, registerAgentBrowserControl, registerAgentBrowserRoutes } from './agent-browser.ts';
-import { GitChangesError, gitWorkspaceChanges, gitWorkspaceFileDiff } from './git-changes.ts';
+import { GitChangesError, gitWorkspaceChanges, gitWorkspaceFileDiff, repository } from './git-changes.ts';
 import { chatWorktreeBranch, createChatWorktree, type ChatWorktree } from './git-worktree.ts';
 import { AuthService, COOKIE_NAME } from './auth.ts';
 import { HistorySearchCursors, searchHistory, untilSearchAbort, type HistorySource } from './history-search.ts';
@@ -54,10 +54,12 @@ import { buildListItems, diffItems, engineFor, type ListItem } from './sessionli
 import type { ChatRunner, Engine } from './engine.ts';
 import type { AppServer } from './codex/appserver.ts';
 import { ChatBot, type SendResult } from './chatbot.ts';
-import { CLAUDE_DIR, CLAUDE_JSON, CODEX_HOME_DIR, CODEX_MAC_SOCKET, CONTROL_SOCKET, DEFAULT_CONFIG, WEB_DIST, cachedFile, ensureDirs, loadConfig, saveTelegramBinding, type Config } from './config.ts';
-import { RunnerManager, probe, probeUsage, type PermissionDecision } from './runner.ts';
+import { DATA_DIR, CLAUDE_DIR, CLAUDE_JSON, CODEX_HOME_DIR, CODEX_MAC_SOCKET, CONTROL_SOCKET, DEFAULT_CONFIG, WEB_DIST, cachedFile, ensureDirs, loadConfig, saveTelegramBinding, type Config } from './config.ts';
+import { RunnerManager, probe, probeUsage, type DraftTurn, type PermissionDecision } from './runner.ts';
 import { state, type EffortLevel, type PermissionMode, type ScheduledTask, type SessionSettings, type SidebarOrder } from './state.ts';
 import { Telegram, escapeHtml } from './telegram.ts';
+import { Team, teamRoutes } from './team/service.ts';
+import type { BotChoice, BotModel } from './team/models.ts';
 import { telegramSettingsRoutes } from './telegram-settings.ts';
 import { TERMINAL_ID_RE, TerminalManager } from './terminals.ts';
 import { IndexCache, SessionCatalog, LIMITS, liveProcesses, type HistoryIndex, type SessionSummary } from './transcripts.ts';
@@ -198,6 +200,15 @@ const chatbot = new ChatBot({
   webUrl: (id) => (config.publicOrigins[0] ? `${config.publicOrigins[0]}/s/${id}` : undefined),
 });
 
+const botFolder = path.join(DATA_DIR, 'telegram-linear');
+const team = new Team({
+  root: path.join(DATA_DIR, 'team'), draft: draftIssue,
+  models: engine => withinMs(botModels(engine), 12_000, 'Список моделей недоступен'),
+  history: async id => (await sessionIndex(id))?.window({ tail: 2000 }),
+  allowed: since => !auth.getLock() && auth.revokedBefore() < since,
+  reserved: id => [config.telegram, config.chatBot].some(b => b.botToken.split(':')[0] === id),
+});
+
 function applyConfig(next: Config) {
   config = next;
   telegram.syncConfig();
@@ -233,7 +244,7 @@ function send(c: Client, msg: unknown) {
   if (c.ws.readyState === 1) c.ws.send(JSON.stringify(msg));
 }
 
-function emit(sessionId: string, event: Record<string, unknown>) {
+function emit(sessionId: string, event: Record<string, unknown>, drafting = false) {
   if (event.type === 'runner' && ['closed', 'error'].includes((event.state as any)?.status)) computers.cancel(sessionId);
   if (sessionId === '*') {
     if (event.type === 'rate_limit') {
@@ -243,7 +254,8 @@ function emit(sessionId: string, event: Record<string, unknown>) {
     }
     return;
   }
-  if (engineOf(sessionId) !== 'gemini') chatbot.onEvent(sessionId, event);
+  if (event.type === 'runner' || event.type === 'turn_end') team.changed(sessionId);
+  if (!drafting && engineOf(sessionId) !== 'gemini') chatbot.onEvent(sessionId, event);
   const msg: Record<string, unknown> = { ...event, sessionId };
   // the turn's final text is for the Telegram bot; tabs read it from the transcript
   delete msg.text;
@@ -436,6 +448,7 @@ function feedSend(feed: Feed, msg: Record<string, unknown>) {
 }
 
 function markSent(feed: Feed, idx: HistoryIndex) {
+  if (feed.sentTotal !== idx.total || feed.sentEpoch !== idx.epoch) team.changed(feed.sessionId);
   feed.sentTotal = idx.total;
   feed.sentEpoch = idx.epoch;
   feed.sentResults = idx.resultCount;
@@ -580,6 +593,7 @@ function listItems(): ListItem[] {
     const binding = computers.forSession(item.id);
     return {
       ...item,
+      ...(team.inProject(item.id) ? { teamChat: true } : {}),
       cwd: binding && binding.workspace !== 'vps' ? binding.cwd : chatFolder(item.id, item.cwd) ?? null,
       ...(binding ? { computer: computers.describe(binding) } : {}),
       ...(isMacChat(item.id) ? { target: 'mac' as const } : {}),
@@ -806,9 +820,10 @@ await app.register(fastifyWebsocket, { options: { maxPayload: 1024 * 1024 } });
 // ---------- auth ----------
 
 desktopAuthRoutes(app, auth);
+teamRoutes(app, team);
 telegramSettingsRoutes(app, auth, loadConfig, (role, binding) => {
   applyConfig(saveTelegramBinding(role === 'chat' ? 'chatBot' : 'telegram', binding));
-});
+}, () => team.botId);
 
 app.get('/api/auth/status', async (req) => {
   const token = parseCookies(req.headers.cookie)[COOKIE_NAME];
@@ -908,7 +923,8 @@ app.get('/api/bootstrap', async (req) => {
     rateLimits: rateLimits(),
     activity: activity(),
     telegram: telegram.enabled,
-    projectNames: state.data.projectNames,
+    telegramLinearFolder: botFolder,
+    projectNames: projectNames(),
     limits: LIMITS,
     serverTime: Date.now(),
     access: listAccess(config.access),
@@ -1442,10 +1458,26 @@ registerGoalRoutes(app, {
 
 app.post('/api/sessions', async (req, reply) => {
   const b = (req.body || {}) as any;
+  const projectKey = b.teamProject;
+  const teamRepo = b.teamRepo;
+  if (projectKey !== undefined && (typeof projectKey !== 'string' || !projectKey || projectKey !== team.projectKey())) {
+    return fail(reply, 409, 'Проверьте подключение к команде и откройте общий проект заново.');
+  }
+  function createdChat(id: string, worktree?: ChatWorktree) {
+    if (projectKey) {
+      const title = typeof b.teamTitle === 'string' ? b.teamTitle : typeof b.text === 'string' ? b.text : '';
+      team.track(projectKey, id, title, teamRepo);
+    }
+    return newChatResponse(id, worktree);
+  }
   if (b.target !== undefined && b.target !== 'mac') return fail(reply, 400, 'Неизвестный компьютер');
   const mac = b.target === 'mac';
   const serverWorkspace = !mac && (b.computer === undefined || b.computer?.workspace === 'vps');
   let cwd = typeof b.cwd === 'string' && b.cwd.trim() && !mac ? path.resolve(b.cwd) : '';
+  if (teamRepo !== undefined && (!projectKey || !serverWorkspace || typeof teamRepo !== 'string' ||
+      !UUID_RE.test(teamRepo) || !cwd || team.folder(teamRepo) !== cwd || (await repository(cwd).catch(() => null)) !== cwd)) {
+    return fail(reply, 409, 'Проверьте локальную папку репозитория команды.');
+  }
   let computerBinding: string | undefined;
   if (serverWorkspace && (!cwd || !fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory())) return fail(reply, 400, 'Папка не существует');
   const message = buildContent(b.text, b.images);
@@ -1475,7 +1507,7 @@ app.post('/api/sessions', async (req, reply) => {
       const id = await openCodexChat(macDeps, { cwd, settings, content: saved.content!, uuid, goal });
       discard = undefined;
       void pushSessionDiffs();
-      return { id };
+      return createdChat(id);
     }
     const branch = b.worktree === undefined ? undefined : chatWorktreeBranch(b.worktree);
     const computerSettings: SessionSettings = computerBinding
@@ -1497,7 +1529,7 @@ app.post('/api/sessions', async (req, reply) => {
       // модель и усилие Codex не кладём в общие «последние»: они не подходят Claude
       state.data.defaults = { ...state.data.defaults, ...lastFolder, engine };
       state.save();
-      return newChatResponse(id, worktree);
+      return createdChat(id, worktree);
     }
     if (engine === 'gemini') {
       if (!fs.existsSync(config.geminiPath)) return fail(reply, 503, 'Antigravity CLI не установлен на сервере');
@@ -1527,7 +1559,7 @@ app.post('/api/sessions', async (req, reply) => {
       state.data.defaults = { ...state.data.defaults, ...lastFolder, engine };
       state.save();
       void pushSessionDiffs();
-      return newChatResponse(id, worktree);
+      return createdChat(id, worktree);
     }
     const defaults = cleanSettings(b);
     const settings = { ...defaults, ...computerSettings };
@@ -1552,7 +1584,7 @@ app.post('/api/sessions', async (req, reply) => {
       }
       throw err;
     }
-    return newChatResponse(id, worktree);
+    return createdChat(id, worktree);
   } catch (err) {
     if (worktree) await worktree.rollback().catch(error => console.error('[git worktree] cleanup:', error));
     if (err instanceof GitChangesError) return reply.code(err.status).send({ error: err.message, scope: 'worktree' });
@@ -1635,6 +1667,7 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
         const newId = await openCodexChat(deps, { cwd: cloned?.cwd ?? cwd, settings: forkSettings, content, uuid, fromId: id });
         forkBinding = undefined;
         discard = undefined;
+        if (team.inProject(id)) team.track(team.projectKey()!, newId, 'Продолжение чата', team.repo(id));
         return { id: newId, forked: true };
       }
       await archiveCleanup.wait(id).catch(() => {});
@@ -1663,6 +1696,7 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
         forked.send(content, uuid);
         forkBinding = undefined;
         discard = undefined;
+        if (team.inProject(id)) team.track(team.projectKey()!, newId, 'Продолжение чата', team.repo(id));
         return { id: newId, forked: true };
       }
       runner = runners.start({ sessionId: id, cwd, resume: id, settings });
@@ -1671,6 +1705,7 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
       if (!(runner instanceof CodexRunner) || !runner.continueAfterCapacity(b.turnId, savedTurnId)) return fail(reply, 409, 'Этот ход уже завершён или продолжен');
     } else if (queue) runner.enqueue(content, uuid);
     else runner.send(content, uuid);
+    team.changed(id);
     discard = undefined;
   } catch (err) {
     return sendError(reply, err);
@@ -1793,6 +1828,7 @@ app.post('/api/sessions/:id/rename', async (req, reply) => {
   if (!title) return fail(reply, 400, 'Пустое название');
   try {
     await renameChat(id, title);
+    team.changed(id, title);
   } catch (err) {
     return fail(reply, 500, (err as Error).message);
   }
@@ -1950,6 +1986,64 @@ async function sendFromBot(id: string, text: string, images: ImageIn[]): Promise
   return 'ok';
 }
 
+async function botModels(engine: Engine): Promise<BotModel[]> {
+  if (engine === 'codex') return prepareCodex(codexDeps);
+  if (engine === 'gemini') return (await geminiAccount(config.geminiPath)).models;
+  return (await getModels()).map(m => ({
+    value: m.value, displayName: m.displayName,
+    supportedEffortLevels: m.supportedEffortLevels?.length ? m.supportedEffortLevels : m.supportsEffort ? EFFORTS : [],
+  }));
+}
+
+// A Linear project name is a display label. Never resolve it as a local path.
+function projectNames() {
+  const names = state.data.projectNames;
+  return team.projectName && !names[botFolder] ? { ...names, [botFolder]: team.projectName } : names;
+}
+
+/** Separate working directory and one restricted turn, with no inherited project or computer. */
+async function draftIssue(engine: Engine, prompt: string, cancel: AbortSignal, choice: BotChoice = {}): Promise<string> {
+  const cwd = botFolder;
+  fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
+  if (team.projectName) for (const client of clients) send(client, { type: 'project_names', names: projectNames() });
+  const signal = AbortSignal.any([cancel, AbortSignal.timeout(180_000)]);
+  let finish!: DraftTurn['finish'];
+  const output = new Promise<string | undefined>(resolve => { finish = resolve; });
+  const draft = { signal, finish };
+  const abort = () => finish();
+  signal.addEventListener('abort', abort, { once: true });
+  let id: string | undefined;
+  try {
+    signal.throwIfAborted();
+    if (engine === 'codex') {
+      const models = await withinMs(prepareCodex(codexDeps), 10_000, 'Codex временно недоступен');
+      signal.throwIfAborted();
+      const settings = parseCodexSettings({ model: choice.model, effort: choice.effort, permissionMode: 'plan' }, models);
+      id = await openCodexChat(codexDeps, { cwd, content: prompt, settings, draft });
+    } else {
+      id = randomUUID();
+      const settings: SessionSettings = { engine, model: choice.model, effort: choice.effort,
+        permissionMode: engine === 'gemini' ? 'plan' : 'dontAsk' };
+      if (engine === 'gemini') geminiHistory.create(id, cwd);
+      state.data.sessionSettings[id] = settings;
+      try {
+        runners.start({ engine, sessionId: id, cwd, settings, draft }).send(prompt);
+        state.save();
+      } catch (error) {
+        delete state.data.sessionSettings[id];
+        if (engine === 'gemini') geminiHistory.discard(id);
+        throw error;
+      }
+    }
+    const result = await output;
+    if (!result || signal.aborted) throw new Error('Не удалось подготовить задачу');
+    return result;
+  } finally {
+    signal.removeEventListener('abort', abort);
+    if (id) void runners.get(id)?.close();
+  }
+}
+
 async function createFromBot(cwd: string, text: string, images: ImageIn[], engine: Engine = 'claude'): Promise<string> {
   const content = buildContent(text, images);
   if (!content) throw new Error('Пустое сообщение');
@@ -1971,13 +2065,14 @@ async function createFromBot(cwd: string, text: string, images: ImageIn[], engin
 /** Folders by their latest-created chat, newest first, with the custom group names from the sidebar. */
 function recentFolders(): { cwd: string; label: string }[] {
   const home = os.homedir();
+  const names = projectNames();
   const seen = new Set<string>();
   const out: { cwd: string; label: string }[] = [];
   for (const s of [...catalog.list(), ...codexCatalog.list()].sort((a, b) => b.createdAt - a.createdAt)) {
     const cwd = chatFolder(s.id, s.cwd);
     if (!cwd || seen.has(cwd) || !fs.existsSync(cwd)) continue;
     seen.add(cwd);
-    out.push({ cwd, label: state.data.projectNames[cwd] || cwd.replace(home, '~') });
+    out.push({ cwd, label: names[cwd] || cwd.replace(home, '~') });
   }
   if (!seen.has(home)) out.push({ cwd: home, label: '~' });
   return out;
@@ -1991,7 +2086,7 @@ app.post('/api/projects/name', async (req, reply) => {
   if (name) state.data.projectNames[cwd] = name;
   else delete state.data.projectNames[cwd];
   state.save();
-  for (const c of clients) send(c, { type: 'project_names', names: state.data.projectNames });
+  for (const c of clients) send(c, { type: 'project_names', names: projectNames() });
   return { ok: true };
 });
 
@@ -2393,6 +2488,7 @@ telegram.start();
 fs.rmSync(path.join(CODEX_HOME_DIR, 'tmp'), { recursive: true, force: true });
 codexCatalog.start();
 chatbot.start();
+void team.start();
 scheduler.start();
 fs.rmSync(CONTROL_SOCKET, { force: true }); // left by the previous run
 await control.listen({ path: CONTROL_SOCKET });
@@ -2406,7 +2502,7 @@ function shutdown() {
   stopGeminiInstall();
   stopGeminiLogin();
   stopGitHubLogin();
-  const browsersClosed = [loginBrowser.stop(), workBrowser.stop(), agentBrowser.stop()];
+  const browsersClosed = [team.close(), loginBrowser.stop(), workBrowser.stop(), agentBrowser.stop()];
   codexTitles.stop();
   runners.closeAll();
   codexCatalog.stop();
@@ -2434,7 +2530,7 @@ process.on('SIGUSR2', () => {
   console.log('restart requested: waiting for running sessions to finish');
   let idleFor = 0;
   setInterval(() => {
-    const busy = scheduler.hasPendingLaunch || runners.all().some((r) => r.busy || r.state.pending.length > 0);
+    const busy = team.busy || scheduler.hasPendingLaunch || runners.all().some((r) => r.busy || r.state.pending.length > 0);
     // A few quiet seconds in a row: a queued message starts its turn right after the last one ends.
     idleFor = busy ? 0 : idleFor + 1;
     if (idleFor >= 3) shutdown();

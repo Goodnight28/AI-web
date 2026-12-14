@@ -981,6 +981,7 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 .group-row.collapsed .group-chev { transform: none; }
 .group-icon { color: var(--muted); flex-shrink: 0; }
 .group-name { min-width: 0; }
+.group-source { background: var(--surface-2); color: var(--text-2); font-size: 10.5px; font-weight: 500; padding: 1px 5px; border-radius: 5px; }
 .group-count { margin-left: auto; font-weight: 400; font-size: 11.5px; color: var(--muted); padding-left: 6px; }
 /* the whole height of the row, so neither the title nor the price shows through; the text fades out under them */
 .row-actions { position: absolute; top: 0; right: 0; bottom: 0; display: none; align-items: center; gap: 2px; padding: 0 6px 0 24px; border-radius: inherit; background: linear-gradient(to right, transparent, var(--row-bg) 20px); }

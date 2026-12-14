@@ -735,3 +735,27 @@ for (const workspace of [undefined, 'vps'] as const) test(`connected computer us
     assert.equal(r.st.data.codexDefaults?.computerWorkspace, undefined);
   } finally { r.done(); }
 });
+
+test('Linear draft gets one read-only result without project MCPs or changes to chat defaults', async () => {
+  const text = '{"title":"test","description":"draft"}';
+  const r = rig([[
+    { expect: { method: 'thread/start', params: { model: 'gpt-x', approvalPolicy: 'never', sandbox: 'read-only' } }, reply: { result: { thread: { id: T } } } },
+    { ...turnStart({ model: 'gpt-x', effort: 'high', approvalPolicy: 'never', sandboxPolicy: { type: 'readOnly', networkAccess: false } }), emit: [
+      { method: 'turn/started', params: { threadId: T, turn: { id: 't1' } } },
+      { method: 'item/completed', params: { threadId: T, turnId: 't1', item: { type: 'agentMessage', id: 'a', text } } },
+      { method: 'turn/completed', params: { threadId: T, turn: { id: 't1', status: 'completed' } } },
+    ] },
+  ]], { projectEnv: async () => { throw new Error('must not inherit tools'); } });
+  try {
+    let output: string | undefined;
+    const draft = { signal: new AbortController().signal, finish: (value?: string) => { output = value; } };
+    await openCodexChat(r.deps, { cwd: r.dir, settings: { model: 'gpt-x', effort: 'high', permissionMode: 'plan' }, content: 'draft', draft });
+    await waitFor(() => output !== undefined, 'result');
+    assert.equal(output, text);
+    const config = r.proto(1).find(x => x.method === 'thread/start').params.config;
+    assert.deepEqual(config.mcp_servers, {});
+    assert.equal(config['features.shell_tool'], false);
+    assert.deepEqual(r.st.data.sessionSettings[T], { model: 'gpt-x', effort: 'high', permissionMode: 'plan', engine: 'codex' });
+    assert.equal(r.st.data.codexDefaults, undefined);
+  } finally { r.done(); }
+});

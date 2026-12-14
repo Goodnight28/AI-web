@@ -424,6 +424,7 @@ export class GeminiRunner implements ChatRunner {
       geminiHistory.setContext(this.sessionId, this.state.context);
       this.emit();
     } else if (this.turnId && (update.sessionUpdate === 'tool_call' || update.sessionUpdate === 'tool_call_update')) {
+      if (this.opts.draft) return this.opts.draft.finish();
       this.upsertToolCall(update);
     } else if (this.turnId && update.sessionUpdate === 'plan') {
       this.upsertPlan(update.entries);
@@ -475,7 +476,7 @@ export class GeminiRunner implements ChatRunner {
   }
 
   private permission({ sessionId, toolCall, options }: RequestPermissionRequest): Promise<RequestPermissionResponse> {
-    if (sessionId !== this.nativeId || !this.turnId || this.interrupted) return Promise.resolve(cancelled);
+    if (this.opts.draft || sessionId !== this.nativeId || !this.turnId || this.interrupted) return Promise.resolve(cancelled);
     const merged = mergeToolCall(this.tools.get(toolCall.toolCallId), toolCall);
     if (this.tools.has(toolCall.toolCallId)) this.upsertToolCall(toolCall);
     const { name, input } = normalizeGeminiTool(merged);

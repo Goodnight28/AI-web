@@ -17,6 +17,8 @@ import { WorkBrowserPage } from './components/WorkBrowserPage';
 import { NewChat } from './components/NewChat';
 import { UsagePage } from './components/UsagePage';
 import { SystemPage } from './components/SystemPage';
+import { TeamProject } from './components/TeamProject';
+import { TeamSpaceProvider } from './components/TeamSpace';
 import { SettingsPage } from './components/SettingsPage';
 import { ScheduleForm, SchedulesPage } from './components/SchedulesPage';
 
@@ -131,6 +133,9 @@ export function App() {
     case 'usage':
       main = <UsagePage key={route.engine} engine={route.engine} onMenu={openMenu} />;
       break;
+    case 'team':
+      main = <TeamProject key={JSON.stringify(route)} onMenu={openMenu} route={route} />;
+      break;
     case 'system':
       main = <SystemPage onMenu={openMenu} />;
       break;
@@ -154,12 +159,12 @@ export function App() {
   }
 
   return (
-    <div className={`shell${drawer ? ' drawer-open' : ''}`}>
+    <TeamSpaceProvider><div className={`shell${drawer ? ' drawer-open' : ''}`}>
       <Sidebar onClose={() => setDrawer(false)} />
       <div className="scrim" onClick={() => setDrawer(false)} />
       <main className="main">{main}</main>
       <Toasts />
       <UpdateBanner />
-    </div>
+    </div></TeamSpaceProvider>
   );
 }

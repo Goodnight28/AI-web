@@ -1,0 +1,149 @@
+import { randomUUID } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+import type WebSocket from 'ws';
+import { control } from './failover.ts';
+
+const LIMIT = 512 * 1024;
+const PART = 32 * 1024;
+export class ProjectError extends Error {}
+
+export function repoName(value: unknown) {
+  const name = typeof value === 'string' ? value.trim() : '';
+  if (!/^[\p{L}\p{N}_][\p{L}\p{N}_. -]{0,79}$/u.test(name)) throw new ProjectError('Укажите короткое название репозитория без пути и URL.');
+  return name;
+}
+
+function cleanMessages(raw: unknown) {
+  if (!Array.isArray(raw) || !raw.length || raw.length > 2000) throw new ProjectError('В чате должно быть от 1 до 2000 сообщений.');
+  const messages = raw.map(({ role, text }) => {
+    if (!['user', 'assistant'].includes(role) || typeof text !== 'string' || !text.trim()) throw new ProjectError('Проверьте текст сообщений.');
+    return { role, text };
+  });
+  const result = JSON.stringify(messages);
+  if (Buffer.byteLength(result) > LIMIT - 4096) throw new ProjectError('Текст чата превышает лимит 508 КБ.');
+  return result;
+}
+
+// Explicit text snapshots only. No local paths, agent sessions, tool output or executable actions.
+export class TeamProject {
+  private db: DatabaseSync;
+
+  constructor(path: string) {
+    this.db = new DatabaseSync(path);
+    this.db.exec(`PRAGMA secure_delete = ON;
+      CREATE TABLE IF NOT EXISTS removed(id TEXT PRIMARY KEY) STRICT;
+      CREATE TABLE IF NOT EXISTS repos(id TEXT PRIMARY KEY, name TEXT UNIQUE COLLATE NOCASE NOT NULL) STRICT;
+      CREATE TABLE IF NOT EXISTS chats(
+        id TEXT PRIMARY KEY, title TEXT NOT NULL, author INTEGER NOT NULL,
+        updated INTEGER NOT NULL, count INTEGER NOT NULL, messages TEXT NOT NULL
+      ) STRICT`);
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('chats') WHERE name = 'repo'").get()) {
+      this.db.exec('ALTER TABLE chats ADD COLUMN repo TEXT');
+    }
+  }
+
+  run(sender: number, owner: number, body: any) {
+    if (body.action === 'list') {
+      return {
+        repos: this.db.prepare('SELECT id, name FROM repos ORDER BY name').all(),
+        chats: this.db.prepare('SELECT id, title, author, updated, count, repo FROM chats ORDER BY updated DESC').all(),
+      };
+    }
+    if (body.action === 'addRepo') {
+      const name = repoName(body.name);
+      const found = this.db.prepare('SELECT id, name FROM repos WHERE name = ?').get(name);
+      if (found) return { repo: found };
+      if (Number(this.db.prepare('SELECT count(*) AS n FROM repos').get()!.n) >= 100) throw new ProjectError('В команде уже 100 репозиториев.');
+      const repo = { id: randomUUID(), name };
+      this.db.prepare('INSERT INTO repos VALUES (?, ?)').run(repo.id, name);
+      return { repo };
+    }
+    const id = typeof body.id === 'string' ? body.id : '';
+    const existing = id && this.db.prepare('SELECT * FROM chats WHERE id = ?').get(id);
+    const syncing = body.action === 'sync';
+    if (syncing && !/^[0-9a-f-]{36}$/.test(id)) throw new ProjectError('Неверный ID чата.');
+    if (syncing && this.db.prepare('SELECT 1 FROM removed WHERE id = ?').get(id)) return { deleted: true };
+    if (!syncing && id && !existing) throw new ProjectError('Чат удалён.');
+    if (body.action === 'read' && existing) {
+      return { chat: { ...existing, messages: JSON.parse(String(existing.messages)) } };
+    }
+    if (body.action === 'delete' && existing && (owner === sender || existing.author === sender)) {
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        this.db.prepare('INSERT OR IGNORE INTO removed VALUES (?)').run(id);
+        this.db.prepare('DELETE FROM chats WHERE id = ?').run(id);
+        this.db.exec('COMMIT');
+      } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+      return { deleted: true };
+    }
+    if (!syncing || (existing && existing.author !== sender)) throw new ProjectError('Нет доступа к изменению чата.');
+    const repo = existing ? existing.repo : body.repo ?? null;
+    if (repo !== null && (typeof repo !== 'string' || !this.db.prepare('SELECT 1 FROM repos WHERE id = ?').get(repo))) {
+      throw new ProjectError('Репозиторий не найден в команде.');
+    }
+    const title = typeof body.title === 'string' ? body.title.trim() : '';
+    if (!title || title.length > 180) throw new ProjectError('Введите название до 180 символов.');
+    if (!existing && Number(this.db.prepare('SELECT count(*) AS n FROM chats').get()!.n) >= 300) {
+      throw new ProjectError('В проекте уже 300 чатов. Удалите ненужные.');
+    }
+    const messages = cleanMessages(body.messages);
+    if (existing && existing.title === title && existing.messages === messages) return { id };
+
+    this.db.prepare('INSERT OR REPLACE INTO chats(id, title, author, updated, count, messages, repo) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
+      id, title, sender, Math.max(Date.now(), existing ? Number(existing.updated) + 1 : 0), body.messages.length, messages, repo);
+    return { id };
+  }
+
+  close() { this.db.close(); }
+}
+
+function send(ws: WebSocket, id: string, value: unknown) {
+  const bytes = Buffer.from(JSON.stringify(value));
+  if (bytes.length > LIMIT) throw new ProjectError('Слишком много текста. Выберите меньше сообщений.');
+  if (ws.readyState !== 1 || ws.bufferedAmount > 2 * LIMIT) throw new ProjectError('Сервер занят или недоступен.');
+  for (let offset = 0; offset < bytes.length; offset += PART) {
+    control(ws, { op: 'project', id, data: bytes.subarray(offset, offset + PART).toString('base64'), last: offset + PART >= bytes.length });
+  }
+}
+
+// Parts of one message are sent synchronously in order. Never buffer more than one bounded message per peer.
+export class ProjectChannel {
+  private waiting = new Map<string, (result: any) => void>();
+  private partial = new WeakMap<WebSocket, { id: string; chunks: Buffer[] }>();
+
+  request(ws: WebSocket, body: unknown) {
+    if (this.waiting.size >= 8) throw new ProjectError('Дождитесь загрузки чатов.');
+    const id = randomUUID();
+    send(ws, id, body);
+    return new Promise<any>((resolve, reject) => {
+      const stop = () => done({ error: 'Нет связи с сервером проекта. Обновите список чатов.' });
+      const timer = setTimeout(stop, 12_000);
+      const done = (result: any) => {
+        clearTimeout(timer);
+        ws.off('close', stop);
+        this.waiting.delete(id);
+        if (result?.error) reject(new ProjectError(String(result.error).slice(0, 200)));
+        else resolve(result);
+      };
+      this.waiting.set(id, done);
+      ws.once('close', stop);
+    });
+  }
+
+  receive(ws: WebSocket, part: any, handler?: (body: any) => unknown) {
+    const { id, data, last } = part;
+    if (typeof id !== 'string' || id.length !== 36 || typeof data !== 'string' || data.length > 44000) throw Error();
+    if (!handler && !this.waiting.has(id)) return;
+    const partial = this.partial.get(ws);
+    const chunks = partial?.id === id ? partial.chunks : [];
+    const bytes = Buffer.from(data, 'base64');
+    if (chunks.length >= LIMIT / PART || bytes.length > PART || (!last && bytes.length !== PART)) throw Error();
+    chunks.push(bytes);
+    if (!last) return this.partial.set(ws, { id, chunks });
+    this.partial.delete(ws);
+    const value = JSON.parse(Buffer.concat(chunks).toString());
+    if (!handler) return this.waiting.get(id)?.(value);
+    try { send(ws, id, handler(value)); }
+    catch (e) { send(ws, id, { error: e instanceof ProjectError ? e.message : 'Не удалось изменить проект.' }); }
+  }
+}

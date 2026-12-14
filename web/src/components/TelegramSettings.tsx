@@ -3,6 +3,7 @@ import { api, ApiError } from '../lib/api';
 import { copyWithToast } from '../lib/markdown';
 import { toast } from '../lib/toast';
 import { IconBot, IconCopy, IconShield } from './icons';
+import { TeamSettings } from './TeamSettings';
 import './TelegramSettings.css';
 
 const botNames = { chat: 'Чаты с Claude и Codex', security: 'Уведомления безопасности' };
@@ -130,7 +131,7 @@ function TelegramCard({ role, connection, onChange, reload }: {
         <p>Получите токен отдельного бота у <a href="https://t.me/BotFather" target="_blank" rel="noopener noreferrer">@BotFather</a> и вставьте его сюда.</p>
         {connection.connected && <p>Текущий бот работает до подтверждения замены.</p>}
         <label>Токен бота<input name="token" type="password" autoComplete="off" spellCheck={false} autoFocus required disabled={busy} /></label>
-      </> : <p>{security ? 'Отключить бота? Уведомления о входах в Telegram перестанут приходить.' : 'Отключить бота? Обмен сообщениями между веб-чатами и Telegram прекратится.'}</p>}
+      </> : <p>{security ? 'Отключить бота? Уведомления о входах в Telegram перестанут приходить.' : 'Отключить бота? Обмен сообщениями между веб-чатами и Telegram прекратится. Командный бот работает отдельно.'}</p>}
       {security && connection.connected && <label>Свежий код 2FA из приложения<input className="telegram-totp" name="totp" type="text" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} placeholder="000000" autoFocus={form === 'disconnect'} required disabled={busy} /></label>}
       <div className="settings-actions">
         <button type="submit" className={`btn ${form === 'pair' ? 'btn-primary' : 'btn-danger'}`} disabled={busy}>
@@ -179,8 +180,11 @@ export function TelegramSettings() {
 
   return <section className="settings-section" aria-labelledby="settings-telegram">
     <h3 id="settings-telegram">Telegram</h3>
-    {connections && <div className="telegram-cards">{(['chat', 'security'] as const).map((role) =>
-      <TelegramCard key={role} role={role} connection={connections[role]} onChange={onChange} reload={reload} />)}</div>}
+    {connections && <div className="telegram-cards">
+      <TelegramCard role="chat" connection={connections.chat} onChange={onChange} reload={reload} />
+      <TeamSettings />
+      <TelegramCard role="security" connection={connections.security} onChange={onChange} reload={reload} />
+    </div>}
     {!connections && !error && <p className="settings-description" role="status">Проверяем подключения…</p>}
     {error && <p className="settings-account-error" role="alert">{error}<button className="link-btn" onClick={reload}>Повторить</button></p>}
   </section>;

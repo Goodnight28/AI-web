@@ -11,6 +11,7 @@ export interface UsageBucket {
 export type Engine = 'claude' | 'codex' | 'gemini';
 
 export interface SessionItem {
+  teamChat?: boolean;
   id: string;
   /** absent means 'claude' */
   engine?: Engine;
@@ -332,6 +333,7 @@ export interface Bootstrap {
   rateLimits: RateLimits | null;
   activity: Record<string, { status: RunnerStatus; pending: number }>;
   telegram: boolean;
+  telegramLinearFolder?: string;
   serverTime?: number;
   projectNames?: Record<string, string>;
   /** absent while an older server is still running */

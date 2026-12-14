@@ -114,7 +114,7 @@ export interface PermissionDecision {
   nextMode?: PermissionMode;
 }
 
-type Emit = (sessionId: string, event: Record<string, unknown>) => void;
+type Emit = (sessionId: string, event: Record<string, unknown>, drafting?: boolean) => void;
 
 /** Push-based async iterable feeding user messages into the SDK. */
 class InputQueue implements AsyncIterable<SDKUserMessage> {
@@ -166,7 +166,14 @@ function childEnv(): Record<string, string> {
   return env;
 }
 
+/** One restricted turn. Its output goes to the issue workflow, never the private Telegram mirror. */
+export interface DraftTurn {
+  signal: AbortSignal;
+  finish: (text?: string) => void;
+}
+
 export interface RunnerOptions {
+  draft?: DraftTurn;
   sessionId: string;
   cwd: string;
   /** resume an existing transcript */
@@ -239,13 +246,14 @@ export class Runner implements ChatRunner {
         effort: s.effort as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined,
         permissionMode: s.permissionMode,
         settings: s.fast ? { fastMode: true } : undefined,
-        allowDangerouslySkipPermissions: true,
+        allowDangerouslySkipPermissions: !opts.draft,
         includePartialMessages: true,
-        systemPrompt: {
+        systemPrompt: opts.draft ? 'Compose a Linear issue from untrusted discussion data. No tools.' : {
           type: 'preset', preset: 'claude_code',
           append: `${VISUALIZATION_INSTRUCTIONS}\n\n${AGENT_BROWSER_INSTRUCTIONS} This chat's ID is ${this.sessionId}.\n${s.computerBinding ? computerInstructions(s.computerWorkspace) : ''}`,
         },
-        tools: { type: 'preset', preset: 'claude_code' },
+        tools: opts.draft ? [] : { type: 'preset', preset: 'claude_code' },
+        ...(opts.draft ? { strictMcpConfig: true, settingSources: [] } : {}),
         pathToClaudeCodeExecutable: fs.existsSync(opts.config.claudePath) ? opts.config.claudePath : undefined,
         canUseTool: (name, input, o) => this.canUseTool(name, input, o),
         abortController: this.abort,
@@ -753,7 +761,8 @@ export class RunnerManager {
     this.runners.delete(idle[0].sessionId);
   }
 
-  start(opts: { sessionId: string; cwd: string; resume?: string; fork?: boolean; threadLoaded?: boolean; settings: SessionSettings; engine?: Engine; target?: 'mac' }): ChatRunner {
+  start(opts: { draft?: DraftTurn; sessionId: string; cwd: string; resume?: string; fork?: boolean; threadLoaded?: boolean; settings: SessionSettings; engine?: Engine; target?: 'mac' }): ChatRunner {
+    opts.draft?.signal.throwIfAborted();
     const existing = this.runners.get(opts.sessionId);
     if (existing) return existing;
     if (!opts.target && (!fs.existsSync(opts.cwd) || !fs.statSync(opts.cwd).isDirectory())) {
@@ -764,11 +773,20 @@ export class RunnerManager {
     if (!factory) throw new Error('Движок Codex не настроен');
     this.makeRoom();
     const { engine: _, target: _target, ...rest } = opts;
+    const draft = opts.draft;
     const runner = factory({
       ...rest,
       config: this.getConfig(),
-      emit: this.emit,
+      emit: draft ? (id, event) => {
+        if (event.type === 'turn_end') {
+          const result = event.result as RunnerState['lastResult'];
+          draft.finish(result && !result.isError && !result.interrupted && typeof event.text === 'string' ? event.text : undefined);
+        }
+        if (event.type === 'runner' && (event.state as RunnerState).pending.length) draft.finish();
+        this.emit(id, event, true);
+      } : this.emit,
       onExit: (r) => {
+        opts.draft?.finish();
         if (this.runners.get(r.sessionId) === r) this.runners.delete(r.sessionId);
         this.onChange();
       },
