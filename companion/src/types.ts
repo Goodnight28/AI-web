@@ -46,7 +46,7 @@ export interface Bridge {
   vpsAccount(account: { username: string; password: string; code: string }): Promise<Snapshot>;
   chatReload(): Promise<Snapshot>;
   browserLogin(action: 'start' | 'open' | 'cancel'): Promise<Snapshot>;
-  update(action: 'check' | 'download' | 'install'): Promise<Snapshot>;
+  update(action: 'check' | 'download' | 'install' | 'dismiss-whats-new'): Promise<Snapshot>;
   autoUpdates(enabled: boolean): Promise<Snapshot>;
   addRoot(): Promise<Snapshot>; openRoot(id: string): Promise<void>; discover(): Promise<Snapshot>;
   connect(): Promise<Snapshot>; disconnect(): Promise<Snapshot>;

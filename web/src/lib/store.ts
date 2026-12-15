@@ -5,7 +5,7 @@ import { api } from './api';
 import { socket } from './ws';
 import type { SidebarOrder } from './order';
 import { toast } from './toast';
-import type { AccessToggle, Activity, Bootstrap, CodexLimits, Engine, RateLimits, ScheduledTask, SessionItem, SessionSettings, SystemNow, TerminalItem } from './types';
+import type { AccessToggle, Activity, Bootstrap, CodexLimits, Engine, RateLimits, ScheduledTask, SessionItem, SessionSettings, SystemNow, TerminalItem, UpdateStatus } from './types';
 
 interface GlobalState {
   computers: ComputerInfo[];
@@ -20,6 +20,8 @@ interface GlobalState {
   connected: boolean;
   /** the server has a newer frontend build than the one running in this tab */
   updateAvailable: boolean;
+  /** server auto-update status, release history, and pending "What's new" */
+  updates: UpdateStatus | null;
   /** custom sidebar group names by working directory */
   projectNames: Record<string, string>;
   sidebarOrder: SidebarOrder;
@@ -66,6 +68,7 @@ let state: GlobalState = {
   system: null,
   connected: false,
   updateAvailable: false,
+  updates: null,
   projectNames: {},
   sidebarOrder: { groups: [], chats: {} },
   terminals: [],
@@ -173,7 +176,15 @@ export async function loadBootstrap() {
   // the zone tells the server what "12:00" means for scheduled tasks set up from the command line
   const b = await api.get<Bootstrap>(`/api/bootstrap?tz=${encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone)}`);
   if (b.serverTime) clockOffset = b.serverTime - Date.now();
-  set({ computers: b.computers ?? [], bootstrap: b, activity: b.activity, rateLimits: b.rateLimits, projectNames: b.projectNames || {}, access: b.access || [] });
+  set({
+    computers: b.computers ?? [],
+    bootstrap: b,
+    activity: b.activity,
+    rateLimits: b.rateLimits,
+    projectNames: b.projectNames || {},
+    access: b.access || [],
+    ...(b.updates ? { updates: b.updates } : {}),
+  });
   if (activeChatKey && isTabVisible() && b.activity[activeChatKey]?.repliedAt) {
     markChatSeen(activeChatKey, b.activity[activeChatKey].repliedAt);
   }
@@ -210,6 +221,23 @@ export function setAccessToggles(access: AccessToggle[]) {
 
 export function setTerminals(terminals: TerminalItem[]) {
   set({ terminals });
+}
+
+export function setUpdates(updates: UpdateStatus) {
+  set({ updates });
+}
+
+export async function markWhatsNewSeen() {
+  const cur = state.updates;
+  if (cur?.pendingWhatsNew) {
+    set({ updates: { ...cur, pendingWhatsNew: null } });
+  }
+  try {
+    const next = await api.post<UpdateStatus>('/api/updates/seen', {});
+    set({ updates: next });
+  } catch {
+    // non-fatal
+  }
 }
 
 export function patchSession(id: string, patch: Partial<SessionItem>) {
@@ -253,11 +281,19 @@ export function startGlobalFeed() {
   socket.on((msg) => {
     switch (msg.type) {
       case 'hello':
-        set({ activity: msg.activity, rateLimits: msg.rateLimits ?? state.rateLimits, system: msg.system ?? state.system });
+        set({
+          activity: msg.activity,
+          rateLimits: msg.rateLimits ?? state.rateLimits,
+          system: msg.system ?? state.system,
+          ...(msg.updates ? { updates: msg.updates } : {}),
+        });
         if (activeChatKey && isTabVisible() && msg.activity?.[activeChatKey]?.repliedAt) {
           markChatSeen(activeChatKey, msg.activity[activeChatKey].repliedAt);
         }
         checkBuild(msg.build);
+        break;
+      case 'update_status':
+        if (msg.status) set({ updates: msg.status });
         break;
       case 'build':
         checkBuild(msg.build);

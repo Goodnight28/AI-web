@@ -1,0 +1,192 @@
+name: Release AI-web
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Явная версия X.Y.Z (оставьте пустым для автоинкремента)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-main
+  cancel-in-progress: false
+
+jobs:
+  release-vps:
+    name: Build & Publish VPS Release
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      commit: ${{ steps.meta.outputs.commit }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Fetch latest release metadata
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          LATEST_TAG="$(gh release list --limit 1 --exclude-drafts --exclude-pre-releases --json tagName -q '.[0].tagName // ""' || true)"
+          echo "tag=${LATEST_TAG}" >> "$GITHUB_OUTPUT"
+          if [ -n "$LATEST_TAG" ]; then
+            gh release download "$LATEST_TAG" -p 'vps-update.json' -O prev-vps-update.json || true
+          fi
+
+      - name: Prepare version and release notes
+        id: meta
+        env:
+          LATEST_RELEASE_TAG: ${{ steps.latest.outputs.tag }}
+          RELEASE_VERSION: ${{ inputs.version }}
+          PREV_MANIFEST_PATH: prev-vps-update.json
+        run: |
+          node scripts/prepare-release.mjs --out-dir dist/release
+
+      - name: Install dependencies (web & server)
+        run: |
+          npm --prefix web ci
+          npm --prefix server ci
+
+      - name: Typecheck & test server
+        run: |
+          npm --prefix server run typecheck
+          npm --prefix server test
+
+      - name: Typecheck web
+        run: |
+          npm --prefix web run typecheck
+
+      - name: Package VPS release & manifest
+        env:
+          AI_WEB_UPDATE_PRIVATE_KEY: ${{ secrets.AI_WEB_UPDATE_PRIVATE_KEY }}
+        run: |
+          node scripts/build-vps-update.mjs \
+            --meta dist/release/release-meta.json \
+            --out-dir dist/release \
+            --repo "${{ github.repository }}"
+
+      - name: Upload release metadata artifact for macOS job
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-meta
+          path: |
+            dist/release/release-meta.json
+            dist/release/release-notes.md
+          retention-days: 1
+
+      - name: Publish GitHub Release (VPS)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          VERSION="${{ steps.meta.outputs.version }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" \
+              --title "AI-web ${VERSION}" \
+              --notes-file dist/release/release-notes.md
+            gh release upload "$TAG" \
+              dist/release/vps-release.tar.gz \
+              dist/release/vps-update.json \
+              dist/release/update-vps.sh \
+              dist/release/release-notes.md \
+              --clobber
+          else
+            gh release create "$TAG" \
+              dist/release/vps-release.tar.gz \
+              dist/release/vps-update.json \
+              dist/release/update-vps.sh \
+              dist/release/release-notes.md \
+              --title "AI-web ${VERSION}" \
+              --notes-file dist/release/release-notes.md \
+              --target "${{ github.sha }}"
+          fi
+
+  release-mac:
+    name: Build & Publish macOS App
+    needs: release-vps
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: companion/src-tauri
+
+      - name: Download release metadata
+        uses: actions/download-artifact@v4
+        with:
+          name: release-meta
+          path: dist/release
+
+      - name: Stamp companion version
+        env:
+          RELEASE_VERSION: ${{ needs.release-vps.outputs.version }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const file = "companion/package.json";
+            const pkg = JSON.parse(fs.readFileSync(file, "utf8"));
+            pkg.version = process.env.RELEASE_VERSION;
+            fs.writeFileSync(file, JSON.stringify(pkg, null, 2) + "\n");
+          '
+
+      - name: Install dependencies
+        run: |
+          npm --prefix web ci
+          npm --prefix server ci
+          npm --prefix companion ci
+
+      - name: Package macOS app, DMG, and update manifest
+        env:
+          AI_WEB_RELEASE_META_FILE: ${{ github.workspace }}/dist/release/release-meta.json
+          AI_WEB_RELEASE_BASE_URL: https://github.com/${{ github.repository }}/releases/download/${{ needs.release-vps.outputs.tag }}
+          AI_WEB_RELEASE_OUT_DIR: ${{ github.workspace }}/dist/mac-release
+          AI_WEB_UPDATE_PRIVATE_KEY: ${{ secrets.AI_WEB_UPDATE_PRIVATE_KEY }}
+        run: |
+          npm --prefix companion run package
+          npm --prefix companion run dmg -- --local
+          node companion/scripts/update-release.mjs \
+            --base-url "$AI_WEB_RELEASE_BASE_URL" \
+            --out-dir "$AI_WEB_RELEASE_OUT_DIR" \
+            --meta "$AI_WEB_RELEASE_META_FILE"
+
+      - name: Upload macOS assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ needs.release-vps.outputs.tag }}"
+          VERSION="${{ needs.release-vps.outputs.version }}"
+          DMG="companion/release/AI-web-Connect-${VERSION}-mac-arm64.dmg"
+          cp "$DMG" "dist/mac-release/AI-web-Connect-${VERSION}-mac-arm64.dmg"
+          cp "$DMG" "dist/mac-release/AI-web-Connect-mac-arm64.dmg"
+          gh release upload "$TAG" \
+            "dist/mac-release/AI-web-${VERSION}-mac-arm64.zip" \
+            "dist/mac-release/ai-web-mac-arm64-update.json" \
+            "dist/mac-release/AI-web-Connect-${VERSION}-mac-arm64.dmg" \
+            "dist/mac-release/AI-web-Connect-mac-arm64.dmg" \
+            --clobber

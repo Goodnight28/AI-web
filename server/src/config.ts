@@ -66,7 +66,16 @@ export interface Config {
     /** Command prefix; `on|off <id>` is appended. */
     helper: string[];
   };
+  /** Automatic VPS updates from GitHub Releases (or a custom signed feed). */
+  updates: {
+    autoUpdate: boolean;
+    feedUrl: string;
+    checkIntervalMinutes: number;
+    allowGitCheckoutUpdate: boolean;
+  };
 }
+
+export const DEFAULT_UPDATE_FEED_URL = 'https://github.com/Goodnight28/AI-web/releases/latest/download/vps-update.json';
 
 export const DEFAULT_CONFIG: Config = {
   host: '127.0.0.1',
@@ -90,6 +99,12 @@ export const DEFAULT_CONFIG: Config = {
     tailscaleNet: '/sys/class/net/tailscale0',
     tailscaleBin: '/usr/sbin/tailscaled',
     helper: ['sudo', '-n', '/usr/local/sbin/claude-web-access'],
+  },
+  updates: {
+    autoUpdate: true,
+    feedUrl: DEFAULT_UPDATE_FEED_URL,
+    checkIntervalMinutes: 15,
+    allowGitCheckoutUpdate: false,
   },
 };
 
@@ -128,6 +143,7 @@ export function loadConfig(): Config {
     telegram: { ...DEFAULT_CONFIG.telegram, ...raw.telegram },
     chatBot: { ...DEFAULT_CONFIG.chatBot, ...raw.chatBot },
     access: { ...DEFAULT_CONFIG.access, ...raw.access },
+    updates: { ...DEFAULT_CONFIG.updates, ...raw.updates },
   };
 }
 

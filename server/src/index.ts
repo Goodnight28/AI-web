@@ -55,7 +55,8 @@ import { buildListItems, diffItems, engineFor, type ListItem } from './sessionli
 import type { ChatRunner, Engine } from './engine.ts';
 import type { AppServer } from './codex/appserver.ts';
 import { ChatBot, type SendResult } from './chatbot.ts';
-import { DATA_DIR, CLAUDE_DIR, CLAUDE_JSON, CODEX_HOME_DIR, CODEX_MAC_SOCKET, CONTROL_SOCKET, DEFAULT_CONFIG, WEB_DIST, cachedFile, ensureDirs, loadConfig, saveTelegramBinding, type Config } from './config.ts';
+import { DATA_DIR, CLAUDE_DIR, CLAUDE_JSON, CODEX_HOME_DIR, CODEX_MAC_SOCKET, CONTROL_SOCKET, DEFAULT_CONFIG, WEB_DIST, cachedFile, ensureDirs, loadConfig, saveConfig, saveTelegramBinding, type Config } from './config.ts';
+import { ServerUpdater } from './updater.ts';
 import { RunnerManager, probe, probeUsage, type DraftTurn, type PermissionDecision } from './runner.ts';
 import { state, type EffortLevel, type PermissionMode, type ScheduledTask, type SessionSettings, type SidebarOrder } from './state.ts';
 import { Telegram, escapeHtml } from './telegram.ts';
@@ -973,8 +974,54 @@ app.get('/api/bootstrap', async (req) => {
     codex: await codexBootstrap(),
     codexMac: config.codexMac && typeof config.codexMac.cwd === 'string' ? { cwd: config.codexMac.cwd } : undefined,
     gemini: await gemini,
+    updates: serverUpdater.status(),
   };
 });
+
+// ---------- automatic server updates & release notes ----------
+
+const serverUpdater = new ServerUpdater({
+  getConfig,
+  saveAutoUpdate: (enabled) => {
+    const next = loadConfig();
+    next.updates = { ...next.updates, autoUpdate: enabled };
+    saveConfig(next);
+    applyConfig(next);
+  },
+  getState: () => state.data.updates,
+  setState: (next, immediate) => {
+    state.data.updates = next;
+    if (immediate) state.saveNow();
+    else state.save();
+  },
+  isBusy: () => team.busy || scheduler.hasPendingLaunch || runners.all().some((r) => r.busy || r.state.pending.length > 0),
+  onStatusChange: (status) => {
+    for (const c of clients) send(c, { type: 'update_status', status });
+  },
+  onNotifyTelegram: (html) => telegram.notify(html),
+  onRequestRestart: () => shutdown(),
+});
+
+app.get('/api/updates', async () => serverUpdater.status());
+
+app.post('/api/updates/check', async (req) => {
+  const b = (req.body || {}) as { autoApply?: unknown };
+  const autoApply = typeof b.autoApply === 'boolean' ? b.autoApply : undefined;
+  return serverUpdater.check({ autoApply });
+});
+
+app.post('/api/updates/install', async (req) => {
+  const b = (req.body || {}) as { immediate?: unknown };
+  return serverUpdater.install({ immediate: Boolean(b.immediate) });
+});
+
+app.post('/api/updates/settings', async (req, reply) => {
+  const b = (req.body || {}) as { autoUpdate?: unknown };
+  if (typeof b.autoUpdate !== 'boolean') return fail(reply, 400, 'autoUpdate must be boolean');
+  return serverUpdater.setAutoUpdate(b.autoUpdate);
+});
+
+app.post('/api/updates/seen', async () => serverUpdater.markWhatsNewSeen());
 
 /** Codex для экрана: без CLI — `configured: false`; без входа лимиты и модели пустые. Ошибки Codex bootstrap не роняют. */
 async function codexBootstrap() {
@@ -2302,6 +2349,16 @@ registerAgentBrowserControl(control, {
   chats: () => runners.all().map((r) => ({ id: r.sessionId, cwd: r.cwd, engine: r.engine })),
 });
 
+control.get('/updates', async () => serverUpdater.status());
+control.post('/updates/check', async (req) => {
+  const b = (req.body || {}) as { autoApply?: unknown };
+  return serverUpdater.check({ autoApply: typeof b.autoApply === 'boolean' ? b.autoApply : false });
+});
+control.post('/updates/install', async (req) => {
+  const b = (req.body || {}) as { immediate?: unknown };
+  return serverUpdater.install({ immediate: Boolean(b.immediate) });
+});
+
 // ---------- terminals ----------
 
 const termSize = (v: unknown, fallback: number, max: number) => Math.min(Math.max(Math.floor(Number(v)) || fallback, 2), max);
@@ -2375,7 +2432,7 @@ app.register(async (f) => {
     }
     const client: Client = { ws: socket, subs: new Set(), sessionHash: req.webSession!.hash };
     clients.add(client);
-    send(client, { type: 'hello', activity: activity(), rateLimits: rateLimits(), system: systemNow(), build: currentBuild() });
+    send(client, { type: 'hello', activity: activity(), rateLimits: rateLimits(), system: systemNow(), build: currentBuild(), updates: serverUpdater.status() });
     void terminals.list().then((list) => send(client, { type: 'terminals', terminals: list }));
     void refreshUsage(5 * 60_000, true);
     const ping = setInterval(() => {
@@ -2537,6 +2594,7 @@ codexCatalog.start();
 chatbot.start();
 void team.start();
 scheduler.start();
+serverUpdater.start();
 fs.rmSync(CONTROL_SOCKET, { force: true }); // left by the previous run
 await control.listen({ path: CONTROL_SOCKET });
 fs.chmodSync(CONTROL_SOCKET, 0o600);
@@ -2544,6 +2602,7 @@ await app.listen({ host: config.host, port: config.port });
 console.log(`claude-web listening on http://${config.host}:${config.port}`);
 
 function shutdown() {
+  serverUpdater.stop();
   computers.stop();
   stopCodexInstall();
   stopGeminiInstall();

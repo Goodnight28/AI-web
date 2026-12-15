@@ -534,8 +534,9 @@ async function main() {
     return snapshot();
   });
   handle('computer:update', async (_event, action) => {
-    if (action === 'check') await updater.check();
+    if (action === 'check') await updater.check({ autoDownload: config.autoCheckUpdates });
     else if (action === 'download') await updater.download();
+    else if (action === 'dismiss-whats-new') await updater.dismissWhatsNew();
     else if (action === 'install') {
       try {
         await updater.install();
@@ -755,10 +756,10 @@ async function main() {
   if (config.host) void connect().catch(showError);
   if (!isolatedProfile) await host('login-item', config.login);
   const check = () => {
-    if (config.autoCheckUpdates) void updater.check();
+    if (config.autoCheckUpdates) void updater.check({ autoDownload: true });
   };
   setTimeout(check, 15000).unref();
-  updateTimer = setInterval(check, 6 * 60 * 60 * 1000);
+  updateTimer = setInterval(check, 60 * 60 * 1000);
   updateTimer.unref();
   if (updateToken && /^[0-9a-f-]{36}$/.test(updateToken)) {
     for (let i = 0; i < 400 && !rendererReady; i++)

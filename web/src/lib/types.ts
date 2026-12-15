@@ -312,6 +312,51 @@ export interface ProcInfo {
   session?: string;
 }
 
+export interface ReleaseNoteEntry {
+  version: string;
+  commit?: string;
+  publishedAt?: string;
+  summary: string;
+  notes: string;
+}
+
+export interface PendingWhatsNew {
+  fromVersion?: string;
+  toVersion: string;
+  installedAt: number;
+  seen: boolean;
+  releases: ReleaseNoteEntry[];
+}
+
+export type UpdatePhase =
+  | 'idle'
+  | 'checking'
+  | 'current'
+  | 'available'
+  | 'downloading'
+  | 'installing'
+  | 'waiting_idle'
+  | 'restarting'
+  | 'error';
+
+export interface UpdateStatus {
+  currentVersion: string;
+  commit?: string;
+  publishedAt?: string;
+  autoUpdate: boolean;
+  managedInstall: boolean;
+  phase: UpdatePhase;
+  availableVersion?: string;
+  availableSummary?: string;
+  availableNotes?: string;
+  progress?: number;
+  error?: string;
+  checkedAt?: number;
+  installedAt?: number;
+  pendingWhatsNew: PendingWhatsNew | null;
+  history: ReleaseNoteEntry[];
+}
+
 export interface Bootstrap {
   computers?: ComputerInfo[];
   home: string;
@@ -343,6 +388,7 @@ export interface Bootstrap {
   /** absent while an older server is still running */
   codex?: { configured: boolean; loggedIn: boolean; pending?: true; limits: CodexLimits | null; models: ModelInfo[]; modes: PermissionMode[] };
   gemini?: { configured: boolean; loggedIn: boolean; plan?: string; models: ModelInfo[]; modes: PermissionMode[] };
+  updates?: UpdateStatus;
 }
 
 /** A site on this host or Tailscale, switched with claude-web-access (see server/src/access.ts). */

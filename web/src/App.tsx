@@ -1,7 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { desktopMode } from './lib/desktop';
 import { api, setUnauthorizedHandler } from './lib/api';
-import { loadBootstrap, loadSessions, setActiveChat, startGlobalFeed, useStore } from './lib/store';
+import { loadBootstrap, loadSessions, markWhatsNewSeen, setActiveChat, startGlobalFeed, useStore } from './lib/store';
 import { navigate, onSamePage, useRoute } from './lib/router';
 import { dismissToast, useToasts } from './lib/toast';
 import { IconAlert, IconCheck, IconInfo } from './components/icons';
@@ -21,6 +21,7 @@ import { TeamProject } from './components/TeamProject';
 import { TeamSpaceProvider } from './components/TeamSpace';
 import { SettingsPage } from './components/SettingsPage';
 import { ScheduleForm, SchedulesPage } from './components/SchedulesPage';
+import { WhatsNewModal } from './components/WhatsNewModal';
 
 // xterm.js and CodeMirror are big; load them only when needed. A failed chunk means a redeploy.
 const TerminalView = lazy(() =>
@@ -54,12 +55,66 @@ function Toasts() {
 
 function UpdateBanner() {
   const available = useStore((s) => s.updateAvailable);
-  if (!available) return null;
+  const updates = useStore((s) => s.updates);
+  const [showNotes, setShowNotes] = useState(false);
+
+  const pending = updates?.pendingWhatsNew && !updates.pendingWhatsNew.seen ? updates.pendingWhatsNew : null;
+
+  const closeNotes = useCallback(() => {
+    setShowNotes(false);
+    void markWhatsNewSeen();
+  }, []);
+
+  if (available) {
+    return (
+      <div className="update-banner" role="status">
+        <span>Вышла новая версия интерфейса</span>
+        <button className="btn btn-primary btn-small" onClick={() => location.reload()}>Обновить</button>
+      </div>
+    );
+  }
+
+  if (updates?.phase === 'waiting_idle' && updates.availableVersion) {
+    return (
+      <div className="update-banner" role="status">
+        <span>Обновление v{updates.availableVersion} готово · установится после ответа</span>
+      </div>
+    );
+  }
+
+  if (!pending && !showNotes) return null;
+
   return (
-    <div className="update-banner" role="status">
-      <span>Вышла новая версия интерфейса</span>
-      <button className="btn btn-primary btn-small" onClick={() => location.reload()}>Обновить</button>
-    </div>
+    <>
+      {pending && !showNotes && (
+        <div className="update-banner whats-new-banner" role="status">
+          <span>AI-web обновлён до v{pending.toVersion}</span>
+          <button
+            type="button"
+            className="btn btn-primary btn-small"
+            onClick={() => setShowNotes(true)}
+          >
+            Что нового
+          </button>
+          <button
+            type="button"
+            className="icon-btn update-banner-close"
+            aria-label="Скрыть уведомление"
+            onClick={() => void markWhatsNewSeen()}
+          >
+            ✕
+          </button>
+        </div>
+      )}
+      {showNotes && pending && (
+        <WhatsNewModal
+          title={`Что нового в AI-web v${pending.toVersion}`}
+          subtitle={pending.fromVersion ? `Обновление с v${pending.fromVersion}` : undefined}
+          releases={pending.releases}
+          onClose={closeNotes}
+        />
+      )}
+    </>
   );
 }
 

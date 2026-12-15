@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 import { Writable } from 'node:stream';
 import QRCode from 'qrcode';
@@ -16,6 +17,7 @@ import {
   saveTelegramBinding,
   writeJsonSync,
 } from './config.ts';
+import { controlCall } from './control-cli.ts';
 import { generateTotpSecret, hashPassword, otpauthUri, totpAt, currentStep } from './crypto.ts';
 import { tgCall } from './telegram.ts';
 import type { AuthFile } from './auth.ts';
@@ -23,6 +25,7 @@ import { scheduleCli } from './schedule-cli.ts';
 import { browserCli } from './browser-cli.ts';
 import { computerCli } from './computer/cli.ts';
 import { createFirstAccount } from './first-account.ts';
+import { readInstalledVersionMeta, type UpdateStatus } from './updater.ts';
 
 // Made on the first question: `schedule` reads its prompt from stdin.
 let rlInstance: readline.Interface | null = null;
@@ -254,11 +257,39 @@ async function main() {
     case 'browser':
       await browserCli(process.argv.slice(3));
       break;
+    case 'update': {
+      const args = new Set(process.argv.slice(3));
+      const checkOnly = args.has('--check');
+      const immediate = args.has('--now');
+      const checked = await controlCall<UpdateStatus>('POST', '/updates/check', { autoApply: false }, 30_000);
+      if (checked.phase === 'error') {
+        throw new Error(checked.error || 'Не удалось проверить обновления');
+      }
+      if (!checked.availableVersion) {
+        console.log(`✔ Установлена актуальная версия AI-web v${checked.currentVersion}.`);
+        break;
+      }
+      console.log(`Доступно обновление: v${checked.currentVersion} → v${checked.availableVersion}`);
+      if (checked.availableSummary) console.log(`Что нового: ${checked.availableSummary}`);
+      if (checkOnly) break;
+      const result = await controlCall<UpdateStatus>('POST', '/updates/install', { immediate }, 240_000);
+      if (result.phase === 'error') {
+        throw new Error(result.error || 'Не удалось установить обновление');
+      }
+      if (result.phase === 'waiting_idle') {
+        console.log(`✔ Обновление v${checked.availableVersion} подготовлено и применится сразу после завершения активных ответов.`);
+      } else {
+        console.log(`✔ Обновление v${checked.availableVersion} установлено, сервис перезапускается.`);
+      }
+      break;
+    }
     case 'status': {
       const cfg = loadConfig();
       const a = readJson<AuthFile | null>(AUTH_FILE, null);
       const st = readJson<any>(STATE_FILE, {});
       const lock = readJson<any>(LOCK_FILE, null);
+      const ver = readInstalledVersionMeta(path.resolve(import.meta.dirname, '..', '..'));
+      console.log(`Версия:         v${ver.version}${ver.commit ? ` (${ver.commit})` : ''} · автообновление: ${cfg.updates.autoUpdate ? 'вкл' : 'выкл'}`);
       console.log(`Логин:          ${a?.username || '— (не настроено)'}`);
       console.log(`Адрес:          ${cfg.publicOrigins.join(', ') || '—'}`);
       console.log(`Слушает:        ${cfg.host}:${cfg.port}`);
@@ -284,6 +315,7 @@ async function main() {
   unlock       снять блокировку входа
   revoke-all   завершить все веб-сессии
   restart      перезапустить сервис, когда Claude допишет ответы (--now — сразу)
+  update       проверить и установить обновление (--check — только проверить, --now — без ожидания)
   schedule     запланированные задачи: list, show, add, edit, on, off, run, rm (claude-web schedule help)
   browser      отдельный Chromium для агента (claude-web browser help)
   status       текущее состояние`);

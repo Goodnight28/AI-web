@@ -81,6 +81,33 @@ export interface GeminiChat {
   context?: GeminiContext;
 }
 
+export interface ReleaseNoteEntry {
+  version: string;
+  commit?: string;
+  publishedAt?: string;
+  summary: string;
+  notes: string;
+}
+
+export interface PendingWhatsNew {
+  fromVersion?: string;
+  toVersion: string;
+  installedAt: number;
+  seen: boolean;
+  releases: ReleaseNoteEntry[];
+}
+
+export interface UpdatesState {
+  previousVersion?: string;
+  installedVersion?: string;
+  installedAt?: number;
+  backupDir?: string;
+  verified?: boolean;
+  telegramNotifiedVersion?: string;
+  pendingWhatsNew?: PendingWhatsNew;
+  history: ReleaseNoteEntry[];
+}
+
 export interface AppState {
   computers: Record<string, ComputerInfo>;
   computerBindings: Record<string, ComputerBinding>;
@@ -109,6 +136,8 @@ export interface AppState {
   macChats: Record<string, MacChat>;
   /** the time zone of the browser that last opened the app: `claude-web schedule` times go by it */
   browserZone?: string;
+  /** automatic server update state, release history and post-update "What's new" state */
+  updates?: UpdatesState;
 }
 
 const EMPTY: AppState = {

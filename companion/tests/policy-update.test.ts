@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { siteUrl, sameSite, sessionPartition, deepLink } from '../src/site-policy.ts';
-import { verifyRelease, newer, INSTALL_SCRIPT, type UpdateRelease } from '../src/update-core.ts';
+import { verifyRelease, newer, isAllowedUpdateRedirect, INSTALL_SCRIPT, type UpdateRelease } from '../src/update-core.ts';
 const exec=promisify(execFile);
 test('site origin validation rejects privileged schemes, credentials, paths and query strings',()=>{
  assert.equal(siteUrl('https://example.org/'),'https://example.org');assert.equal(siteUrl(''),'');
@@ -31,6 +31,18 @@ test('only a release signed by the embedded publisher key is accepted',()=>{
 });
 test('even signed metadata must match the app, archive origin, platform and size limits',()=>{
  for(const patch of [{url:'https://evil.invalid/downloads/app.zip'},{url:'https://fixture.invalid/api/app.zip'},{url:'https://fixture.invalid/downloads/app.zip?token=x'},{sha256:'wrong'},{size:9999999999},{bundleId:'other'},{arch:'x64'},{platform:'win32'}])assert.throws(()=>verifyRelease(signed({...release,...patch} as UpdateRelease),pub,'https://fixture.invalid'));
+});
+test('GitHub Releases feed validates pinned repository archive URLs, signatures, and redirect allowlist',()=>{
+ const ghRelease:UpdateRelease={version:'2.2.2',platform:'darwin',arch:'arm64',bundleId:'com.aiweb.connect',url:'https://github.com/Goodnight28/AI-web/releases/download/v2.2.2/AI-web-2.2.2-mac-arm64.zip',sha256:'b'.repeat(64),size:2048,summary:'Автообновления',notes:'- Добавлены автообновления'};
+ assert.deepEqual(verifyRelease(signed(ghRelease),pub,'',{githubFeed:true}),ghRelease);
+ assert.deepEqual(verifyRelease({release:ghRelease},pub,'',{githubFeed:true}),ghRelease);
+ const tampered=signed(ghRelease);tampered.release={...ghRelease,version:'2.2.3'};
+ assert.throws(()=>verifyRelease(tampered,pub,'',{githubFeed:true}),/Подпись/);
+ assert.throws(()=>verifyRelease({release:{...ghRelease,url:'https://evil.example/AI-web-2.2.2-mac-arm64.zip'}},pub,'',{githubFeed:true}),/не подходит/);
+ assert.ok(isAllowedUpdateRedirect('https://objects.githubusercontent.com/github-production-release-asset/123',''));
+ assert.ok(isAllowedUpdateRedirect('https://fixture.invalid/downloads/a.zip','https://fixture.invalid'));
+ assert.ok(!isAllowedUpdateRedirect('http://objects.githubusercontent.com/file',''));
+ assert.ok(!isAllowedUpdateRedirect('https://evil.example/file','https://fixture.invalid'));
 });
 test('installer swaps and acknowledges an owned fixture while retaining exactly one previous app',async()=>{
  const directory=await fs.mkdtemp('/tmp/ai-web-installer-');

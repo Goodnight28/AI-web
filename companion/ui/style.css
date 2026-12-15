@@ -1447,6 +1447,9 @@ dialog summary { cursor: pointer; }
 .site-form:not(.chat-empty) .button { margin-top:14px; }
 .update-settings { padding:16px 18px;border-top:1px solid var(--line);font-size:12px;color:var(--muted); }
 .update-settings>div { display:flex;flex-wrap:wrap;gap:8px;margin-top:14px; }
+.update-notes-summary { margin-top:8px;color:var(--ink);line-height:1.45; }
+.release-notes-body { max-height:300px;overflow:auto;display:flex;flex-direction:column;gap:6px;margin:12px 0 18px;font-size:13px;line-height:1.5;color:var(--ink); }
+.release-notes-body p { margin:0; }
 @media(max-width:650px){.desktop-device{display:none}.desktop-nav{padding:0 10px;gap:6px}.desktop-nav button{padding:7px 9px}}
 
 .preferences-layout { grid-template-columns:minmax(0,1fr); }
