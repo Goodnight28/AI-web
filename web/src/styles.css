@@ -1447,6 +1447,19 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 .preview-system { background: linear-gradient(90deg, #eeede9 50%, #2a2a28 50%); }
 .settings-theme-label { margin-top: 10px; display: flex; align-items: center; justify-content: center; gap: 5px; font-size: 13px; }
 .settings-theme-check { position: absolute; top: 7px; right: 7px; width: 21px; height: 21px; display: grid; place-items: center; border-radius: 50%; background: var(--accent); color: #fff; font-size: 13px; border: 2px solid var(--surface); }
+.settings-choices.card { padding: 0; overflow: hidden; }
+.settings-choice { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 16px 20px; text-align: left; min-height: 60px; }
+.settings-choice + .settings-choice { border-top: 1px solid var(--border); }
+.settings-choice:active { background: var(--surface-2); }
+@media (hover: hover) {
+  .settings-choice:hover { background: var(--surface-2); }
+}
+.settings-choice:disabled { opacity: 0.7; }
+.settings-choice-copy { display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1; }
+.settings-choice-copy strong { font-size: 14.5px; font-weight: 600; color: var(--text); }
+.settings-choice-copy span { font-size: 12.5px; color: var(--muted); line-height: 1.4; }
+.settings-choice-radio { width: 22px; height: 22px; border-radius: 50%; border: 1.5px solid var(--border-2, var(--border)); display: grid; place-items: center; flex-shrink: 0; font-size: 13px; color: transparent; transition: background .12s, border-color .12s; }
+.settings-choice.selected .settings-choice-radio { background: var(--accent); border-color: var(--accent); color: #fff; }
 .settings-devices.card { padding: 0 18px; }
 .settings-devices > summary { display: flex; gap: 14px; align-items: center; min-height: 86px; cursor: pointer; list-style: none; }
 .settings-device-mark { color: var(--text-2); display: flex; flex-shrink: 0; }
@@ -1567,6 +1580,7 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
   .settings-theme-label { font-size: 12px; }
   .settings-theme-label svg { display: none; }
   .settings-theme-check { top: 4px; right: 4px; }
+  .settings-choice { padding: 14px 16px; }
   .settings-devices.card { padding-left: 15px; padding-right: 15px; }
   .settings-devices > summary { min-height: 82px; gap: 12px; }
   .login-browser-backdrop { padding: 0; }

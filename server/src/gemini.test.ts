@@ -205,3 +205,125 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   assert.equal(history.toolResults['cmd-1']?.text, 'line 1\nline 2\n');
   assert.equal(history.toolResults['cmd-1']?.isError, false);
 });
+
+test('Gemini steers active turns on send and sendQueued, and returns pending steer to queue on Stop', async (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-web-gemini-steer-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  process.env.CLAUDE_WEB_CONFIG_DIR = cwd;
+  process.env.CLAUDE_WEB_DATA_DIR = cwd;
+  const { DEFAULT_CONFIG } = await import('./config.ts');
+  const { GeminiRunner } = await import('./gemini/runner.ts');
+  const { geminiHistory } = await import('./gemini/history.ts');
+
+  const logFile = path.join(cwd, 'events.jsonl');
+  const fake = path.join(cwd, 'agy');
+  fs.writeFileSync(fake, `#!${process.execPath}
+const fs = require('node:fs');
+const readline = require('node:readline');
+const log = (entry) => fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + '\\n');
+const send = (value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\\n');
+const result = (id, body) => send({ id, result: body });
+const update = (u) => send({ method: 'session/update', params: { sessionId: 'acp-steer', update: u } });
+let active = null;
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') result(id, { protocolVersion: 1, agentCapabilities: {} });
+  if (method === 'session/new') result(id, { sessionId: 'acp-steer' });
+  if (method === 'session/set_mode') result(id, {});
+  if (method === 'session/prompt') {
+    const text = params.prompt.map((b) => b.text || '').join('');
+    log({ event: 'prompt', text });
+    if (text.startsWith('slow:')) {
+      active = { id, text };
+      update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Working on ' + text } });
+      return;
+    }
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Reply to ' + text } });
+    result(id, { stopReason: 'end_turn' });
+  }
+  if (method === 'session/cancel') {
+    log({ event: 'cancel', active: active?.text || null });
+    if (active) {
+      const done = active;
+      active = null;
+      result(done.id, { stopReason: 'cancelled' });
+    }
+  }
+});
+`, { mode: 0o700 });
+
+  const id = randomUUID();
+  geminiHistory.create(id, cwd);
+  const turnEnds: Array<{ text: string; interrupted?: boolean; isError?: boolean }> = [];
+  const waiters: Array<() => void> = [];
+  const notify = () => {
+    for (const fn of waiters.splice(0)) fn();
+  };
+  const waitFor = (cond: () => boolean, label: string) => new Promise<void>((resolve, reject) => {
+    if (cond()) return resolve();
+    const timer = setTimeout(() => reject(new Error(`Timed out waiting for: ${label}`)), 4000);
+    const check = () => {
+      if (cond()) { clearTimeout(timer); resolve(); }
+      else waiters.push(check);
+    };
+    waiters.push(check);
+  });
+
+  const runner = new GeminiRunner({
+    sessionId: id, cwd, settings: {}, config: { ...DEFAULT_CONFIG, geminiPath: fake }, onExit() {},
+    emit(_id, event: any) {
+      if (event.type === 'turn_end') {
+        turnEnds.push({ text: event.text, interrupted: event.result?.interrupted, isError: event.result?.isError });
+      }
+      notify();
+    },
+  });
+  t.after(() => runner.close());
+
+  // 1. Mid-turn send() cancels active turn and immediately runs the steer message.
+  runner.send('slow:first', '00000000-0000-4000-8000-000000000001');
+  await waitFor(() => runner.state.stream?.blocks.some((b) => b.text.includes('Working on slow:first')) ?? false, 'first turn streaming');
+  runner.send('steer:now', '00000000-0000-4000-8000-000000000002');
+  assert.equal(runner.state.queued.length, 0, 'direct steer does not sit in the queue');
+  await waitFor(() => turnEnds.length === 2, 'cancelled first turn and completed steer turn');
+  assert.equal(turnEnds[0].interrupted, true);
+  assert.equal(turnEnds[0].isError, false);
+  assert.equal(turnEnds[1].text, 'Reply to steer:now');
+  assert.equal(turnEnds[1].interrupted, false);
+
+  // 2. Queued message waits, then sendQueued() ("Сейчас") immediately cancels active turn and runs it, followed by the rest of the queue.
+  runner.send('slow:second', '00000000-0000-4000-8000-000000000003');
+  await waitFor(() => runner.state.stream?.blocks.some((b) => b.text.includes('Working on slow:second')) ?? false, 'second turn streaming');
+  runner.enqueue('queued:after', '00000000-0000-4000-8000-000000000004');
+  runner.enqueue('queued:promote', '00000000-0000-4000-8000-000000000005');
+  assert.deepEqual(runner.state.queued.map((m) => m.text), ['queued:after', 'queued:promote']);
+
+  assert.equal(runner.sendQueued('00000000-0000-4000-8000-000000000005'), true);
+  assert.deepEqual(runner.state.queued.map((m) => m.text), ['queued:after'], 'promoted message leaves queue immediately');
+  await waitFor(() => turnEnds.length === 5, 'cancelled second turn, promoted steer turn, and remaining queued turn');
+  assert.equal(turnEnds[2].interrupted, true);
+  assert.equal(turnEnds[3].text, 'Reply to queued:promote');
+  assert.equal(turnEnds[4].text, 'Reply to queued:after');
+
+  // 3. Explicit Stop while a steer is cancelling returns the pending steer to the queue without losing it.
+  runner.send('slow:third', '00000000-0000-4000-8000-000000000006');
+  await waitFor(() => runner.state.stream?.blocks.some((b) => b.text.includes('Working on slow:third')) ?? false, 'third turn streaming');
+  runner.send('steer:stopped', '00000000-0000-4000-8000-000000000007');
+  await runner.interrupt();
+  await waitFor(() => turnEnds.length === 6 && runner.state.status === 'idle', 'third turn stopped');
+  assert.deepEqual(runner.state.queued.map((m) => m.text), ['steer:stopped'], 'stopped steer is preserved in paused queue');
+
+  // Corrections arriving before ACP accepts a prompt must retain the original input.
+  assert.equal(runner.cancelQueued('00000000-0000-4000-8000-000000000007'), true);
+  runner.send('original');
+  runner.send('correction');
+  await waitFor(() => turnEnds.length === 7, 'combined prompt');
+  assert.equal(turnEnds[6].text, 'Reply to original\n\ncorrection');
+
+  const events = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  assert.deepEqual(
+    events.filter((e) => e.event === 'prompt').map((e) => e.text),
+    ['slow:first', 'steer:now', 'slow:second', 'queued:promote', 'queued:after', 'slow:third', 'original\n\ncorrection'],
+  );
+  assert.equal(events.filter((e) => e.event === 'cancel').length, 3);
+});

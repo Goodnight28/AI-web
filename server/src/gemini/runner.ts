@@ -50,8 +50,11 @@ export class GeminiRunner implements ChatRunner {
   private configOptions: SessionConfigOption[] = [];
   private computerSystemPrompt = false;
   private waiting: Message[] = [];
+  private steerQueue: Message[] = [];
   private pending = new Map<string, Permission>();
   private interrupted = false;
+  private cancelSent = false;
+  private promptActive = false;
   private turnId?: string;
   private tools = new Map<string, GeminiTool>();
   private toolBlocks = new Map<string, number>();
@@ -76,7 +79,7 @@ export class GeminiRunner implements ChatRunner {
   }
 
   get busy() { return Boolean(this.turnId); }
-  get hasQueue() { return this.waiting.length > 0; }
+  get hasQueue() { return this.waiting.length > 0 || this.steerQueue.length > 0; }
   snapshot() {
     this.flushStream();
     return this.state;
@@ -149,25 +152,49 @@ export class GeminiRunner implements ChatRunner {
   }
 
   send(content: UserContent, uuid?: string): void {
-    if (this.busy) return this.enqueue(content, uuid);
+    if (this.state.status === 'closed') return;
     const message = this.message(content, uuid);
+    if (this.busy) {
+      this.steer(message);
+      return;
+    }
     void this.run(message);
   }
 
   enqueue(content: UserContent, uuid?: string): void {
+    if (this.state.status === 'closed') return;
     if (!this.busy) return this.send(content, uuid);
     this.waiting.push(this.message(content, uuid));
     this.emit();
   }
 
   sendQueued(id: string) {
+    if (this.state.status === 'closed') return false;
     const index = this.waiting.findIndex(({ info }) => info.uuid === id);
     if (index < 0) return false;
     const [message] = this.waiting.splice(index, 1);
-    if (this.busy) this.waiting.unshift(message);
+    if (this.busy) this.steer(message);
     else void this.run(message);
-    this.emit();
     return true;
+  }
+
+  /** ACP v1 has no native mid-turn steer RPC: cancel the active turn and launch this message immediately after. */
+  private steer(message: Message) {
+    this.steerQueue.push(message);
+    // While opening ACP there is no prompt to cancel. Include the correction
+    // with the initial prompt so the original request is never discarded.
+    if (this.promptActive) {
+      this.interrupted = true;
+      this.clearPermissions();
+    }
+    if (!this.state.inflight.some((item) => item.uuid === message.info.uuid)) {
+      this.state.inflight = [...this.state.inflight, message.info];
+    }
+    this.emit();
+    if (this.promptActive && !this.cancelSent && this.connection && this.nativeId) {
+      this.cancelSent = true;
+      void this.connection.agent.notify('session/cancel', { sessionId: this.nativeId }).catch(() => {});
+    }
   }
 
   cancelQueued(id: string) {
@@ -184,12 +211,13 @@ export class GeminiRunner implements ChatRunner {
     const start = Date.now();
     this.turnId = turnId;
     this.interrupted = false;
+    this.cancelSent = false;
     this.tools.clear();
     this.toolBlocks.clear();
     this.toolOutputs.clear();
     this.persistedBlocks.clear();
     this.historyError = false;
-    this.state.inflight = [message.info];
+    this.state.inflight = [message.info, ...this.steerQueue.map(m => m.info)];
     this.state.stream = { msgId: turnId, model: this.state.model ?? this.state.settings.model, effort: this.state.settings.effort, blocks: [] };
     this.state.status = 'running';
     this.state.busySince = start;
@@ -209,11 +237,16 @@ export class GeminiRunner implements ChatRunner {
           this.emit();
         }
       }
-      geminiHistory.append(this.sessionId, {
-        type: 'user', uuid: message.info.uuid, cwd: this.cwd,
-        message: { role: 'user', content: message.content },
-      }, message.info.text);
-      const prompt = toContent(message.content);
+      const prompt: ContentBlock[] = [];
+      for (const part of [message, ...this.steerQueue.splice(0)]) {
+        geminiHistory.append(this.sessionId, {
+          type: 'user', uuid: part.info.uuid, cwd: this.cwd,
+          message: { role: 'user', content: part.content },
+        }, part.info.text);
+        if (prompt.length) prompt.push({ type: 'text', text: '\n\n' });
+        prompt.push(...toContent(part.content));
+      }
+      this.promptActive = true;
       if (this.state.settings.computerBinding && !this.computerSystemPrompt) prompt.unshift({ type: 'text', text: '[AI-web computer context]\n' + computerInstructions(this.state.settings.computerWorkspace) + '\n[/AI-web computer context]' });
       const reply = await this.connection!.agent.request<PromptResponse>('session/prompt', { sessionId, prompt });
       stop = reply.stopReason;
@@ -324,8 +357,14 @@ export class GeminiRunner implements ChatRunner {
     this.flushStream();
     this.clearPermissions();
     this.turnId = undefined;
+    this.cancelSent = false;
     this.state.stream = null;
-    this.state.inflight = [];
+    this.promptActive = false;
+    const nextSteer = !error ? this.steerQueue.shift() : undefined;
+    if (error && this.steerQueue.length) {
+      this.waiting.unshift(...this.steerQueue.splice(0));
+    }
+    this.state.inflight = nextSteer ? [nextSteer.info] : [];
     this.state.status = 'idle';
     delete this.state.busySince;
     this.state.error = error;
@@ -333,7 +372,8 @@ export class GeminiRunner implements ChatRunner {
     this.state.lastResult = { turnId, subtype: stop, isError: Boolean(error), interrupted, costUsd: 0, durationMs: Date.now() - start, turns: 1, errors: error ? [error] : undefined };
     this.emit();
     this.opts.emit(this.sessionId, { type: 'turn_end', result: this.state.lastResult, text });
-    if (!error && !interrupted && this.waiting.length) void this.run(this.waiting.shift()!);
+    if (nextSteer) void this.run(nextSteer);
+    else if (!error && !interrupted && this.waiting.length) void this.run(this.waiting.shift()!);
   }
 
   private upsertToolCall(update: ToolCall | ToolCallUpdate) {
@@ -515,8 +555,16 @@ export class GeminiRunner implements ChatRunner {
   async interrupt() {
     if (!this.busy) return;
     this.interrupted = true;
+    if (this.steerQueue.length) {
+      const ids = new Set(this.steerQueue.map(({ info }) => info.uuid));
+      this.waiting.unshift(...this.steerQueue.splice(0));
+      this.state.inflight = this.state.inflight.filter((item) => !ids.has(item.uuid));
+    }
     this.clearPermissions();
-    if (this.connection && this.nativeId) await this.connection.agent.notify('session/cancel', { sessionId: this.nativeId }).catch(() => {});
+    if (this.promptActive && !this.cancelSent && this.connection && this.nativeId) {
+      this.cancelSent = true;
+      await this.connection.agent.notify('session/cancel', { sessionId: this.nativeId }).catch(() => {});
+    }
     this.emit();
   }
 
@@ -545,6 +593,8 @@ export class GeminiRunner implements ChatRunner {
   close() {
     if (this.state.status === 'closed') return;
     this.interrupted = true;
+    this.cancelSent = false;
+    this.steerQueue = [];
     this.turnId = undefined;
     this.clearPermissions();
     this.flushStream();

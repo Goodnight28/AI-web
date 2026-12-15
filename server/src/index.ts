@@ -58,7 +58,7 @@ import { ChatBot, type SendResult } from './chatbot.ts';
 import { DATA_DIR, CLAUDE_DIR, CLAUDE_JSON, CODEX_HOME_DIR, CODEX_MAC_SOCKET, CONTROL_SOCKET, DEFAULT_CONFIG, WEB_DIST, cachedFile, ensureDirs, loadConfig, saveConfig, saveTelegramBinding, type Config } from './config.ts';
 import { ServerUpdater } from './updater.ts';
 import { RunnerManager, probe, probeUsage, type DraftTurn, type PermissionDecision } from './runner.ts';
-import { state, type EffortLevel, type PermissionMode, type ScheduledTask, type SessionSettings, type SidebarOrder } from './state.ts';
+import { state, type BusySendMode, type EffortLevel, type PermissionMode, type ScheduledTask, type SessionSettings, type SidebarOrder } from './state.ts';
 import { Telegram, escapeHtml } from './telegram.ts';
 import { Team, teamRoutes } from './team/service.ts';
 import type { BotChoice, BotModel } from './team/models.ts';
@@ -942,6 +942,10 @@ function projectSuggestions(): string[] {
   return [...set].filter((p) => fs.existsSync(p)).sort();
 }
 
+function busySendMode(): BusySendMode {
+  return state.data.busySendMode === 'queue' ? 'queue' : 'steer';
+}
+
 app.get('/api/bootstrap', async (req) => {
   await catalog.ready;
   const gemini = geminiAccount(config.geminiPath);
@@ -978,7 +982,19 @@ app.get('/api/bootstrap', async (req) => {
     codexMac: config.codexMac && typeof config.codexMac.cwd === 'string' ? { cwd: config.codexMac.cwd } : undefined,
     gemini: await gemini,
     updates: serverUpdater.status(),
+    busySendMode: busySendMode(),
   };
+});
+
+app.post('/api/preferences', async (req, reply) => {
+  const b = (req.body || {}) as { busySendMode?: unknown };
+  if (b.busySendMode !== 'steer' && b.busySendMode !== 'queue') {
+    return fail(reply, 400, 'busySendMode must be "steer" or "queue"');
+  }
+  state.data.busySendMode = b.busySendMode;
+  state.save();
+  for (const c of clients) send(c, { type: 'preferences', busySendMode: b.busySendMode });
+  return { busySendMode: b.busySendMode };
 });
 
 // ---------- automatic server updates & release notes ----------
@@ -1728,7 +1744,8 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
       runner = runners.get(id);
     }
     // A process we start now has nothing to wait for.
-    const queue = b.queue === true && Boolean(runner);
+    const requestedQueue = typeof b.queue === 'boolean' ? b.queue : busySendMode() === 'queue';
+    const queue = requestedQueue && Boolean(runner);
     if (typeof content === 'string' && content.trim() === '/compact' && !queue && (runner?.busy || runner?.state.compacting)) return fail(reply, 409, 'Дождитесь завершения ответа');
     let savedTurnId: string | undefined;
     if (capacityRetry && !runner?.state.lastResult) {
@@ -2445,7 +2462,7 @@ app.register(async (f) => {
     }
     const client: Client = { ws: socket, subs: new Set(), sessionHash: req.webSession!.hash };
     clients.add(client);
-    send(client, { type: 'hello', activity: activity(), rateLimits: rateLimits(), system: systemNow(), build: currentBuild(), updates: serverUpdater.status() });
+    send(client, { type: 'hello', activity: activity(), rateLimits: rateLimits(), system: systemNow(), build: currentBuild(), updates: serverUpdater.status(), busySendMode: busySendMode() });
     void terminals.list().then((list) => send(client, { type: 'terminals', terminals: list }));
     void refreshUsage(5 * 60_000, true);
     const ping = setInterval(() => {

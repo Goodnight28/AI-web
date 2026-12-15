@@ -5,7 +5,7 @@ import { api } from './api';
 import { socket } from './ws';
 import type { SidebarOrder } from './order';
 import { toast } from './toast';
-import type { AccessToggle, Activity, Bootstrap, CodexLimits, Engine, RateLimits, ScheduledTask, SessionItem, SessionSettings, SystemNow, TerminalItem, UpdateStatus } from './types';
+import type { AccessToggle, Activity, Bootstrap, BusySendMode, CodexLimits, Engine, RateLimits, ScheduledTask, SessionItem, SessionSettings, SystemNow, TerminalItem, UpdateStatus } from './types';
 
 interface GlobalState {
   computers: ComputerInfo[];
@@ -33,6 +33,8 @@ interface GlobalState {
   access: AccessToggle[];
   /** server timestamps when each chat (sessionId or "team:<id>") was last viewed */
   chatSeen: Record<string, number>;
+  /** default action when sending a message while an agent is responding */
+  busySendMode: BusySendMode;
 }
 
 const SEEN_KEY = 'cw:chat-seen';
@@ -75,6 +77,7 @@ let state: GlobalState = {
   schedules: null,
   access: [],
   chatSeen: readChatSeen(),
+  busySendMode: 'steer',
 };
 
 let activeChatKey: string | null = null;
@@ -184,6 +187,7 @@ export async function loadBootstrap() {
     projectNames: b.projectNames || {},
     access: b.access || [],
     ...(b.updates ? { updates: b.updates } : {}),
+    ...(b.busySendMode === 'steer' || b.busySendMode === 'queue' ? { busySendMode: b.busySendMode } : {}),
   });
   if (activeChatKey && isTabVisible() && b.activity[activeChatKey]?.repliedAt) {
     markChatSeen(activeChatKey, b.activity[activeChatKey].repliedAt);
@@ -254,6 +258,20 @@ export function patchSessions(ids: string[], patch: Partial<SessionItem>) {
   set({ sessions });
 }
 
+export async function saveBusySendMode(mode: BusySendMode): Promise<boolean> {
+  const prev = state.busySendMode;
+  set({ busySendMode: mode });
+  try {
+    const r = await api.post<{ busySendMode: BusySendMode }>('/api/preferences', { busySendMode: mode });
+    set({ busySendMode: r.busySendMode });
+    return true;
+  } catch (err) {
+    if (state.busySendMode === mode) set({ busySendMode: prev });
+    toast((err as Error).message, 'error');
+    return false;
+  }
+}
+
 /** Saves a dragged order: all groups, or the chats of one group. Shown right away, undone if the server refuses. */
 export async function saveSidebarOrder(change: { groups: string[] } | { cwd: string; chats: string[] }) {
   const prev = state.sidebarOrder;
@@ -286,11 +304,17 @@ export function startGlobalFeed() {
           rateLimits: msg.rateLimits ?? state.rateLimits,
           system: msg.system ?? state.system,
           ...(msg.updates ? { updates: msg.updates } : {}),
+          ...(msg.busySendMode === 'steer' || msg.busySendMode === 'queue' ? { busySendMode: msg.busySendMode } : {}),
         });
         if (activeChatKey && isTabVisible() && msg.activity?.[activeChatKey]?.repliedAt) {
           markChatSeen(activeChatKey, msg.activity[activeChatKey].repliedAt);
         }
         checkBuild(msg.build);
+        break;
+      case 'preferences':
+        if (msg.busySendMode === 'steer' || msg.busySendMode === 'queue') {
+          set({ busySendMode: msg.busySendMode });
+        }
         break;
       case 'update_status':
         if (msg.status) set({ updates: msg.status });

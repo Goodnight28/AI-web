@@ -3,9 +3,9 @@ import { ComputerSettings } from './ComputerSettings';
 import { desktopMode, nativeTheme } from '../lib/desktop';
 import { api } from '../lib/api';
 import { ENGINE_NAMES, fmtDateTime, relTime } from '../lib/format';
-import { loadBootstrap, useStore } from '../lib/store';
+import { loadBootstrap, saveBusySendMode, useStore } from '../lib/store';
 import { toast } from '../lib/toast';
-import type { Engine } from '../lib/types';
+import type { BusySendMode, Engine } from '../lib/types';
 import { IconLogout, IconMenu, IconMoon, IconSun, IconChevron } from './icons';
 import { LoginBrowser, loginProviderIcons } from './LoginBrowser';
 import { GeminiCodeLogin } from './GeminiAccount';
@@ -17,6 +17,19 @@ import { ProviderInstallButton } from './ProviderInstallButton';
 interface WebSession { id: string; ip: string; device: string; createdAt: number; lastSeenAt: number; current: boolean }
 interface Account { installed: boolean; loggedIn: boolean; plan?: string }
 const providers = ['claude', 'codex', 'gemini'] as const;
+const busySendAltKey = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? '⌘Enter' : 'Ctrl+Enter';
+const busySendOptions: { value: BusySendMode; title: string; hint: string }[] = [
+  {
+    value: 'steer',
+    title: 'Сразу корректировать работу',
+    hint: 'Claude и Codex получат уточнение во время работы. Gemini прервёт текущий ответ и продолжит с учётом уточнения.',
+  },
+  {
+    value: 'queue',
+    title: 'Добавлять в очередь',
+    hint: 'Сообщение ждёт завершения текущего ответа и уходит следующим ходом',
+  },
+];
 
 function accountStatus(provider: Engine, account: Account | null, error?: string) {
   if (!account) return error ? 'Не удалось проверить вход' : 'Проверяем подключение…';
@@ -72,6 +85,8 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
   const [busy, setBusy] = useState(false);
   const codexLoggedIn = useStore((s) => s.bootstrap?.codex?.loggedIn);
   const gemini = useStore((s) => s.bootstrap?.gemini);
+  const busySendMode = useStore((s) => s.busySendMode);
+  const [savingSendMode, setSavingSendMode] = useState(false);
   const accountRequest = useRef<AbortController>();
   const refreshAccounts = useCallback(async () => {
     accountRequest.current?.abort();
@@ -161,6 +176,37 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
         {browserReason && <p className="footnote settings-browser-note">{browserReason}</p>}
       </section>
       <Connectors />
+      <section className="settings-section" aria-labelledby="settings-busy-send">
+        <h3 id="settings-busy-send">Сообщения во время работы агента</h3>
+        <p className="settings-description">Как реагировать на обычную отправку, пока агент отвечает. Второй вариант всегда доступен по {busySendAltKey} или долгому нажатию на кнопку отправки.</p>
+        <div className="settings-choices card" role="radiogroup" aria-labelledby="settings-busy-send">
+          {busySendOptions.map((option) => {
+            const selected = busySendMode === option.value;
+            return (
+              <button
+                key={option.value}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                className={`settings-choice${selected ? ' selected' : ''}`}
+                disabled={savingSendMode}
+                onClick={async () => {
+                  if (selected || savingSendMode) return;
+                  setSavingSendMode(true);
+                  try { await saveBusySendMode(option.value); }
+                  finally { setSavingSendMode(false); }
+                }}
+              >
+                <span className="settings-choice-copy">
+                  <strong>{option.title}</strong>
+                  <span>{option.hint}</span>
+                </span>
+                <span className="settings-choice-radio" aria-hidden="true">{selected ? '✓' : ''}</span>
+              </button>
+            );
+          })}
+        </div>
+      </section>
       <TelegramSettings />
       <UpdateSettings />
       {!desktopMode().desktop && <section className="settings-section" aria-labelledby="settings-appearance"><h3 id="settings-appearance">Оформление</h3><div className="settings-themes" role="group" aria-label="Тема оформления">{(['system', 'light', 'dark'] as const).map((t) => <button key={t} className={`settings-theme ${theme === t ? 'selected' : ''}`} aria-pressed={theme === t} onClick={() => { setTheme(t); applyTheme(t); }}><span className={`settings-theme-preview preview-${t}`} aria-hidden="true"><span className="theme-window"><span className="theme-dots"><i /><i /><i /></span><span className="theme-sidebar"><i /><i /><i /></span><span className="theme-content"><i /><i /><i /></span></span></span><span className="settings-theme-label">{t === 'system' ? 'Системная' : t === 'light' ? <><IconSun size={14} /> Светлая</> : <><IconMoon size={14} /> Тёмная</>}</span>{theme === t && <span className="settings-theme-check" aria-hidden="true">✓</span>}</button>)}</div></section>}
