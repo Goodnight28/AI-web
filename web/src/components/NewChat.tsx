@@ -22,6 +22,21 @@ import { projectPath, useTeamSpace } from './TeamSpace';
 import { IconFolder, IconMenu, IconSparkle, IconTeam, IconLock } from './icons';
 import { useMacModels } from '../lib/mac';
 
+interface GitBranch {
+  ref: string;
+  name: string;
+  kind: 'local' | 'remote';
+  current?: boolean;
+}
+
+interface GitBranchesResult {
+  isRepo: boolean;
+  branches: GitBranch[];
+  defaultBranch: string | null;
+  currentBranch: string | null;
+  hasCommits: boolean;
+}
+
 /** Claude's starting values: the last new chat, falling back to Claude Code's settings.json. */
 function claudeStart(boot: Bootstrap) {
   const d = boot.defaults;
@@ -72,7 +87,16 @@ export function NewChat({ onMenu, team }: {
   const [browse, setBrowse] = useState(false);
   const [separateBranch, setSeparateBranch] = useState(false);
   const [branchName, setBranchName] = useState('');
+  const [baseBranch, setBaseBranch] = useState('');
+  const [branchesReload, setBranchesReload] = useState(0);
+  const [branchInfo, setBranchInfo] = useState<{
+    cwd: string;
+    loading: boolean;
+    data: GitBranchesResult | null;
+    error: string | null;
+  }>({ cwd: '', loading: false, data: null, error: null });
   const cwdInput = useRef<HTMLInputElement>(null);
+  const branchQueryRef = useRef({ active: false, loadedCwd: '' });
   const codex = boot?.codex;
   const gemini = boot?.gemini;
   const engines = (['claude', 'codex', 'gemini'] as const).filter((name) => name === 'claude' || boot?.[name]?.configured);
@@ -80,6 +104,7 @@ export function NewChat({ onMenu, team }: {
   const models = mac ? macModels.models : engineData(boot, engine).models;
   const macFiles = usesComputerFiles(computer);
   const activeCwd = repoId ? repo?.cwd || '' : macFiles ? defaultTarget(computer)?.cwd ?? '' : mac ? macCwd ?? boot?.codexMac?.cwd ?? '' : cwd;
+  const resolvedServerCwd = repoId ? activeCwd : cwd.trim().replace(/^~(?=\/|$)/, boot?.home || '~');
   const resolved = models.find((m) => m.value === model)?.resolvedModel || model;
   // Codex keeps no per-model default effort of its own: the server picks it.
   const defaultEffort = engine === 'claude' ? (((resolved && boot?.defaults.modelSettings[resolved]?.effortLevel) || boot?.defaults.effortLevel) as EffortLevel | undefined) : undefined;
@@ -174,6 +199,77 @@ export function NewChat({ onMenu, team }: {
 
   const [commands, setCommands] = useState<{ key: string; items: SlashCommand[] }>();
 
+  useEffect(() => {
+    const active = separateBranch && !mac && !macFiles;
+    const prevActive = branchQueryRef.current.active;
+    const prevLoadedCwd = branchQueryRef.current.loadedCwd;
+    branchQueryRef.current.active = active;
+    if (!active) return;
+
+    const cwdChanged = prevLoadedCwd !== resolvedServerCwd;
+    branchQueryRef.current.loadedCwd = resolvedServerCwd;
+    if (!resolvedServerCwd || !resolvedServerCwd.startsWith('/')) {
+      setBaseBranch('');
+      setBranchInfo({ cwd: resolvedServerCwd, loading: false, data: null, error: null });
+      return;
+    }
+
+    if (cwdChanged) {
+      setBaseBranch('');
+      setBranchInfo({ cwd: resolvedServerCwd, loading: true, data: null, error: null });
+    } else {
+      setBranchInfo((cur) => ({ ...cur, cwd: resolvedServerCwd, loading: true, error: null }));
+    }
+
+    const controller = new AbortController();
+    const delay = prevActive && cwdChanged ? 200 : 0;
+    const timer = window.setTimeout(() => {
+      api
+        .get<GitBranchesResult>(`/api/git/branches?cwd=${encodeURIComponent(resolvedServerCwd)}`, controller.signal)
+        .then((r) => {
+          if (controller.signal.aborted) return;
+          setBranchInfo({ cwd: resolvedServerCwd, loading: false, data: r, error: null });
+          setBaseBranch((cur) => {
+            if (!cwdChanged && cur && r.branches.some((b) => b.ref === cur)) return cur;
+            return r.defaultBranch ?? r.branches[0]?.ref ?? '';
+          });
+        })
+        .catch((err) => {
+          if (controller.signal.aborted) return;
+          setBaseBranch('');
+          setBranchInfo({ cwd: resolvedServerCwd, loading: false, data: null, error: (err as Error).message || 'Не удалось загрузить ветки' });
+        });
+    }, delay);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [separateBranch, mac, macFiles, resolvedServerCwd, branchesReload]);
+
+  const localBranches = useMemo(
+    () => (branchInfo.data?.branches || []).filter((b) => b.kind === 'local'),
+    [branchInfo.data],
+  );
+  const remoteBranches = useMemo(
+    () => (branchInfo.data?.branches || []).filter((b) => b.kind === 'remote'),
+    [branchInfo.data],
+  );
+
+  const branchHint = !resolvedServerCwd
+    ? 'Выберите папку нужного Git-репозитория.'
+    : branchInfo.loading
+      ? 'Проверяем Git-репозиторий…'
+      : branchInfo.error
+        ? 'Не удалось загрузить ветки. По умолчанию будет выбрана основная ветка репозитория.'
+        : branchInfo.data && !branchInfo.data.isRepo
+          ? 'В выбранной папке нет Git-репозитория.'
+          : branchInfo.data?.isRepo && branchInfo.data.branches.length === 0
+            ? branchInfo.data.hasCommits
+              ? 'В репозитории нет веток — копия начнётся с текущего коммита.'
+              : 'Сначала создайте коммит в выбранном Git-репозитории.'
+            : 'Рабочая копия будет создана в новой ветке от выбранной базовой ветки.';
+
   // Folders by the chat last started in them, not the last one that wrote.
   const recent = useMemo(() => {
     const seen = new Map<string, number>();
@@ -204,9 +300,13 @@ export function NewChat({ onMenu, team }: {
       );
       return false;
     }
-    const dir = (repoId || macFiles) ? activeCwd : mac ? activeCwd.trim() : cwd.trim().replace(/^~(?=\/|$)/, boot?.home || '~');
+    const dir = macFiles ? activeCwd : mac ? activeCwd.trim() : resolvedServerCwd;
     if (!dir) {
       toast('Укажите рабочую папку', 'error');
+      return false;
+    }
+    if (separateBranch && !mac && !macFiles && (branchInfo.loading || branchInfo.cwd !== dir)) {
+      toast('Дождитесь загрузки веток', 'error');
       return false;
     }
     const msgUuid = makeUuid();
@@ -223,7 +323,12 @@ export function NewChat({ onMenu, team }: {
         engine,
         computer,
         target: mac ? 'mac' : undefined,
-        worktree: !mac && !macFiles && separateBranch ? { branch: branchName.trim() || undefined } : undefined,
+        worktree: !mac && !macFiles && separateBranch
+          ? {
+              branch: branchName.trim() || undefined,
+              baseBranch: baseBranch || undefined,
+            }
+          : undefined,
         goal: engine === 'codex' && newGoal ? { objective: newGoal.objective } : undefined,
         teamProject: team?.key,
         teamRepo: repoId || undefined,
@@ -383,13 +488,57 @@ export function NewChat({ onMenu, team }: {
                 <Switch on={separateBranch} onChange={setSeparateBranch} label="Новый чат в отдельной ветке" />
               </div>
               {separateBranch && (
-                <div className="field">
-                  <label htmlFor="new-chat-branch">Имя ветки</label>
-                  <input id="new-chat-branch" value={branchName} onChange={(e) => setBranchName(e.target.value)}
-                    placeholder="Назначить автоматически" maxLength={240} autoCapitalize="none" autoCorrect="off" spellCheck={false}
-                    aria-describedby="new-chat-branch-hint" />
-                  <span className="field-hint" id="new-chat-branch-hint">Выберите папку нужного Git-репозитория. Копия начнётся с его текущего коммита.</span>
-                </div>
+                <>
+                  <div className="field">
+                    <label htmlFor="new-chat-base-branch">Базовая ветка</label>
+                    <select
+                      id="new-chat-base-branch"
+                      value={baseBranch}
+                      onChange={(e) => setBaseBranch(e.target.value)}
+                      disabled={branchInfo.loading || !branchInfo.data?.isRepo || branchInfo.data.branches.length === 0}
+                    >
+                      {branchInfo.loading ? (
+                        <option value="">Загрузка веток…</option>
+                      ) : branchInfo.error ? (
+                        <option value="">Не удалось загрузить ветки</option>
+                      ) : !branchInfo.data?.isRepo ? (
+                        <option value="">Git-репозиторий не найден</option>
+                      ) : branchInfo.data.branches.length === 0 ? (
+                        <option value="">{branchInfo.data.hasCommits ? 'Текущий коммит (detached HEAD)' : 'Нет коммитов'}</option>
+                      ) : localBranches.length > 0 && remoteBranches.length > 0 ? (
+                        <>
+                          <optgroup label="Локальные ветки">
+                            {localBranches.map((b) => (
+                              <option key={b.ref} value={b.ref}>{b.current ? `${b.name} · текущая` : b.name}</option>
+                            ))}
+                          </optgroup>
+                          <optgroup label="Удалённые ветки">
+                            {remoteBranches.map((b) => (
+                              <option key={b.ref} value={b.ref}>{b.name}</option>
+                            ))}
+                          </optgroup>
+                        </>
+                      ) : (
+                        branchInfo.data.branches.map((b) => (
+                          <option key={b.ref} value={b.ref}>{b.current ? `${b.name} · текущая` : b.name}</option>
+                        ))
+                      )}
+                    </select>
+                    {branchInfo.error && (
+                      <span className="field-hint">
+                        {branchInfo.error}{' '}
+                        <button type="button" className="link-btn" onClick={() => setBranchesReload((n) => n + 1)}>Повторить</button>
+                      </span>
+                    )}
+                  </div>
+                  <div className="field">
+                    <label htmlFor="new-chat-branch">Имя новой ветки</label>
+                    <input id="new-chat-branch" value={branchName} onChange={(e) => setBranchName(e.target.value)}
+                      placeholder="Назначить автоматически" maxLength={240} autoCapitalize="none" autoCorrect="off" spellCheck={false}
+                      aria-describedby="new-chat-branch-hint" />
+                    <span className="field-hint" id="new-chat-branch-hint">{branchHint}</span>
+                  </div>
+                </>
               )}
             </section>
           )}

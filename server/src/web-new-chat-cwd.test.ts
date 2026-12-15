@@ -36,6 +36,19 @@ test('project plus switches the folder in an already open new chat', { skip: !pl
         models: [{ value: 'haiku', displayName: 'Haiku', description: '' }], efforts: [], modes: ['bypassPermissions'],
         projects: ['/tmp/alpha', '/tmp/beta'], activity: {}, rateLimits: null, telegram: false,
       } });
+      if (url.pathname === '/api/git/branches') {
+        const name = url.searchParams.get('cwd')?.split('/').pop();
+        return route.fulfill({ json: {
+          isRepo: true, hasCommits: true, defaultBranch: 'refs/heads/main',
+          branches: [
+            { ref: 'refs/heads/main', name: 'main', kind: 'local' },
+            { ref: 'refs/remotes/origin/' + name, name: 'origin/' + name, kind: 'remote' },
+          ],
+        } });
+      }
+      if (url.pathname === '/api/sessions' && route.request().method() === 'POST') {
+        return route.fulfill({ status: 409, json: { error: 'Test request intercepted', scope: 'worktree' } });
+      }
       if (url.pathname === '/api/sessions') return route.fulfill({ json: { activity: {}, sessions: ['alpha', 'beta'].map((name, i) => ({
         id: `11111111-1111-4111-8111-11111111111${i}`, cwd: `/tmp/${name}`, projectDir: `/tmp/${name}`,
         title: name, titleSource: 'user', createdAt: i + 1, updatedAt: i + 1, prompts: 1, cost: 0,
@@ -49,12 +62,20 @@ test('project plus switches the folder in an already open new chat', { skip: !pl
       await page.waitForFunction(() => (document.querySelector('#new-chat-cwd') as HTMLInputElement)?.value === '/tmp/alpha');
       const draft = page.locator('textarea');
       await draft.fill('Keep this unfinished message');
+      await page.locator('.worktree-choice .switch').click();
+      const base = page.locator('#new-chat-base-branch');
+      await base.selectOption('refs/remotes/origin/alpha');
       for (const folder of ['beta', 'alpha', 'beta']) {
         if (mobile) await page.getByRole('button', { name: 'Меню', exact: true }).click();
         const group = page.locator('.group-row').filter({ has: page.locator('.group-name', { hasText: folder }) });
         if (!mobile) await group.hover();
         await group.getByRole('button', { name: 'Новый чат в этой папке', exact: true }).click();
         await page.waitForFunction((expected: string) => (document.querySelector('#new-chat-cwd') as HTMLInputElement)?.value === expected, `/tmp/${folder}`);
+        await page.waitForFunction((name: string) => {
+          const s = document.querySelector<HTMLSelectElement>('#new-chat-base-branch');
+          return s?.value === 'refs/heads/main' && s.options[1]?.value === 'refs/remotes/origin/' + name;
+        }, folder);
+        await base.selectOption('refs/remotes/origin/' + folder);
         assert.equal(await cwd.inputValue(), `/tmp/${folder}`);
         assert.equal(await draft.inputValue(), 'Keep this unfinished message');
         assert.equal(new URL(page.url()).pathname, '/new');
@@ -65,6 +86,12 @@ test('project plus switches the folder in an already open new chat', { skip: !pl
       if (mobile) await page.getByRole('button', { name: 'Меню', exact: true }).click();
       await page.locator('.new-chat-row .new-chat').click();
       assert.equal(await cwd.inputValue(), '/tmp/manual');
+      await base.selectOption('refs/remotes/origin/manual');
+      const sent = page.waitForRequest((req: any) => req.method() === 'POST' && req.url().endsWith('/api/sessions'));
+      await page.getByRole('button', { name: 'Отправить', exact: true }).click();
+      const body = (await sent).postDataJSON();
+      assert.equal(body.cwd, '/tmp/manual');
+      assert.equal(body.worktree.baseBranch, 'refs/remotes/origin/manual');
       assert.deepEqual(errors, []);
     } finally { await page.close(); }
   });

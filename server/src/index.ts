@@ -34,7 +34,7 @@ import { registerGoogleControl } from './google-tools.ts';
 import { registerGitHubAccount } from './github-account.ts';
 import { AgentBrowser, agentBrowserConfig, registerAgentBrowserControl, registerAgentBrowserRoutes } from './agent-browser.ts';
 import { GitChangesError, gitWorkspaceChanges, gitWorkspaceFileDiff, repository } from './git-changes.ts';
-import { chatWorktreeBranch, createChatWorktree, type ChatWorktree } from './git-worktree.ts';
+import { chatWorktreeOptions, createChatWorktree, listGitBranches, type ChatWorktree } from './git-worktree.ts';
 import { AuthService, COOKIE_NAME } from './auth.ts';
 import { HistorySearchCursors, searchHistory, untilSearchAbort, type HistorySource } from './history-search.ts';
 import { CODEX_MODES, ChatError, CodexHistories, adoptHistory, codexModels, codexRunnerFactory, codexThreadCwd, openCodexChat, parseCodexSettings, prepareCodex, resolveEngine as resolveEngineOf, updateCodexSettings, withinMs } from './codex/chats.ts';
@@ -1625,12 +1625,12 @@ app.post('/api/sessions', async (req, reply) => {
       discard = undefined;
       return createdChat(id);
     }
-    const branch = b.worktree === undefined ? undefined : chatWorktreeBranch(b.worktree);
+    const worktreeSpec = b.worktree === undefined ? undefined : chatWorktreeOptions(b.worktree);
     const computerSettings: SessionSettings = computerBinding
       ? { computerBinding, ...(serverWorkspace ? { computerWorkspace: 'vps' } : {}) }
       : {};
     const lastFolder = serverWorkspace ? { cwd } : {};
-    if (branch && !runners.hasRoom()) return fail(reply, 409, runners.fullMessage());
+    if (worktreeSpec && !runners.hasRoom()) return fail(reply, 409, runners.fullMessage());
     if (engine === 'codex') {
       // зависший app-server не держит создание чата дольше 10 с
       const models = await withinMs(prepareCodex(codexDeps), 10_000, 'Codex временно недоступен');
@@ -1639,7 +1639,7 @@ app.post('/api/sessions', async (req, reply) => {
       if (goal && !goal.objective) return fail(reply, 400, 'Введите цель');
       const saved = await saveChatUploads(message, files);
       discard = saved.discard;
-      if (branch) worktree = await createChatWorktree(cwd, branch);
+      if (worktreeSpec) worktree = await createChatWorktree(cwd, worktreeSpec);
       const id = await openCodexChat(codexDeps, { cwd: worktree?.cwd ?? cwd, settings, content: saved.content!, uuid, goal });
       discard = undefined;
       // модель и усилие Codex не кладём в общие «последние»: они не подходят Claude
@@ -1654,7 +1654,7 @@ app.post('/api/sessions', async (req, reply) => {
       const settings = { ...defaults, ...computerSettings };
       const saved = await saveChatUploads(message, files);
       discard = saved.discard;
-      if (branch) worktree = await createChatWorktree(cwd, branch);
+      if (worktreeSpec) worktree = await createChatWorktree(cwd, worktreeSpec);
       const id = randomUUID();
       const dir = worktree?.cwd ?? cwd;
       geminiHistory.create(id, dir);
@@ -1680,7 +1680,7 @@ app.post('/api/sessions', async (req, reply) => {
     const settings = { ...defaults, ...computerSettings };
     const saved = await saveChatUploads(message, files);
     discard = saved.discard;
-    if (branch) worktree = await createChatWorktree(cwd, branch);
+    if (worktreeSpec) worktree = await createChatWorktree(cwd, worktreeSpec);
     const id = randomUUID();
     if (computerBinding) computers.attach(computerBinding, id);
     state.data.sessionSettings[id] = settings;
@@ -2298,6 +2298,18 @@ app.post('/api/dirs', async (req, reply) => {
     return fsError(reply, err);
   }
   return { path: dir };
+});
+
+app.get('/api/git/branches', async (req, reply) => {
+  const { cwd: raw } = req.query as { cwd?: unknown };
+  const dir = absPath(raw);
+  if (!dir) return fail(reply, 400, 'Нужен абсолютный путь');
+  try {
+    return await listGitBranches(dir);
+  } catch (err) {
+    if (err instanceof GitChangesError) return fail(reply, err.status, err.message);
+    return fail(reply, 503, 'Не удалось получить список веток Git');
+  }
 });
 
 // ---------- file manager ----------
