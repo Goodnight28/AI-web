@@ -203,7 +203,12 @@ const chatbot = new ChatBot({
   alert: (html, buttons) => void telegram.notify(html, buttons),
   runners: () => runners,
   chat: (id) => {
-    const session = macSummary(id) ?? (engineOf(id) === 'codex' ? codexCatalog.get(id) : catalog.get(id));
+    const engine = engineOf(id);
+    if (engine === 'gemini') {
+      const chat = geminiHistory.find(id);
+      return chat && { title: chat.title || chat.firstPrompt || 'Чат Gemini', cwd: chatFolder(id, chat.cwd) };
+    }
+    const session = macSummary(id) ?? (engine === 'codex' ? codexCatalog.get(id) : catalog.get(id));
     return session && { ...session, cwd: chatFolder(id, session.cwd) ?? null };
   },
   folders: recentFolders,
@@ -288,7 +293,7 @@ function emit(sessionId: string, event: Record<string, unknown>, drafting = fals
     return;
   }
   if (event.type === 'runner' || event.type === 'turn_end') team.changed(sessionId);
-  if (!drafting && engineOf(sessionId) !== 'gemini') chatbot.onEvent(sessionId, event);
+  if (!drafting) chatbot.onEvent(sessionId, event);
   const msg: Record<string, unknown> = { ...event, sessionId };
   // the turn's final text is for the Telegram bot; tabs read it from the transcript
   delete msg.text;
@@ -1487,6 +1492,16 @@ function startGemini(id: string, cwd: string, settings: SessionSettings) {
   return runners.start({ engine: 'gemini', sessionId: id, cwd, settings }) as GeminiRunner;
 }
 
+async function resumeGemini(id: string) {
+  const chat = geminiHistory.find(id);
+  if (!chat) return;
+  if (!fs.existsSync(config.geminiPath)) throw new ChatError(503, 'Antigravity CLI не установлен на сервере');
+  if (movingChats.has(id)) throw new ChatError(409, CHAT_MOVING);
+  const runner = startGemini(id, chatFolder(id, chat.cwd), state.data.sessionSettings[id] || {});
+  try { await runner.open(); } catch (error) { throw new ChatError(409, geminiError(error)); }
+  return runner;
+}
+
 app.get('/api/sessions/:id/file/:batch/:slot', { compress: false }, async (req, reply) => {
   const id = sessionId(req, reply);
   if (!id) return;
@@ -1757,13 +1772,8 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
     const engine = runner?.engine ?? await resolveEngine(id);
     if (engine === 'gemini' && b.fork) return fail(reply, 400, 'Копирование чатов Gemini недоступно');
     if (!runner && engine === 'gemini') {
-      const chat = geminiHistory.find(id);
-      if (!chat) return fail(reply, 404, 'Чат Gemini не найден');
-      if (!fs.existsSync(config.geminiPath)) return fail(reply, 503, 'Antigravity CLI не установлен на сервере');
-      if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
-      const gemini = startGemini(id, chatFolder(id, chat.cwd), state.data.sessionSettings[id] || {});
-      try { await gemini.open(); } catch (error) { throw new ChatError(409, geminiError(error)); }
-      runner = gemini;
+      runner = await resumeGemini(id);
+      if (!runner) return fail(reply, 404, 'Чат Gemini не найден');
     } else if (!runner && engine === 'codex') {
       const settings = state.data.sessionSettings[id] || {};
       // после падения app-server каталог пуст, пока он не поднялся: поднимаем и перечитываем
@@ -2070,7 +2080,7 @@ async function renameChat(id: string, title: string) {
     await renameSession(id, title, s?.cwd ? { dir: s.cwd } : undefined);
   }
   void pushSessionDiffs();
-  if (engineOf(id) !== 'gemini') chatbot.onRename(id, title);
+  chatbot.onRename(id, title);
 }
 
 // ---------- Telegram chat bot: writing into a topic, starting a chat from a new topic ----------
@@ -2080,7 +2090,11 @@ async function sendFromBot(id: string, text: string, images: ImageIn[]): Promise
   if (!content) return 'ok';
   if (movingChats.has(id)) throw new Error(CHAT_MOVING);
   let runner = runners.get(id);
-  if (!runner && (await resolveEngine(id)) === 'codex') {
+  const engine = runner?.engine ?? await resolveEngine(id);
+  if (!runner && engine === 'gemini') {
+    runner = await resumeGemini(id);
+    if (!runner) return 'missing';
+  } else if (!runner && engine === 'codex') {
     await withinMs(isMacChat(id) ? macModels() : prepareCodex(codexDeps), 10_000, 'Codex временно недоступен');
     const server = hostForChat(id).server()!;
     const original = (isMacChat(id) ? undefined : codexCatalog.get(id)?.cwd) ?? (await codexThreadCwd(server, id));

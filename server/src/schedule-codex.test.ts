@@ -15,7 +15,7 @@ const SERVER = path.join(import.meta.dirname, 'index.ts');
 const FAKE = path.join(import.meta.dirname, 'codex/fake-appserver.ts');
 const quote = (s: string) => `'${s.replaceAll("'", "'\\''")}'`;
 
-async function rig(loggedIn: boolean, bot: boolean | 'group' = false, restart = false) {
+async function rig(loggedIn: boolean, bot: boolean | 'group' | 'gemini' = false, restart = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cw-schedule-codex-'));
   if (bot === 'group') {
     const root = path.join(dir, 'team', 'data');
@@ -95,6 +95,26 @@ globalThis.fetch = async (url, options) => {
 };
 `);
   if (bot === true) fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({ defaults: { engine: 'codex', model: 'haiku', effort: 'max', permissionMode: 'auto' }, chatBot: { bot: '1', topics: {}, unlockedAt: Date.now(), offset: 0 } }));
+  const geminiPath = path.join(dir, 'fake-agy');
+  if (bot === 'gemini') {
+    fs.mkdirSync(path.join(dir, 'gemini-chats'));
+    fs.writeFileSync(path.join(dir, 'state.json'), JSON.stringify({
+      engines: { [THREAD]: 'gemini' },
+      geminiChats: { [THREAD]: { cwd: dir, title: 'История Gemini', nativeId: 'native', prompts: 1, createdAt: Date.now(), updatedAt: Date.now() } },
+      chatBot: { bot: '1', topics: { [THREAD]: 7 }, unlockedAt: Date.now(), offset: 0 },
+    }));
+    fs.writeFileSync(geminiPath, `#!${process.execPath}
+const send = data => console.log(JSON.stringify({ jsonrpc: '2.0', ...data }));
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') return send({ id, result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {} } } } });
+  if (method === 'session/resume' && params.sessionId === 'native' || method === 'session/set_mode') return send({ id, result: {} });
+  if (method !== 'session/prompt' || params.sessionId !== 'native') throw Error(method);
+  send({ method: 'session/update', params: { sessionId: 'native', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Gemini — ' + params.prompt[0].text } } } });
+  send({ id, result: { stopReason: 'end_turn' } });
+});
+`, { mode: 0o700 });
+  }
   fs.writeFileSync(protocol, '');
   const scenario = path.join(dir, 'scenario.json');
   fs.writeFileSync(scenario, JSON.stringify({ mode: 'byMethod', handlers: {
@@ -113,7 +133,7 @@ globalThis.fetch = async (url, options) => {
   } }));
   const bin = path.join(dir, 'fake-codex');
   fs.writeFileSync(bin, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(FAKE)} ${quote(scenario)}\n`, { mode: 0o755 });
-  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ port: 0, host: '127.0.0.1', disableIpAllowlist: true, codexPath: bin, claudePath: '/nonexistent/fake-claude', publicOrigins: ['http://127.0.0.1'], chatBot: bot === true ? { botToken: '1:fake', chatId: '2' } : undefined }));
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ port: 0, host: '127.0.0.1', disableIpAllowlist: true, codexPath: bin, claudePath: '/nonexistent/fake-claude', publicOrigins: ['http://127.0.0.1'], geminiPath, chatBot: bot === true || bot === 'gemini' ? { botToken: '1:fake', chatId: '2' } : undefined }));
   const child = spawn(process.execPath, ['--import', preload, SERVER], { env: { ...process.env, CLAUDE_WEB_CONFIG_DIR: dir, CLAUDE_WEB_DATA_DIR: dir, CLAUDE_CONFIG_DIR: path.join(dir, 'claude'), XDG_DATA_HOME: path.join(dir, 'xdg'), FAKE_APPSERVER_LOG: protocol }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
   let errors = '';
   child.stderr!.on('data', (chunk) => { errors += chunk; });
@@ -221,6 +241,19 @@ test('Telegram creates a Codex chat using Codex defaults and forwards final runn
   } finally { await r.done(); }
 });
 
+
+test('Telegram resumes a Gemini chat and sends its answer and title to the original topic', { timeout: 20_000 }, async () => {
+  const r = await rig(false, 'gemini');
+  try {
+    r.update({ message: { message_id: 1, from: { id: 2 }, chat: { id: 2 }, is_topic_message: true, message_thread_id: 7, text: 'Продолжим' } });
+    const final = await r.waitTelegram(x => x.method === 'sendMessage');
+    assert.equal(final.body.message_thread_id, 7);
+    assert.equal(final.body.text, 'Gemini — Продолжим');
+    const title = await r.waitTelegram(x => x.method === 'editForumTopic');
+    assert.equal(title.body.message_thread_id, 7);
+    assert.equal(title.body.name, 'История Gemini');
+  } finally { await r.done(); }
+});
 
 test('graceful restart waits for scheduled Codex preparation before a runner exists', { timeout: 20_000 }, async () => {
   const r = await rig(true, false, true);
