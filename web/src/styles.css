@@ -685,8 +685,8 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 /* pages */
 .page { display: flex; flex-direction: column; height: 100%; min-height: 0; }
 .page .chat-header-main .seg { margin-left: auto; }
-.page-body { flex: 1; overflow-y: auto; padding: 20px 24px 40px; display: flex; flex-direction: column; gap: 16px; max-width: 1100px; width: 100%; margin: 0 auto; }
-.page-body.narrow { max-width: 760px; }
+.page-body { --page-max: 1100px; --page-pad-x: 24px; flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 20px max(var(--page-pad-x), calc((100% - var(--page-max)) / 2 + var(--page-pad-x))) 40px; display: flex; flex-direction: column; gap: 16px; width: 100%; }
+.page-body.narrow { --page-max: 760px; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; }
 .card h3 { margin: 0 0 12px; font-size: 14px; font-weight: 600; }
 .card-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
@@ -789,7 +789,7 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
   .composer-wrap { padding: 6px 10px 10px; padding-bottom: max(10px, env(safe-area-inset-bottom)); }
   .composer textarea { font-size: 16px; }
   .header-stats .ctx, .sys-hostname { display: none; }
-  .page-body { padding: 14px 12px 32px; }
+  .page-body { --page-pad-x: 12px; padding-top: 14px; padding-bottom: 32px; }
   .tile-value { font-size: 22px; }
 }
 
@@ -1441,7 +1441,7 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 .git-diff-meta { color: var(--text-2); }
 .git-note { display: flex; align-items: center; gap: 8px; margin: 8px 0; color: var(--text-2); font-size: 13px; }
 .message-context-bar { display: flex; flex-shrink: 0; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; color: var(--text-2); font-size: 12px; border-bottom: 1px solid var(--border); }
-.message-context-body { display: block; max-width: 860px; }
+.message-context-body { display: block; --page-max: 860px; }
 .message-context-match { border-inline-start: 2px solid var(--accent); background: var(--accent-soft); border-radius: 8px; scroll-margin: 12px; }
 
 /* Remote workspace */
@@ -1462,12 +1462,12 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 .work-browser-clipboard textarea { flex: 1 0 100%; width: 100%; max-height: 20vh; resize: vertical; }
 @media (max-width: 720px) {
   .chat-tabs button { min-height: 40px; }
-  .git-body { padding: 16px 12px max(24px, env(safe-area-inset-bottom)); }
+  .git-body { --page-pad-x: 12px; padding-top: 16px; padding-bottom: max(24px, env(safe-area-inset-bottom)); }
   .git-file { padding-inline: 8px; }
   .git-file-diff { padding-inline: 8px; }
 }
 @media (max-width: 720px) {
-  .settings-page { gap: 25px; padding: 24px 16px 32px; }
+  .settings-page { gap: 25px; --page-pad-x: 16px; padding-top: 24px; padding-bottom: max(32px, env(safe-area-inset-bottom)); }
   .settings-section > h3 { font-size: 16px; }
   .settings-accounts.card { padding: 0 16px; }
   .settings-account { padding: 18px 0; }
