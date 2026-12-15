@@ -1496,6 +1496,10 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 }
 
 /* ---------- selection quote / reply ---------- */
+::highlight(quote-draft) {
+  background: var(--accent-soft);
+  color: inherit;
+}
 .quote-popover {
   position: absolute;
   z-index: 15;
@@ -1507,6 +1511,17 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
   animation: quote-pop-in 0.14s cubic-bezier(0.2, 0.9, 0.3, 1.1);
   -webkit-user-select: none;
   user-select: none;
+}
+.quote-popover-editor {
+  width: min(380px, calc(100% - 20px));
+  padding: 0;
+  border-radius: 12px;
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-strong));
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  -webkit-user-select: text;
+  user-select: text;
 }
 .quote-popover-btn {
   display: inline-flex;
@@ -1527,6 +1542,113 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
   from { opacity: 0; transform: translateY(4px) scale(0.96); }
 }
 
+/* Inline comment editor shared by desktop floating popover and mobile docked bar */
+.quote-editor-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 7px 6px 10px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  min-width: 0;
+}
+.quote-editor-icon { color: var(--accent); display: inline-flex; flex-shrink: 0; }
+.quote-editor-excerpt {
+  flex: 1;
+  min-width: 0;
+  font-size: 12.5px;
+  line-height: 1.4;
+  color: var(--text-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+.quote-editor-close { flex-shrink: 0; width: 24px; height: 24px; border-radius: 6px; color: var(--muted); }
+.quote-editor-close:hover { background: var(--surface-3); color: var(--text); }
+.quote-editor-input {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  resize: none;
+  overflow-y: hidden;
+  padding: 9px 11px 6px;
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--text);
+  max-height: 120px;
+  box-shadow: none;
+}
+.quote-editor-input::placeholder { color: var(--muted); }
+.quote-editor-input:focus { border: 0; box-shadow: none; }
+.quote-editor-input:focus-visible { outline: none; }
+.quote-editor-foot {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 4px 8px 8px;
+  gap: 6px;
+  -webkit-user-select: none;
+  user-select: none;
+}
+.quote-editor-actions {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.quote-editor-save,
+.quote-editor-send {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 5px 10px;
+  border-radius: 7px;
+  font-size: 12.5px;
+  font-weight: 550;
+  line-height: 1.25;
+  white-space: nowrap;
+  transition: background 0.12s, border-color 0.12s, opacity 0.12s;
+}
+.quote-editor-save {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--text);
+}
+.quote-editor-save:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: var(--border-strong);
+}
+.quote-editor-send {
+  background: var(--accent);
+  border: 1px solid transparent;
+  color: var(--accent-fg);
+}
+.quote-editor-send:hover:not(:disabled) { background: var(--accent-hover); }
+.quote-editor-save:disabled,
+.quote-editor-send:disabled { opacity: 0.45; cursor: not-allowed; }
+.quote-editor-save kbd,
+.quote-editor-send kbd {
+  font: 500 11px/1 var(--sans);
+  padding: 2px 4px;
+  border-radius: 4px;
+}
+.quote-editor-save kbd {
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+.quote-editor-send kbd {
+  background: color-mix(in srgb, var(--accent-fg) 18%, transparent);
+  color: var(--accent-fg);
+}
+.quote-editor-send .spinner { width: 12px; height: 12px; border-width: 1.8px; }
+
 /* Touch / coarse pointer: docked above the composer so it never collides with iOS/Android callout bars. */
 .quote-selection-bar {
   display: flex;
@@ -1542,6 +1664,20 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
   -webkit-user-select: none;
   user-select: none;
 }
+.quote-selection-bar.quote-selection-editor {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 0;
+  padding: 0;
+  overflow: hidden;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.quote-selection-editor .quote-editor-input { font-size: 16px; padding: 9px 12px 6px; }
+.quote-selection-editor .quote-editor-foot { padding: 4px 10px 10px; }
+.quote-selection-editor .quote-editor-save,
+.quote-selection-editor .quote-editor-send { min-height: 36px; padding: 6px 12px; font-size: 13.5px; }
+.quote-selection-editor .quote-editor-close { width: 32px; height: 32px; }
 .quote-selection-apply {
   flex: 1;
   min-width: 0;
@@ -1693,15 +1829,25 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 .queue-quote > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 
 @media (max-width: 860px) {
-  .composer-quote-input { font-size: 16px; }
+  .composer-quote-input,
+  .quote-editor-input { font-size: 16px; }
 }
 @media (pointer: coarse) {
-  .composer-quote-remove { width: 32px; height: 32px; }
+  .composer-quote-remove,
+  .quote-editor-close { width: 32px; height: 32px; }
 }
 @media (hover: none) {
-  .composer-quote-input { font-size: 16px; }
+  .composer-quote-input,
+  .quote-editor-input { font-size: 16px; }
   .quote-popover-btn:hover { background: transparent; color: var(--text); }
-  .composer-quote-remove:hover { background: transparent; color: var(--muted); }
+  .composer-quote-remove:hover,
+  .quote-editor-close:hover { background: transparent; color: var(--muted); }
+  .quote-editor-save:hover:not(:disabled) { background: var(--surface-2); border-color: var(--border); }
+  .quote-editor-send:hover:not(:disabled) { background: var(--accent); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .quote-popover,
+  .quote-selection-bar { animation: none; }
 }
 
 .computer-picker { gap: 8px; }

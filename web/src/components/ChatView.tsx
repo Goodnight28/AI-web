@@ -13,7 +13,7 @@ import { buildRows, firstRowIndex, type ChatRow } from '../lib/chatRows';
 import { EngineContext, effortLevelsFor } from '../lib/engine';
 import { chatEngine, ENGINE_NAMES, engineData, uuid as makeUuid } from '../lib/format';
 import { useFileLinks } from '../lib/files';
-import { composeQuotedMessage, useDraftQuotes } from '../lib/quotes';
+import { composeQuotedMessage, MAX_QUOTES, mergeDraftQuote, useDraftQuotes, type DraftQuote } from '../lib/quotes';
 import { useChatFilePreview } from '../lib/useFilePreview';
 import type {
   ChatFile,
@@ -928,9 +928,16 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   const { quotes, add: addQuote, updateComment: updateQuoteComment, remove: removeQuote, clear: clearQuotes } = useDraftQuotes(draftKey);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
   const quoteInputRefs = useRef(new Map<string, HTMLTextAreaElement>());
+  const composerSubmitRef = useRef<((opts?: { queue?: boolean; quotesOverride?: DraftQuote[] }) => Promise<boolean>) | null>(null);
+  const [quickSendingQuote, setQuickSendingQuote] = useState(false);
 
-  async function send(text: string, attachments: File[], queue = false, includeQuotes = true): Promise<boolean> {
-    const attachedQuotes = includeQuotes ? quotes : [];
+  async function send(
+    text: string,
+    attachments: File[],
+    queue = false,
+    quoteSource: boolean | DraftQuote[] = true,
+  ): Promise<boolean> {
+    const attachedQuotes = Array.isArray(quoteSource) ? quoteSource : quoteSource ? quotes : [];
     const composed = attachedQuotes.length ? composeQuotedMessage(attachedQuotes, text) : text;
     if (!attachedQuotes.length && composed.startsWith('/') && !attachments.length) {
       const handled = await handleLocal(composed);
@@ -979,30 +986,60 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   const selectionQuote = useSelectionQuote(body, id, Boolean(engine === 'codex' && goal.draft));
   const preview = useChatFilePreview(id);
 
-  function applySelectionQuote() {
+  function openSelectionComment() {
     const selected = selectionQuote.active?.text;
-    selectionQuote.dismiss(true);
+    if (!selected) return;
+    const existing = quotes.find((q) => q.text === selected);
+    if (!existing && quotes.length >= MAX_QUOTES) {
+      selectionQuote.dismiss(true);
+      toast('К сообщению можно добавить до 8 цитат', 'error');
+      return;
+    }
+    selectionQuote.openComment(existing?.comment || '');
+  }
+
+  function saveSelectionComment() {
+    const selected = selectionQuote.active?.text;
     if (!selected) return;
     let res: ReturnType<typeof addQuote> = { status: 'empty' };
-    // Flush synchronously so the new quote's comment input exists in the DOM within the click gesture (iOS Safari keyboard).
+    // Flush synchronously so focus jumps to the prompt input within the same key/tap gesture.
     flushSync(() => {
-      res = addQuote(selected);
+      res = addQuote(selected, selectionQuote.comment);
+      if (res.status !== 'limit') selectionQuote.dismiss(true);
     });
     if (res.status === 'limit') {
       toast('К сообщению можно добавить до 8 цитат', 'error');
       return;
     }
-    if (res.status === 'duplicate') {
-      toast('Этот фрагмент уже добавлен в цитаты', 'info', 2000);
-    }
-    const target = (res.quote ? quoteInputRefs.current.get(res.quote.id) : undefined) ?? composerInputRef.current;
+    const target = composerInputRef.current;
     if (target) {
-      target.scrollIntoView({ block: 'nearest' });
       target.focus();
       const end = target.value.length;
       target.setSelectionRange(end, end);
     }
   }
+
+  async function quickSendSelectionComment() {
+    const selected = selectionQuote.active?.text;
+    if (!selected || quickSendingQuote) return;
+    const merged = mergeDraftQuote(quotes, selected, selectionQuote.comment);
+    if (merged.status === 'empty') return;
+    if (merged.status === 'limit') {
+      toast('К сообщению можно добавить до 8 цитат', 'error');
+      return;
+    }
+    setQuickSendingQuote(true);
+    try {
+      const ok = (await composerSubmitRef.current?.({ queue: false, quotesOverride: merged.quotes })) ?? false;
+      if (ok) selectionQuote.dismiss(true);
+    } finally {
+      setQuickSendingQuote(false);
+    }
+  }
+
+  const hasOtherQuoteComments = Boolean(
+    selectionQuote.active && quotes.some((q) => q.text !== selectionQuote.active!.text && Boolean(q.comment?.trim())),
+  );
   const lastItem = visibleItems[visibleItems.length - 1];
 
   // The single "working" indicator: what is happening right now.
@@ -1148,9 +1185,18 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         {!positioned && <div className="empty-chat chat-loading" role="status"><span className="spinner" /> Загрузка…</div>}
         <SelectionQuotePopover
           active={selectionQuote.active}
+          comment={selectionQuote.comment}
+          onChangeComment={selectionQuote.setComment}
           popoverRef={selectionQuote.popoverRef}
+          editorInputRef={selectionQuote.editorInputRef}
+          draftKey={draftKey}
+          hasOtherQuoteComments={hasOtherQuoteComments}
+          sending={quickSendingQuote}
           onBeginAction={selectionQuote.beginAction}
-          onApply={applySelectionQuote}
+          onOpenComment={openSelectionComment}
+          onSave={saveSelectionComment}
+          onQuickSend={() => void quickSendSelectionComment()}
+          onDismiss={() => selectionQuote.dismiss(true)}
         />
         {positioned && !atBottom && (
           <button
@@ -1173,7 +1219,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
       <Composer
         draftKey={draftKey}
         mac={mac}
-        onSend={send}
+        onSend={(text, files, queue, quotesOverride) => send(text, files, queue, quotesOverride)}
         onStop={running ? interrupt : undefined}
         running={running}
         goal={engine === 'codex' ? goal : undefined}
@@ -1182,6 +1228,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         onRemoveQuote={removeQuote}
         inputRef={composerInputRef}
         quoteInputRefs={quoteInputRefs}
+        submitRef={composerSubmitRef}
         commands={commands ?? []}
         onNeedCommands={loadCommands}
         controls={
@@ -1224,8 +1271,16 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
           <>
             <SelectionQuoteBar
               active={selectionQuote.active}
+              comment={selectionQuote.comment}
+              onChangeComment={selectionQuote.setComment}
+              editorInputRef={selectionQuote.editorInputRef}
+              draftKey={draftKey}
+              hasOtherQuoteComments={hasOtherQuoteComments}
+              sending={quickSendingQuote}
               onBeginAction={selectionQuote.beginAction}
-              onApply={applySelectionQuote}
+              onOpenComment={openSelectionComment}
+              onSave={saveSelectionComment}
+              onQuickSend={() => void quickSendSelectionComment()}
               onDismiss={() => selectionQuote.dismiss(true)}
             />
             {engine === 'codex' && <GoalStrip control={goal} />}

@@ -38,6 +38,7 @@ export interface ExtractedSelection {
   text: string;
   rect: RectLike;
   anchorRect: RectLike;
+  range: Range;
 }
 
 export const MAX_QUOTES = 8;
@@ -268,35 +269,47 @@ export function splitMessageQuotes(text: string): ParsedQuotedMessage {
 }
 
 /**
- * Computes the floating quote button position relative to `bounds` (`.chat-body`),
+ * Computes the floating quote popover position relative to `bounds` (`.chat-body`),
  * preferring above the selection, flipping below when near the top, and clamping
- * horizontally inside the chat column. Returns null when scrolled out of view.
+ * horizontally inside the chat column. Returns null when scrolled out of view
+ * unless `opts.pinOffscreen` is enabled (used to keep an open comment editor visible).
  */
 export function computePopoverPosition(
   selectionRect: RectLike,
   bounds: Pick<RectLike, 'top' | 'bottom' | 'left' | 'right'>,
   popoverSize: { width: number; height: number },
   anchorRect: RectLike = selectionRect,
-  opts: { gap?: number; pad?: number } = {},
+  opts: { gap?: number; pad?: number; pinOffscreen?: boolean } = {},
 ): PopoverPosition | null {
   const gap = opts.gap ?? 8;
   const pad = opts.pad ?? 10;
   if (selectionRect.width <= 0 && selectionRect.height <= 0) return null;
-  if (selectionRect.bottom < bounds.top || selectionRect.top > bounds.bottom) return null;
 
-  const visTop = Math.max(selectionRect.top, bounds.top);
-  const visBottom = Math.min(selectionRect.bottom, bounds.bottom);
-
-  let top = visTop - popoverSize.height - gap;
+  let top: number;
   let placement: PopoverPosition['placement'] = 'above';
-  if (top < bounds.top + pad) {
-    const belowTop = visBottom + gap;
-    if (belowTop + popoverSize.height <= bounds.bottom - pad) {
-      top = belowTop;
-      placement = 'below';
-    } else {
-      top = bounds.top + pad;
-      placement = 'inside';
+
+  if (selectionRect.bottom < bounds.top) {
+    if (!opts.pinOffscreen) return null;
+    top = bounds.top + pad;
+    placement = 'inside';
+  } else if (selectionRect.top > bounds.bottom) {
+    if (!opts.pinOffscreen) return null;
+    top = Math.max(bounds.top + pad, bounds.bottom - popoverSize.height - pad);
+    placement = 'inside';
+  } else {
+    const visTop = Math.max(selectionRect.top, bounds.top);
+    const visBottom = Math.min(selectionRect.bottom, bounds.bottom);
+
+    top = visTop - popoverSize.height - gap;
+    if (top < bounds.top + pad) {
+      const belowTop = visBottom + gap;
+      if (belowTop + popoverSize.height <= bounds.bottom - pad) {
+        top = belowTop;
+        placement = 'below';
+      } else {
+        top = bounds.top + pad;
+        placement = 'inside';
+      }
     }
   }
 
@@ -367,9 +380,46 @@ function effectiveEndElement(range: Range, root: Node): Element | null {
   return nearestElement(prev ?? endContainer);
 }
 
+/** Reads viewport geometry of a connected DOM Range inside `root`, picking the first visible line for horizontal centering. */
+export function readRangeGeometry(
+  range: Range | null,
+  root: HTMLElement | null,
+): { rect: RectLike; anchorRect: RectLike } | null {
+  if (!range || !root || range.collapsed) return null;
+  if (!root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
+
+  const rawRect = range.getBoundingClientRect();
+  const rect: RectLike = {
+    top: rawRect.top,
+    bottom: rawRect.bottom,
+    left: rawRect.left,
+    right: rawRect.right,
+    width: rawRect.width,
+    height: rawRect.height,
+  };
+  if (rect.width <= 0 && rect.height <= 0) return null;
+
+  const bounds = root.getBoundingClientRect();
+  let anchorRect = rect;
+  const clientRects = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
+  const firstVisible = clientRects.find((r) => r.bottom >= bounds.top && r.top <= bounds.bottom) ?? clientRects[0];
+  if (firstVisible) {
+    anchorRect = {
+      top: firstVisible.top,
+      bottom: firstVisible.bottom,
+      left: firstVisible.left,
+      right: firstVisible.right,
+      width: firstVisible.width,
+      height: firstVisible.height,
+    };
+  }
+
+  return { rect, anchorRect };
+}
+
 /**
  * Inspects the active browser Selection inside `root` (`.chat-body`).
- * Returns normalized quoted text and selection geometry only when the selection
+ * Returns normalized quoted text, selection geometry, and a cloned Range only when the selection
  * belongs strictly to agent output (not user bubbles, chrome, or form inputs).
  */
 export function extractAgentSelection(selection: Selection | null, root: HTMLElement | null): ExtractedSelection | null {
@@ -404,33 +454,10 @@ export function extractAgentSelection(selection: Selection | null, root: HTMLEle
   const text = normalizeQuoteText(selection.toString());
   if (!text) return null;
 
-  const rawRect = range.getBoundingClientRect();
-  const rect: RectLike = {
-    top: rawRect.top,
-    bottom: rawRect.bottom,
-    left: rawRect.left,
-    right: rawRect.right,
-    width: rawRect.width,
-    height: rawRect.height,
-  };
-  if (rect.width <= 0 && rect.height <= 0) return null;
+  const geom = readRangeGeometry(range, root);
+  if (!geom) return null;
 
-  const bounds = root.getBoundingClientRect();
-  let anchorRect = rect;
-  const clientRects = Array.from(range.getClientRects()).filter((r) => r.width > 0 && r.height > 0);
-  const firstVisible = clientRects.find((r) => r.bottom >= bounds.top && r.top <= bounds.bottom) ?? clientRects[0];
-  if (firstVisible) {
-    anchorRect = {
-      top: firstVisible.top,
-      bottom: firstVisible.bottom,
-      left: firstVisible.left,
-      right: firstVisible.right,
-      width: firstVisible.width,
-      height: firstVisible.height,
-    };
-  }
-
-  return { text, rect, anchorRect };
+  return { text, rect: geom.rect, anchorRect: geom.anchorRect, range: range.cloneRange() };
 }
 
 // ---------- Per-chat draft quote store ----------
@@ -486,19 +513,58 @@ export function writeDraftQuotes(key: string | undefined, quotes: DraftQuote[]) 
   listeners.get(sk)?.forEach((notify) => notify());
 }
 
+export type DraftQuoteMutationStatus = 'added' | 'updated' | 'duplicate' | 'limit' | 'empty';
+
+function normalizeCommentForSave(comment?: string): string | undefined {
+  if (comment === undefined) return undefined;
+  const trimmed = comment.replace(/\r\n?/g, '\n').trim();
+  return trimmed || undefined;
+}
+
+/**
+ * Pure helper that adds a quote (with optional comment) or updates an existing duplicate quote's
+ * comment when `comment` is explicitly provided. Used both by persistent draft storage and by
+ * immediate quick-send so failed network requests leave saved drafts untouched.
+ */
+export function mergeDraftQuote(
+  current: readonly DraftQuote[],
+  rawText: string,
+  comment?: string,
+): { status: DraftQuoteMutationStatus; quotes: DraftQuote[]; quote?: DraftQuote } {
+  const text = normalizeQuoteText(rawText);
+  if (!text) return { status: 'empty', quotes: [...current] };
+  const hasExplicitComment = comment !== undefined;
+  const normalizedComment = normalizeCommentForSave(comment);
+  const existing = current.find((q) => q.text === text);
+  if (existing) {
+    if (!hasExplicitComment || existing.comment === normalizedComment) {
+      return { status: 'duplicate', quotes: [...current], quote: existing };
+    }
+    const updated: DraftQuote = normalizedComment
+      ? { ...existing, comment: normalizedComment }
+      : { id: existing.id, text: existing.text };
+    return {
+      status: 'updated',
+      quotes: current.map((q) => (q.id === existing.id ? updated : q)),
+      quote: updated,
+    };
+  }
+  if (current.length >= MAX_QUOTES) return { status: 'limit', quotes: [...current] };
+  const quote: DraftQuote = normalizedComment ? { id: uuid(), text, comment: normalizedComment } : { id: uuid(), text };
+  return { status: 'added', quotes: [...current, quote], quote };
+}
+
 export function addDraftQuote(
   key: string | undefined,
   rawText: string,
-): { status: 'added' | 'duplicate' | 'limit' | 'empty'; quote?: DraftQuote } {
-  const text = normalizeQuoteText(rawText);
-  if (!text) return { status: 'empty' };
+  comment?: string,
+): { status: DraftQuoteMutationStatus; quote?: DraftQuote } {
   const current = readDraftQuotes(key);
-  const existing = current.find((q) => q.text === text);
-  if (existing) return { status: 'duplicate', quote: existing };
-  if (current.length >= MAX_QUOTES) return { status: 'limit' };
-  const quote: DraftQuote = { id: uuid(), text };
-  writeDraftQuotes(key, [...current, quote]);
-  return { status: 'added', quote };
+  const res = mergeDraftQuote(current, rawText, comment);
+  if (res.status === 'added' || res.status === 'updated') {
+    writeDraftQuotes(key, res.quotes);
+  }
+  return { status: res.status, quote: res.quote };
 }
 
 export function updateDraftQuoteComment(key: string | undefined, quoteId: string, comment: string) {
@@ -558,16 +624,11 @@ export function useDraftQuotes(key?: string) {
   );
   const quotes = key ? stored : local;
 
-  function add(rawText: string): { status: 'added' | 'duplicate' | 'limit' | 'empty'; quote?: DraftQuote } {
-    if (key) return addDraftQuote(key, rawText);
-    const text = normalizeQuoteText(rawText);
-    if (!text) return { status: 'empty' };
-    const existing = local.find((q) => q.text === text);
-    if (existing) return { status: 'duplicate', quote: existing };
-    if (local.length >= MAX_QUOTES) return { status: 'limit' };
-    const quote: DraftQuote = { id: uuid(), text };
-    setLocal((prev) => [...prev, quote]);
-    return { status: 'added', quote };
+  function add(rawText: string, comment?: string): { status: DraftQuoteMutationStatus; quote?: DraftQuote } {
+    if (key) return addDraftQuote(key, rawText, comment);
+    const res = mergeDraftQuote(local, rawText, comment);
+    if (res.status === 'added' || res.status === 'updated') setLocal(res.quotes);
+    return { status: res.status, quote: res.quote };
   }
 
   function updateComment(quoteId: string, comment: string) {
