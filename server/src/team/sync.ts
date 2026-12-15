@@ -10,7 +10,7 @@ interface State { key: string; links: Record<string, Link>; folders?: Record<str
 interface Snapshot { action: 'sync'; id: string; title: string; messages: SharedLine[]; repo?: string; engine?: SharedEngine }
 type Push = (snapshot: Snapshot) => Promise<{ deleted?: boolean }>;
 
-function snapshot(items: ClientItem[], start: number) {
+export function snapshot(items: ClientItem[], start: number) {
   const lines = sharedText(items);
   if (!lines.length) return [];
   let budget = 504 * 1024;

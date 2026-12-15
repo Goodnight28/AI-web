@@ -11,6 +11,7 @@ import { ENGINE_NAMES, baseName, chatEngine, money, relTime, shortPath } from '.
 import type { Engine, SessionItem, TerminalItem } from '../lib/types';
 import {
   IconArchive,
+  IconCopy,
   IconCheck,
   IconChevron,
   IconClock,
@@ -30,6 +31,7 @@ import {
   IconUnarchive,
   IconX,
 } from './icons';
+import { useChatMenu } from './ChatMenu';
 import { AccessMenu } from './AccessMenu';
 import { ChatStatusDot, TeamSidebar, newTeamChat, useTeamSpace } from './TeamSpace';
 import { localChatIndicator, type ChatIndicator } from '../lib/chatStatus';
@@ -275,6 +277,7 @@ const SessionRow = memo(function SessionRow({
   onSelect?: (id: string) => void;
 }) {
   const [editing, setEditing] = useState(false);
+  const context = useChatMenu();
   const group = groupKey(s);
   const reorder = useMemo((): DragItem => ({ kind: 'chat', key: s.id, group }), [s.id, group]);
   const swipe = useSwipe(s.id, !editing && !onSelect, reorder);
@@ -350,6 +353,7 @@ const SessionRow = memo(function SessionRow({
         aria-checked={onSelect ? Boolean(selected) : undefined}
         tabIndex={0}
         onClick={onClick}
+        onContextMenu={!editing && !onSelect ? context.open : undefined}
         onKeyDown={(e) => {
           if (e.currentTarget !== e.target || (e.key !== 'Enter' && !(onSelect && e.key === ' '))) return;
           e.preventDefault();
@@ -386,8 +390,17 @@ const SessionRow = memo(function SessionRow({
             <span className="session-cost">{s.cost ? money(s.cost) : ''}</span>
           </div>
         )}
+        {!editing && !onSelect && context.trigger}
+        {context.menu(<>
+          <button onClick={onClick}><IconChevron size={15}/> Открыть</button>
+          <button onClick={() => navigate('/new?from=' + s.id)}><IconCopy size={15}/> Создать форк</button>
+          <button onClick={() => setEditing(true)}><IconEdit size={15}/> Переименовать</button>
+          <button onClick={archive}>{s.archived ? <IconUnarchive size={15}/> : <IconArchive size={15}/>}
+            {s.archived ? 'Вернуть из архива' : 'В архив'}</button>
+        </>)}
         {!editing && !onSelect && (
           <div className="row-actions">
+            {context.trigger}
             <button
               className="icon-btn tiny"
               title="Переименовать"

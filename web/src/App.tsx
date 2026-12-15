@@ -14,7 +14,7 @@ import { ChangesView } from './components/ChangesView';
 import { AgentBrowserView } from './components/AgentBrowserView';
 import { MessageContextView } from './components/MessageContextView';
 import { WorkBrowserPage } from './components/WorkBrowserPage';
-import { NewChat } from './components/NewChat';
+import { ForkChat, NewChat } from './components/NewChat';
 import { UsagePage } from './components/UsagePage';
 import { SystemPage } from './components/SystemPage';
 import { TeamProject } from './components/TeamProject';
@@ -215,7 +215,7 @@ export function App() {
       );
       break;
     default:
-      main = <NewChat key="new" onMenu={openMenu} />;
+      main = route.name === 'new' && route.from ? <ForkChat key={route.from} id={route.from} onMenu={openMenu}/> : <NewChat key="new" onMenu={openMenu} />;
   }
 
   return (

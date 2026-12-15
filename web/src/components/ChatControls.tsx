@@ -97,6 +97,7 @@ export function ModelEffortPicker({
   resolved,
   effort,
   onModel,
+  onFork,
   onEffort,
   fast,
   fastState,
@@ -110,6 +111,7 @@ export function ModelEffortPicker({
   effort?: EffortLevel;
   defaultEffort?: EffortLevel;
   onModel: (model: string) => void;
+  onFork?: () => void;
   onEffort: (effort: EffortLevel) => void;
   /** fast mode requested */
   fast?: boolean;
@@ -191,7 +193,7 @@ export function ModelEffortPicker({
                 <div className="effort-title">
                   <div className="effort-level">{supportsEffort ? (effort ? EFFORT_LABELS[effort] || effort : 'Effort') : 'Без effort'}</div>
                   <button className="effort-model" onClick={() => setView('models')}>
-                    {name} <IconChevron size={12} />
+                    Сменить модель <IconChevron size={12} />
                   </button>
                 </div>
                 <span className="effort-spacer" />
@@ -223,6 +225,10 @@ export function ModelEffortPicker({
               ) : (
                 <p className="popover-note">Эта модель не поддерживает выбор effort.</p>
               )}
+              {onFork && <button className="popover-option" onClick={() => { setOpen(false); onFork(); }}>
+                <span className="option-main"><span className="option-label">Продолжить в другом движке</span>
+                <span className="option-desc">Экспериментально · новая ветка с текстом чата</span></span>
+              </button>}
               {fastNote && <p className={`popover-note fast-note${fastBlocked ? ' warn' : ''}`}>{fastNote}</p>}
             </>
           ) : (

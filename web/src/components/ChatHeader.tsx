@@ -44,6 +44,7 @@ export function ChatPageHeader({ id, onMenu, tab, label, children }: {
 }
 
 interface Props {
+  onFork: () => void;
   id: string;
   onMenu: () => void;
   session?: SessionItem;
@@ -52,7 +53,7 @@ interface Props {
   runner: RunnerState | null;
 }
 
-export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }: Props) {
+export function ChatHeader({ id, onFork, onMenu, session, onArchive, onRename, runner }: Props) {
   const home = useStore((s) => s.bootstrap?.home);
   const names = useStore((s) => s.projectNames);
   const [editing, setEditing] = useState(false);
@@ -146,6 +147,9 @@ export function ChatHeader({ id, onMenu, session, onArchive, onRename, runner }:
           </button>
           {menu && (
             <div className="menu" role="menu">
+              <button role="menuitem" onClick={() => { setMenu(false); onFork(); }}>
+                <IconCopy size={14} /> Создать форк
+              </button>
               <button
                 role="menuitem"
                 onClick={() => {

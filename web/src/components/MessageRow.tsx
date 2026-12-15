@@ -1,3 +1,4 @@
+import { parseForkPrompt } from '../lib/shared-chat';
 import { ChatImage } from './ChatImage';
 import { memo, useContext, useState } from 'react';
 import { copyWithToast, handleMarkdownClick } from '../lib/markdown';
@@ -78,6 +79,14 @@ function UserQuoteBlock({ text, initiallyOpen }: { text: string; initiallyOpen?:
 }
 
 export function UserMessageText({ text, initiallyOpen }: { text: string; initiallyOpen?: boolean }) {
+  const fork = parseForkPrompt(text);
+  if (fork) return <>
+    <details className="fork-history">
+      <summary>История исходного чата · {fork.messages.length} сообщ.</summary>
+      {fork.messages.map((line, i) => <p key={i}><strong>{line.role === 'user' ? 'Пользователь' : 'Агент'}</strong>{'\n'}{line.text}</p>)}
+    </details>
+    <LongText text={fork.request} initiallyOpen={initiallyOpen}/>
+  </>;
   const { entries, body } = splitMessageQuotes(text);
   if (!entries.length) return <LongText text={text} initiallyOpen={initiallyOpen} />;
   const hasPerQuoteComments = entries.some((entry) => Boolean(entry.comment));

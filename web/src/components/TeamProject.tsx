@@ -8,12 +8,12 @@ import type { SharedChat, TeamRepo } from '../../../server/src/team/project-type
 import { IconMenu, IconPlus, IconChevron, IconTeam, IconFolder } from './icons';
 import { NewChat } from './NewChat';
 import { TeamSettings } from './TeamSettings';
-import { ChatStatusDot, TeamChatEngine, newTeamChat, projectPath, teamChatEngine, useTeamSpace } from './TeamSpace';
+import { TeamArchiveTabs, TeamChatRow, ChatStatusDot, TeamChatEngine, newTeamChat, projectPath, teamChatEngine, useTeamSpace } from './TeamSpace';
 import { TeamRepository } from './TeamRepository';
 import './TeamProject.css';
 
 export function TeamProject({ onMenu, route }: { onMenu: () => void; route: Extract<Route, { name: 'team' }> }) {
-  const { project, teamBaseline, setup, error: networkError, refresh } = useTeamSpace();
+  const { archive, project, teamBaseline, setup, error: networkError, refresh } = useTeamSpace();
   const sessions = useStore(s => s.sessions);
   const activity = useStore(s => s.activity);
   const computerPending = useStore(s => s.computerPending);
@@ -69,7 +69,7 @@ export function TeamProject({ onMenu, route }: { onMenu: () => void; route: Extr
   }
   const localId = summary?.localId;
   const filter = project?.repos.find(r => r.id === route.repo);
-  const chats = project?.chats.filter(c => !filter || c.repo === filter.id) ?? [];
+  const chats = project?.chats.filter(c => !!c.archived === archive && (!filter || c.repo === filter.id)) ?? [];
   const repoName = (id?: string | null) => project?.repos.find(r => r.id === id)?.name || 'Без репозитория';
   return <div className="page">
     <header className="chat-header"><div className="chat-header-main">
@@ -147,11 +147,12 @@ export function TeamProject({ onMenu, route }: { onMenu: () => void; route: Extr
           <div className="team-project-head"><strong>{filter ? 'Чаты · ' + filter.name : 'Чаты команды'}</strong>
             {filter && <button className="link-btn" onClick={back}>Все чаты</button>}
           </div>
+          <TeamArchiveTabs/>
           <div className="card team-project-list">
-            {!chats.length && <div className="empty-note"><IconTeam size={18} /> Пока нет общих чатов</div>}
+            {!chats.length && <div className="empty-note"><IconTeam size={18} /> {archive ? 'Архив пуст' : 'Пока нет общих чатов'}</div>}
             {chats.map(c => {
               const status = teamChatIndicator(c, { activity, computerPending, seen, teamBaseline, active: false });
-              return <button key={c.id} onClick={() => navigate(c.localId ? '/s/' + c.localId : '/team?chat=' + c.id)}>
+              return <TeamChatRow key={c.id} chat={c}><button onClick={() => navigate(c.localId ? '/s/' + c.localId : '/team?chat=' + c.id)}>
                 <span className="team-project-chat">
                   <strong className="team-chat-title">
                     <TeamChatEngine engine={teamChatEngine(c, sessions)} />
@@ -163,7 +164,7 @@ export function TeamProject({ onMenu, route }: { onMenu: () => void; route: Extr
                   <ChatStatusDot status={status} />
                   <IconChevron size={18}/>
                 </span>
-              </button>;
+              </button></TeamChatRow>;
             })}
           </div>
         </>}

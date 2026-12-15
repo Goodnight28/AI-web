@@ -8,7 +8,7 @@ import { navigate, onSamePage, useRoute } from '../lib/router';
 import { pickModel, settingsForModel } from '../lib/engine';
 import { handoff, toast } from '../lib/toast';
 import { ENGINE_NAMES, engineData, shortPath, uuid as makeUuid } from '../lib/format';
-import type { Bootstrap, EffortLevel, Engine, PermissionMode, SlashCommand } from '../lib/types';
+import type { Bootstrap, EffortLevel, Engine, PermissionMode, SessionItem, SlashCommand } from '../lib/types';
 import { Composer } from './Composer';
 import { encodeAttachments } from '../lib/attachments';
 import { FolderPicker } from './FolderPicker';
@@ -16,7 +16,7 @@ import { ContextMeter, ModelEffortPicker, ModePicker } from './ChatControls';
 import { GoalStrip, useGoal } from './GoalControl';
 import { Switch } from './Switch';
 import type { GoalPatch } from '../lib/goal';
-import type { SharedChat, TeamRepo } from '../../../server/src/team/project-types';
+import type { SharedChat, SharedLine, TeamRepo } from '../../../server/src/team/project-types';
 import { TeamRepository } from './TeamRepository';
 import { projectPath, useTeamSpace } from './TeamSpace';
 import { IconFolder, IconMenu, IconSparkle, IconTeam, IconLock } from './icons';
@@ -51,12 +51,35 @@ function claudeStart(boot: Bootstrap) {
   };
 }
 
-export function NewChat({ onMenu, team }: {
+interface ForkSource { session: SessionItem; messages: SharedLine[]; model?: string }
+
+export function ForkChat({ id, onMenu }: { id: string; onMenu: () => void }) {
+  const [source, setSource] = useState<ForkSource>();
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let disposed = false;
+    api.get<ForkSource>(`/api/sessions/${id}/fork`).then(data => {
+      if (!disposed) setSource(data);
+    }).catch(e => { if (!disposed) setError(e.message); });
+    return () => { disposed = true; };
+  }, [id]);
+  if (source) return <NewChat onMenu={onMenu} fork={source}/>;
+  return <div className="boot">{error || 'Загружаем историю…'}
+    <button className="link-btn" onClick={() => navigate('/s/' + id)}>Вернуться в чат</button>
+  </div>;
+}
+
+export function NewChat({ onMenu, team, fork }: {
+  fork?: ForkSource;
   onMenu: () => void;
   team?: { key: string; name: string; source?: SharedChat; repos: TeamRepo[]; repo?: string };
 }) {
   const route = useRoute();
   const shared = team?.source;
+  const source = fork?.session;
+  const history = shared ?? (fork && { title: fork.session.title, messages: fork.messages });
+  const sourceEngine = source ? source.engine ?? 'claude' : shared?.engine;
+  const [textOnly, setTextOnly] = useState(false);
   const [repoId, setRepoId] = useState(team?.repo ?? (team && !shared && team.repos.length === 1 ? team.repos[0].id : ''));
   const [editor, setEditor] = useState<'add' | 'bind'>();
   const [saved, setSaved] = useState<TeamRepo>();
@@ -70,6 +93,7 @@ export function NewChat({ onMenu, team }: {
   const sessions = useStore((s) => s.sessions);
   const names = useStore((s) => s.projectNames);
   const [cwd, setCwd] = useState(() => {
+    if (source) return source.target === 'mac' || usesComputerFiles(source.computer) ? '' : source.cwd || '';
     if (team || handoff.newChatMac) return '';
     const h = handoff.newChatCwd;
     handoff.newChatCwd = undefined;
@@ -105,6 +129,9 @@ export function NewChat({ onMenu, team }: {
   const macFiles = usesComputerFiles(computer);
   const activeCwd = repoId ? repo?.cwd || '' : macFiles ? defaultTarget(computer)?.cwd ?? '' : mac ? macCwd ?? boot?.codexMac?.cwd ?? '' : cwd;
   const resolvedServerCwd = repoId ? activeCwd : cwd.trim().replace(/^~(?=\/|$)/, boot?.home || '~');
+  const canFork = source && !source.teamChat && engine === sourceEngine && engine !== 'gemini' &&
+    !source.target && !source.computer && !computer && !mac && !separateBranch && source.cwd === cwd.trim();
+  const native = canFork && !textOnly;
   const resolved = models.find((m) => m.value === model)?.resolvedModel || model;
   // Codex keeps no per-model default effort of its own: the server picks it.
   const defaultEffort = engine === 'claude' ? (((resolved && boot?.defaults.modelSettings[resolved]?.effortLevel) || boot?.defaults.effortLevel) as EffortLevel | undefined) : undefined;
@@ -120,7 +147,19 @@ export function NewChat({ onMenu, team }: {
     if (!boot || inited.current) return;
     inited.current = true;
     const last = boot.lastUsed || {};
-    if (!team) setCwd((c) => c || last.cwd || boot.home);
+    if (shared && !repoId) setCwd(boot.home);
+    if (sourceEngine && engines.includes(sourceEngine)) {
+      pickEngine(sourceEngine);
+      const available = engineData(boot, sourceEngine).models;
+      const match = available.find(m => m.value === (fork?.model ?? source?.lastModel));
+      if (match) {
+        setModel(match.value);
+        setEffort(undefined);
+        setFast(false);
+      }
+      return;
+    }
+    if (!team && !source) setCwd((c) => c || last.cwd || boot.home);
     if (last.engine === 'codex' && boot.codex?.configured) pickEngine('codex');
     else if (last.engine === 'gemini' && boot.gemini?.configured) pickEngine('gemini');
     else pickEngine('claude');
@@ -128,7 +167,7 @@ export function NewChat({ onMenu, team }: {
 
   // Home and /new share this form, and navigating to /new again keeps it mounted.
   useEffect(() => {
-    if (team) return;
+    if (team || source) return;
     const applyFolder = () => {
       if (handoff.newChatCwd === undefined || (handoff.newChatMac && !boot)) return;
       if (handoff.newChatMac) {
@@ -158,7 +197,7 @@ export function NewChat({ onMenu, team }: {
       const c = claudeStart(boot);
       setModel(c.model);
       setEffort(c.effort);
-      setMode(shared ? 'plan' : c.mode);
+      setMode(history ? 'plan' : c.mode);
       setFast(c.fast);
     } else {
       const { models: available, modes } = engineData(boot, e);
@@ -166,7 +205,7 @@ export function NewChat({ onMenu, team }: {
       const m = available.find((m) => m.value === last.model) || available.find((m) => m.isDefault) || available[0];
       setModel(m?.value);
       setEffort(last.effort && m?.supportedEffortLevels?.includes(last.effort) ? last.effort : undefined);
-      setMode(shared ? modes.includes('plan') ? 'plan' : 'default' : last.permissionMode && modes.includes(last.permissionMode) ? last.permissionMode : modes.includes('bypassPermissions') ? 'bypassPermissions' : modes[0] || 'default');
+      setMode(history ? modes.includes('plan') ? 'plan' : 'default' : last.permissionMode && modes.includes(last.permissionMode) ? last.permissionMode : modes.includes('bypassPermissions') ? 'bypassPermissions' : modes[0] || 'default');
       setFast(Boolean(last.fast && m?.supportsFastMode));
     }
   }
@@ -312,7 +351,20 @@ export function NewChat({ onMenu, team }: {
     const msgUuid = makeUuid();
     try {
       const { images, files, preview } = await encodeAttachments(attachments);
-      const outgoing = shared ? forkPrompt(shared.messages, text) : text;
+      if (native && source && !newGoal) {
+        const r = await api.post<{ id: string }>(`/api/sessions/${source.id}/send`, {
+          fork: true, forkSettings: { model, effort, permissionMode: mode, fast: fast && supportsFast },
+          uuid: msgUuid, text, images, files,
+        });
+        handoff.pending = { sessionId: r.id, uuid: msgUuid, text, ...preview };
+        navigate('/s/' + r.id);
+        return true;
+      }
+      if (history && !history.messages.length) {
+        toast('В этом чате нет текста для переноса', 'error');
+        return false;
+      }
+      const outgoing = history ? forkPrompt(history.messages, text, !!source) : text;
       const r = await api.post<{ id: string }>('/api/sessions', {
         cwd: dir,
         model,
@@ -358,25 +410,31 @@ export function NewChat({ onMenu, team }: {
           <button className="icon-btn only-mobile" onClick={onMenu} aria-label="Меню">
             <IconMenu />
           </button>
-          <h2 className="chat-title">{team ? 'Новый чат команды' : 'Новый чат'}</h2>
+          <h2 className="chat-title">{history ? 'Создать форк' : team ? 'Новый чат команды' : 'Новый чат'}</h2>
         </div>
       </header>
       <div className="new-chat-body">
         <div className="new-chat-card">
-          {!browse && !team && (
+          {!browse && !team && !source && (
             <div className="new-chat-hero">
               <span className="brand-mark big"><IconSparkle size={22} /></span>
               <p>С чего начнём?</p>
             </div>
           )}
           <div className="chat-scope">
-            <div className="seg" role="group" aria-label="Видимость чата">
+            {!history && <div className="seg" role="group" aria-label="Видимость чата">
               <button className={!team ? 'on' : ''} aria-pressed={!team} onClick={() => team && navigate('/new')}><IconLock size={15}/> Личный</button>
               <button className={team ? 'on' : ''} aria-pressed={!!team} onClick={() => !team && navigate('/team/new')}><IconTeam size={16}/> Командный</button>
-            </div>
+            </div>}
             {team ? <p><button className="link-btn" onClick={() => navigate('/team')}>{team.name}</button> · Сообщения и ответы увидят все участники, включая будущих.</p>
               : <p>Только вы видите этот чат.</p>}
-            {shared && <p>Продолжение «{shared.title}». В первый запрос войдёт история обсуждения ({shared.count} сообщ.).</p>}
+            {history && <>
+              <strong>Продолжение «{history.title}»</strong>
+              <p>{native ? 'После отправки появится отдельный чат с историей исходного.' :
+                <>Экспериментально · В первый запрос войдёт текст переписки ({history.messages.length} сообщ.) без вложений и результатов инструментов. Длинная история может быть сокращена.</>}</p>
+              {canFork && <label><input type="checkbox" checked={textOnly} onChange={e => setTextOnly(e.target.checked)}/> Перенести только текст</label>}
+              <p>Выберите движок, затем модель рядом с полем ввода. Напишите, с чего продолжить.</p>
+            </>}
           </div>
           {team && !mac && !macFiles && <>
             <div className="field team-repo-choice">
@@ -545,7 +603,7 @@ export function NewChat({ onMenu, team }: {
         </div>
       </div>
       <Composer
-        draftKey={team ? 'draft:team:' + team.key + ':' + (shared?.id ?? 'new') : 'draft:new'}
+        draftKey={team ? 'draft:team:' + team.key + ':' + (shared?.id ?? 'new') : source ? 'draft:fork:' + source.id : 'draft:new'}
         mac={mac}
         onSend={(text, files) => send(text, files)}
         onCreateGoal={patch => send(patch.objective!, [], patch)}
@@ -560,9 +618,9 @@ export function NewChat({ onMenu, team }: {
               .catch(() => {});
         }}
         autoFocus
-        placeholder={team ? "Сообщение для команды…" : "Опишите задачу…"}
-        goal={engine === 'codex' ? goal : undefined}
-        notice={engine === 'codex' ? <GoalStrip control={goal} /> : undefined}
+        placeholder={history ? 'С чего продолжить?' : team ? "Сообщение для команды…" : "Опишите задачу…"}
+        goal={engine === 'codex' && !native ? goal : undefined}
+        notice={engine === 'codex' && !native ? <GoalStrip control={goal} /> : undefined}
         meter={<ContextMeter key={engine} model={model || resolved} running={false} engine={engine} />}
         controls={
           <>

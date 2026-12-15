@@ -4,7 +4,7 @@ import { openDesktopSettings } from './desktop';
 
 export type Route =
   | { name: 'home' }
-  | { name: 'new' }
+  | { name: 'new'; from?: string }
   | { name: 'session'; id: string; tab?: 'changes' | 'browser'; message?: string; engine?: Engine }
   | { name: 'terminal'; id: string }
   | { name: 'files'; path: string | null; line?: number }
@@ -44,7 +44,10 @@ function parse(path: string, search = ''): Route {
     const line = Number(new URLSearchParams(search).get('line')) || undefined;
     return { name: 'files', path: p, line };
   }
-  if (path === '/new') return { name: 'new' };
+  if (path === '/new') {
+    const from = new URLSearchParams(search).get('from');
+    return from && /^[a-f0-9-]{36}$/.test(from) ? { name: 'new', from } : { name: 'new' };
+  }
   if (path === '/schedules' || path === '/schedules/') return { name: 'schedules' };
   if (path === '/schedules/new') return { name: 'schedule', id: null };
   const sch = /^\/schedules\/([0-9a-f-]{36})\/?$/.exec(path);

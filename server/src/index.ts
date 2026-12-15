@@ -60,6 +60,7 @@ import { ServerUpdater } from './updater.ts';
 import { RunnerManager, probe, probeUsage, type DraftTurn, type PermissionDecision } from './runner.ts';
 import { state, type BusySendMode, type EffortLevel, type PermissionMode, type ScheduledTask, type SessionSettings, type SidebarOrder } from './state.ts';
 import { Telegram, escapeHtml } from './telegram.ts';
+import { snapshot as chatSnapshot } from './team/sync.ts';
 import { Team, teamRoutes } from './team/service.ts';
 import type { BotChoice, BotModel } from './team/models.ts';
 import { telegramSettingsRoutes } from './telegram-settings.ts';
@@ -1371,6 +1372,19 @@ app.get('/api/sessions/:id', async (req, reply) => {
   return { session: s, runner: runner ? runner.snapshot() : null, settings: state.data.sessionSettings[id] || {} };
 });
 
+app.get('/api/sessions/:id/fork', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  await refreshCatalogs();
+  const session = listItems().find(item => item.id === id);
+  if (!session) return fail(reply, 404, 'Чат не найден');
+  const idx = await sessionIndex(id);
+  if (!idx) return fail(reply, 409, 'История пока недоступна');
+  const win = await idx.window({ tail: 2000 });
+  const messages = chatSnapshot(win.items, win.start);
+  return { session, messages, model: state.data.sessionSettings[id]?.model };
+});
+
 app.get('/api/sessions/:id/changes', async (req, reply) => {
   const id = sessionId(req, reply);
   if (!id) return;
@@ -1771,6 +1785,11 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
     }
     const engine = runner?.engine ?? await resolveEngine(id);
     if (engine === 'gemini' && b.fork) return fail(reply, 400, 'Копирование чатов Gemini недоступно');
+    // A fork must never fall through to send() on an already running source.
+    if (b.fork) {
+      if (b.forkSettings && team.inProject(id)) return fail(reply, 409, 'Откройте форк из списка команды');
+      runner = undefined;
+    }
     if (!runner && engine === 'gemini') {
       runner = await resumeGemini(id);
       if (!runner) return fail(reply, 404, 'Чат Gemini не найден');
@@ -1789,7 +1808,10 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
       if (b.fork) {
         const cloned = settings.computerBinding ? await computers.clone(settings.computerBinding) : undefined;
         forkBinding = cloned?.binding.id;
-        const forkSettings = forkBinding ? { ...settings, computerBinding: forkBinding } : settings;
+        const forkSettings = b.forkSettings
+          ? { ...settings, ...parseCodexSettings(b.forkSettings, await codexModels(deps), settings) }
+          : { ...settings };
+        if (forkBinding) forkSettings.computerBinding = forkBinding;
         const newId = await openCodexChat(deps, { cwd: cloned?.cwd ?? cwd, settings: forkSettings, content, uuid, fromId: id });
         forkBinding = undefined;
         discard = undefined;
@@ -1814,7 +1836,7 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
         const newId = randomUUID();
         const cloned = settings.computerBinding ? await computers.clone(settings.computerBinding) : undefined;
         forkBinding = cloned?.binding.id;
-        const forkSettings = { ...settings, ...(forkBinding ? { computerBinding: forkBinding } : {}) };
+        const forkSettings = { ...settings, ...cleanSettings(b.forkSettings), ...(forkBinding ? { computerBinding: forkBinding } : {}) };
         if (forkBinding) computers.attach(forkBinding, newId);
         state.data.sessionSettings[newId] = forkSettings;
         state.save();
@@ -1895,9 +1917,6 @@ app.post('/api/sessions/:id/settings', async (req, reply) => {
     } catch (error) { return sendError(reply, error); }
   }
   const next = cleanSettings(req.body);
-  state.data.sessionSettings[id] = { ...state.data.sessionSettings[id], ...next };
-  state.data.defaults = { ...state.data.defaults, ...next };
-  state.save();
   const runner = runners.get(id);
   try {
     if (runner) {
@@ -1909,6 +1928,9 @@ app.post('/api/sessions/:id/settings', async (req, reply) => {
   } catch (err) {
     return fail(reply, 500, (err as Error).message);
   }
+  state.data.sessionSettings[id] = { ...state.data.sessionSettings[id], ...next };
+  state.data.defaults = { ...state.data.defaults, ...next };
+  state.save();
   return { settings: state.data.sessionSettings[id] };
 });
 

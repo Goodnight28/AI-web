@@ -1,3 +1,4 @@
+import { parseForkPrompt } from './team/project-types.ts';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
@@ -129,7 +130,7 @@ export function splitChatFiles(text: string): { text: string; files?: ChatFile[]
 
 export function chatPromptPreview(prompt: string): string {
   const { text, files } = splitChatFiles(prompt);
-  return text.trim() || files?.map((file) => file.name).join(', ') || '';
+  return parseForkPrompt(text)?.request || text.trim() || files?.map((file) => file.name).join(', ') || '';
 }
 
 export async function readChatUpload(batch: string, slot: string, name: string, remote?: AppServer): Promise<Buffer | null> {

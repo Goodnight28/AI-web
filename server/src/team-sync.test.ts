@@ -209,3 +209,36 @@ test('TeamSync uploads chats read through IndexCache.window() with engine metada
   assert.equal(chats[0].engine, 'gemini');
   assert.equal(chats[0].count, 2);
 });
+
+test('shared archive survives a sync and restart, only author and owner can manage it', t => {
+  const root = mkdtempSync(join(tmpdir(), 'team-archive-'));
+  const file = join(root, 'project.sqlite');
+  let project = new TeamProject(file);
+  t.after(() => { project.close(); rmSync(root, { recursive: true, force: true }); });
+  const id = randomUUID();
+  const sync = (text: string) => project.run(1, 2, { action: 'sync', id, title: 'Topic', messages: [{ role: 'user', text }] });
+  const list = () => project.run(3, 2, { action: 'list' }).chats!;
+  sync('first');
+  assert.equal(list()[0].archived, 0);
+  for (const action of ['archive', 'unarchive', 'delete']) assert.throws(() => project.run(3, 2, { action, id }));
+  project.run(1, 2, { action: 'archive', id });
+  sync('second');
+  project.close();
+  project = new TeamProject(file);
+  assert.equal(list()[0].archived, 1);
+  assert.equal(project.run(3, 2, { action: 'read', id }).chat!.messages[0].text, 'second');
+  project.run(2, 2, { action: 'unarchive', id });
+  assert.equal(list()[0].archived, 0);
+  project.run(2, 2, { action: 'archive', id });
+  project.run(1, 2, { action: 'delete', id });
+  assert.equal(sync('late write').deleted, true);
+  assert.deepEqual(list(), []);
+});
+
+test('personal handoff flattens earlier turns and excludes failed answers', () => {
+  const lines = [{ role: 'user' as const, text: 'First' }];
+  const first = forkPrompt(lines, 'Second', true);
+  const next = sharedText([{ kind: 'user', text: first }, { kind: 'assistant', apiError: true, blocks: [{ type: 'text', text: 'limit' }] }]);
+  assert.deepEqual(next, [...lines, { role: 'user', text: 'Second' }]);
+  assert.match(first, /продолжение личного чата/);
+});

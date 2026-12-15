@@ -41,6 +41,7 @@ import { ChatComputers } from './ChatComputers';
 import { ChatFiles } from './ChatFiles';
 import { QueuePanel } from './QueuePanel';
 import { PermissionCard } from './PermissionCard';
+import { useTeamSpace } from './TeamSpace';
 import { ChatHeader } from './ChatHeader';
 import { ContextMeter, ModelEffortPicker, ModePicker } from './ChatControls';
 import { useMacModels } from '../lib/mac';
@@ -362,6 +363,11 @@ function useStickToBottom() {
 
 export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   const session = useStore((s) => s.sessions.get(id));
+  const { project } = useTeamSpace();
+  function fork() {
+    const shared = project?.chats.find(c => c.localId === id);
+    navigate(shared ? '/team/new?from=' + shared.id : '/new?from=' + id);
+  }
   const boot = useStore((s) => s.bootstrap);
   const mac = session?.target === 'mac';
   const macModels = useMacModels(mac);
@@ -834,6 +840,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     setSettings((s) => ({ ...s, ...patch }));
     try {
       const r = await api.post<{ settings?: SessionSettings }>(`/api/sessions/${id}/settings`, patch);
+      if (patch.model) toast('Модель выбрана для следующего сообщения', 'ok');
       // Codex: the server drops an effort / fast mode the new model does not have — show what is in force
       if (engine === 'codex' && r.settings) {
         setSettings(r.settings);
@@ -841,7 +848,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
       }
     } catch (err) {
       // the server refused (400: not valid for this engine/model): show what is really in force
-      if (engine === 'codex') setSettings(prev);
+      setSettings(prev);
       toast(`Не удалось применить: ${(err as Error).message}`, 'error');
     }
   }
@@ -1125,7 +1132,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   if (loadError && !data.items.length && !shownPending.length) {
     return (
       <div className="chat">
-        <ChatHeader id={id} onMenu={onMenu} session={session} onArchive={archive} onRename={rename} runner={runner} />
+        <ChatHeader id={id} onFork={fork} onMenu={onMenu} session={session} onArchive={archive} onRename={rename} runner={runner} />
         <div className="empty-chat">
           {loadError}
           {mac && <> <button className="link-btn" onClick={() => {
@@ -1141,7 +1148,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     <div className={`chat-layout${preview.active ? ' has-file-preview' : ''}`}>
       <ComputerFilePreview sessionId={id} />
     <div className="chat">
-      <ChatHeader id={id} onMenu={onMenu} session={session} onArchive={archive} onRename={rename} runner={runner} />
+      <ChatHeader id={id} onFork={fork} onMenu={onMenu} session={session} onArchive={archive} onRename={rename} runner={runner} />
       <ChatComputers id={id} />
       <EngineContext.Provider value={engine}>
       <div className="chat-body" data-loading={!positioned || undefined} ref={setBody} onClickCapture={preserveDisclosure}>
@@ -1277,6 +1284,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
               resolved={effective.resolved}
               effort={effective.effort}
               defaultEffort={effective.defaultEffort}
+              onFork={fork}
               onModel={(model) => void updateSettings({ model })}
               onEffort={(effort) => void updateSettings({ effort })}
               fast={effective.fast}
@@ -1307,6 +1315,11 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         autoFocus
         notice={
           <>
+            {!running && (runner?.lastResult?.isError || runner?.status === 'error' || lastItem?.apiError ||
+              lastItem?.level === 'error' || lastItem?.subtype === 'api_error') &&
+              <div className="composer-notice">
+                <button className="link-btn" onClick={fork}>Продолжить на другой модели · экспериментально</button>
+              </div>}
             <SelectionQuoteBar
               active={selectionQuote.active}
               comment={selectionQuote.comment}

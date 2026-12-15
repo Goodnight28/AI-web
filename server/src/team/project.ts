@@ -46,6 +46,9 @@ export class TeamProject {
         id TEXT PRIMARY KEY, title TEXT NOT NULL, author INTEGER NOT NULL,
         updated INTEGER NOT NULL, count INTEGER NOT NULL, messages TEXT NOT NULL
       ) STRICT`);
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('chats') WHERE name = 'archived'").get()) {
+      this.db.exec('ALTER TABLE chats ADD COLUMN archived INTEGER NOT NULL DEFAULT 0');
+    }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('chats') WHERE name = 'repo'").get()) {
       this.db.exec('ALTER TABLE chats ADD COLUMN repo TEXT');
     }
@@ -61,7 +64,7 @@ export class TeamProject {
     if (body.action === 'list') {
       return {
         repos: this.db.prepare('SELECT id, name, remote_url AS remoteUrl FROM repos ORDER BY name').all(),
-        chats: this.db.prepare('SELECT id, title, author, updated, count, repo, engine FROM chats ORDER BY updated DESC').all(),
+        chats: this.db.prepare('SELECT id, title, author, updated, count, repo, engine, archived FROM chats ORDER BY updated DESC').all(),
       };
     }
     if (body.action === 'addRepo') {
@@ -116,6 +119,11 @@ export class TeamProject {
     if (body.action === 'read' && existing) {
       return { chat: { ...existing, messages: JSON.parse(String(existing.messages)) } };
     }
+    if ((body.action === 'archive' || body.action === 'unarchive') && existing && (owner === sender || existing.author === sender)) {
+      const archived = body.action === 'archive';
+      this.db.prepare('UPDATE chats SET archived = ? WHERE id = ?').run(Number(archived), id);
+      return { archived };
+    }
     if (body.action === 'delete' && existing && (owner === sender || existing.author === sender)) {
       this.db.exec('BEGIN IMMEDIATE');
       try {
@@ -145,8 +153,8 @@ export class TeamProject {
       return { id };
     }
 
-    this.db.prepare('INSERT OR REPLACE INTO chats(id, title, author, updated, count, messages, repo, engine) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
-      id, title, sender, Math.max(Date.now(), existing ? Number(existing.updated) + 1 : 0), body.messages.length, messages, repo, engine);
+    this.db.prepare('INSERT OR REPLACE INTO chats(id, title, author, updated, count, messages, repo, engine, archived) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
+      id, title, sender, Math.max(Date.now(), existing ? Number(existing.updated) + 1 : 0), body.messages.length, messages, repo, engine, existing?.archived ?? 0);
     return { id };
   }
 

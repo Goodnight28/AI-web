@@ -1,4 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
+import { toast } from '../lib/toast';
+import { useChatMenu } from './ChatMenu';
+import { IconArchive, IconCopy, IconTrash, IconUnarchive } from './icons';
 import { api } from '../lib/api';
 import { CHAT_INDICATOR_LABELS, teamChatIndicator, type ChatIndicator } from '../lib/chatStatus';
 import { ENGINE_NAMES, chatEngine } from '../lib/format';
@@ -50,14 +53,16 @@ export function ChatStatusDot({ status }: { status: ChatIndicator }) {
 }
 
 const TeamSpace = createContext<{
+  archive: boolean; setArchive: (value: boolean) => void;
   active: boolean; project?: Project; teamBaseline: number; setup: boolean; error: string; refresh: () => void;
-}>({ active: false, teamBaseline: 0, setup: false, error: '', refresh: () => {} });
+}>({ archive: false, setArchive: () => {}, active: false, teamBaseline: 0, setup: false, error: '', refresh: () => {} });
 export const useTeamSpace = () => useContext(TeamSpace);
 
 export function TeamSpaceProvider({ children }: { children: ReactNode }) {
   const route = useRoute();
   const shared = useStore(s => route.name === 'session' && s.sessions.get(route.id)?.teamChat);
   const active = route.name === 'team' || !!shared;
+  const [archive, setArchive] = useState(false);
   const [project, setProject] = useState<Project>();
   const [teamBaseline, setTeamBaseline] = useState(0);
   const [error, setError] = useState('');
@@ -100,11 +105,50 @@ export function TeamSpaceProvider({ children }: { children: ReactNode }) {
     void list();
     return () => { disposed = true; clearTimeout(timer); };
   }, [active, version]);
-  return <TeamSpace.Provider value={{ active, project, teamBaseline, setup, error, refresh }}>{children}</TeamSpace.Provider>;
+  return <TeamSpace.Provider value={{ archive, setArchive, active, project, teamBaseline, setup, error, refresh }}>{children}</TeamSpace.Provider>;
+}
+
+export function TeamArchiveTabs() {
+  const { archive, setArchive, project } = useTeamSpace();
+  return <div className="seg team-archive-tabs" role="group" aria-label="Чаты команды">
+    <button className={!archive ? 'on' : ''} aria-pressed={!archive} onClick={() => setArchive(false)}>Активные</button>
+    <button className={archive ? 'on' : ''} aria-pressed={archive} onClick={() => setArchive(true)}>Архив · {project?.chats.filter(c => c.archived).length ?? 0}</button>
+  </div>;
+}
+
+export function TeamChatRow({ chat, children }: { chat: Project['chats'][number]; children: ReactNode }) {
+  const { project, refresh } = useTeamSpace();
+  const context = useChatMenu();
+  const route = useRoute();
+  async function change(action: 'archive' | 'unarchive' | 'delete') {
+    if (action === 'delete' && !window.confirm('Удалить «' + chat.title + '» из команды навсегда? У автора сохранится локальная история. Форки останутся.')) return;
+    try {
+      await api.post(projectPath, { action, id: chat.id });
+      refresh();
+      if (action === 'delete' && ((route.name === 'team' && (route.chat === chat.id || route.from === chat.id)) ||
+          (route.name === 'session' && route.id === chat.localId))) navigate('/team');
+      toast(action === 'delete' ? 'Чат удалён из команды' : action === 'archive' ? 'Чат в архиве команды' : 'Чат восстановлен', 'ok');
+    } catch (e) { toast((e as Error).message, 'error'); }
+  }
+  return <div className="team-chat-row" onContextMenu={context.open}>
+    {children}
+    {context.trigger}
+    {context.menu(<>
+      <button onClick={() => navigate('/team?chat=' + chat.id)}><IconTeam size={15}/> Открыть общую историю</button>
+      <button onClick={() => navigate('/team/new?from=' + chat.id)}><IconCopy size={15}/> Создать форк</button>
+      {(project?.owner || project?.me === chat.author) && <>
+        <button onClick={() => change(chat.archived ? 'unarchive' : 'archive')}>
+          {chat.archived ? <IconUnarchive size={15}/> : <IconArchive size={15}/>}
+          {chat.archived ? 'Вернуть из архива' : 'В архив команды'}
+        </button>
+        <button className="danger" onClick={() => change('delete')}><IconTrash size={15}/> Удалить из команды</button>
+      </>}
+    </>)}
+  </div>;
 }
 
 export function TeamSidebar() {
-  const { project, teamBaseline, error, setup } = useTeamSpace();
+  const { archive, project, teamBaseline, error, setup } = useTeamSpace();
   const sessions = useStore(s => s.sessions);
   const activity = useStore(s => s.activity);
   const computerPending = useStore(s => s.computerPending);
@@ -117,9 +161,11 @@ export function TeamSidebar() {
       <IconTeam size={17} /><span className="ellipsis">{project?.name || 'Команда'}</span>
     </button>
     {project ? <>
+      <TeamArchiveTabs/>
+      {archive && !project.chats.some(c => c.archived) && <p>Архив пуст</p>}
       {[...project.repos, { id: '', name: 'Без репозитория' }].map(repo => {
-        const chats = project.chats.filter(c => (c.repo || '') === repo.id);
-        if (!repo.id && !chats.length) return null;
+        const chats = project.chats.filter(c => !!c.archived === archive && (c.repo || '') === repo.id);
+        if ((!repo.id || archive) && !chats.length) return null;
         return <section key={repo.id} className="team-navigation-group">
           <div>
             <button onClick={() => navigate(repo.id ? '/team?repo=' + repo.id : '/team')}><IconFolder size={14} /><span className="ellipsis">{repo.name}</span></button>
@@ -128,7 +174,7 @@ export function TeamSidebar() {
           {chats.map(c => {
             const isCurrent = current === c.id || Boolean(local && c.localId === local);
             const status = teamChatIndicator(c, { activity, computerPending, seen, teamBaseline, active: isCurrent });
-            return <button key={c.id} className={'team-nav-chat' + (isCurrent ? ' on' : '')}
+            return <TeamChatRow key={c.id} chat={c}><button className={'team-nav-chat' + (isCurrent ? ' on' : '')}
               onClick={() => navigate(c.localId ? '/s/' + c.localId : '/team?chat=' + c.id)}>
               <span className="team-nav-chat-title">
                 <TeamChatEngine engine={teamChatEngine(c, sessions)} />
@@ -136,7 +182,7 @@ export function TeamSidebar() {
                 <ChatStatusDot status={status} />
               </span>
               <small>{c.author === project.me ? 'Вы' : c.author} · {c.count} сообщ.</small>
-            </button>;
+            </button></TeamChatRow>;
           })}
         </section>;
       })}

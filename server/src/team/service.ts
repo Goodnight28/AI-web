@@ -1342,7 +1342,7 @@ export function teamRoutes(app: FastifyInstance, team: Team) {
   app.get('/api/team', async () => team.status());
   app.post('/api/team/project', async (req, reply) => {
     const body = (req.body ?? {}) as Fields;
-    if (typeof body.action !== 'string' || !['list', 'read', 'delete', 'bindRepo', 'cloneRepo'].includes(body.action)) return reply.code(400).send({ error: 'Неизвестное действие.' });
+    if (typeof body.action !== 'string' || !['list', 'read', 'archive', 'unarchive', 'delete', 'bindRepo', 'cloneRepo'].includes(body.action)) return reply.code(400).send({ error: 'Неизвестное действие.' });
     try {
       if (body.action === 'bindRepo') return await team.bindRepository(body);
       if (body.action === 'cloneRepo') return await team.cloneRepositoryAction(body);
