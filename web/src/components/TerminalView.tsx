@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Terminal, type ITheme } from '@xterm/xterm';
+import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebLinksAddon } from '@xterm/addon-web-links';
 import { ClipboardAddon } from '@xterm/addon-clipboard';
@@ -10,52 +10,12 @@ import { shortPath } from '../lib/format';
 import { copyText } from '../lib/markdown';
 import { closeTerminal, openTerminal, renameTerminal, terminalTitle } from '../lib/terminals';
 import { toast } from '../lib/toast';
+import { applyXtermTheme, XTERM_FONT, xtermClipboard, xtermTouchScroll } from '../lib/xterm';
 import { IconCopy, IconMenu, IconPaste, IconPlus, IconX } from './icons';
 
 type Status = 'connecting' | 'open' | 'reconnecting' | 'ended' | 'missing';
 
 const touchUI = matchMedia('(hover: none)').matches;
-const FONT = "ui-monospace, 'SF Mono', 'Cascadia Code', 'JetBrains Mono', Menlo, Consolas, 'DejaVu Sans Mono', 'Liberation Mono', monospace";
-
-const DARK: ITheme = {
-  black: '#3b3a36', red: '#e06c75', green: '#98c379', yellow: '#e5c07b', blue: '#61afef', magenta: '#c678dd', cyan: '#56b6c2', white: '#d4d2ca',
-  brightBlack: '#6e6c65', brightRed: '#f08b93', brightGreen: '#b4dc95', brightYellow: '#f2d395', brightBlue: '#86c3f5', brightMagenta: '#d99ce9', brightCyan: '#7fcfd9', brightWhite: '#f4f3ee',
-};
-const LIGHT: ITheme = {
-  black: '#3a3936', red: '#c9372c', green: '#3d8b3d', yellow: '#a86a00', blue: '#2f6fd6', magenta: '#a23aa0', cyan: '#0f7f97', white: '#b9b6ad',
-  brightBlack: '#77746c', brightRed: '#e0574b', brightGreen: '#4ea34e', brightYellow: '#c18401', brightBlue: '#4a86ec', brightMagenta: '#b84bb6', brightCyan: '#1a93ad', brightWhite: '#d9d6cd',
-};
-
-/** Follows the app theme: background, text and accent come from the CSS variables. */
-function applyTheme(term: Terminal) {
-  const css = getComputedStyle(document.documentElement);
-  const v = (name: string) => css.getPropertyValue(name).trim();
-  const dark = css.getPropertyValue('color-scheme').includes('dark');
-  term.options.theme = {
-    ...(dark ? DARK : LIGHT),
-    background: v('--bg'),
-    foreground: v('--text'),
-    cursor: v('--accent'),
-    cursorAccent: v('--bg'),
-    selectionBackground: dark ? 'rgba(217, 119, 87, 0.35)' : 'rgba(194, 96, 63, 0.25)',
-  };
-  // Light backgrounds make the dim ANSI colours unreadable; let xterm darken them.
-  term.options.minimumContrastRatio = dark ? 1 : 4.5;
-}
-
-/** tmux copies mouse selections through OSC 52. Programs don't get to read the clipboard. */
-const clipboard = {
-  readText: () => '',
-  async writeText(selection: string, text: string) {
-    if (selection === 'p' || !text) return;
-    try {
-      await navigator.clipboard.writeText(text);
-      toast('Скопировано', 'ok', 1200);
-    } catch {
-      toast('Браузер не дал записать в буфер обмена — выделяйте с Shift', 'error');
-    }
-  },
-};
 
 const arrow = (c: string) => (t: Terminal) => `\x1b${t.modes.applicationCursorKeysMode ? 'O' : '['}${c}`;
 type Key = { label: string; seq?: string | ((t: Terminal) => string); mod?: 'ctrl' | 'alt'; title?: string };
@@ -84,41 +44,6 @@ function ctrlChar(ch: string): string {
   return ch;
 }
 
-/**
- * Touch drags become wheel events, which tmux turns into scrolling through its history
- * (the terminal itself has no scrollback: tmux owns the screen).
- */
-function touchScroll(term: Terminal, el: HTMLElement) {
-  let lastY: number | null = null;
-  let acc = 0;
-  const start = (e: TouchEvent) => {
-    lastY = e.touches.length === 1 ? e.touches[0].clientY : null;
-    acc = 0;
-  };
-  const move = (e: TouchEvent) => {
-    if (lastY === null || e.touches.length !== 1 || term.modes.mouseTrackingMode === 'none' || !term.element) return;
-    e.preventDefault();
-    const t = e.touches[0];
-    acc += t.clientY - lastY;
-    lastY = t.clientY;
-    const screen = term.element.querySelector('.xterm-screen');
-    const step = ((screen?.clientHeight || 400) / term.rows) * 1.5;
-    while (Math.abs(acc) >= step) {
-      const back = acc > 0; // finger moves down = earlier output
-      acc += back ? -step : step;
-      term.element.dispatchEvent(
-        new WheelEvent('wheel', { deltaY: back ? -1 : 1, deltaMode: WheelEvent.DOM_DELTA_LINE, clientX: t.clientX, clientY: t.clientY, bubbles: true, cancelable: true }),
-      );
-    }
-  };
-  el.addEventListener('touchstart', start, { passive: true });
-  el.addEventListener('touchmove', move, { passive: false });
-  return () => {
-    el.removeEventListener('touchstart', start);
-    el.removeEventListener('touchmove', move);
-  };
-}
-
 export default function TerminalView({ id, onMenu }: { id: string; onMenu: () => void }) {
   const info = useStore((s) => s.terminals.find((t) => t.id === id));
   const home = useStore((s) => s.bootstrap?.home);
@@ -144,7 +69,7 @@ export default function TerminalView({ id, onMenu }: { id: string; onMenu: () =>
   useEffect(() => {
     const host = hostRef.current!;
     const term = new Terminal({
-      fontFamily: FONT,
+      fontFamily: XTERM_FONT,
       fontSize: innerWidth < 640 ? 13 : 14,
       lineHeight: 1.1,
       cursorBlink: true,
@@ -152,11 +77,11 @@ export default function TerminalView({ id, onMenu }: { id: string; onMenu: () =>
       macOptionClickForcesSelection: true,
     });
     termRef.current = term;
-    applyTheme(term);
+    applyXtermTheme(term);
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.loadAddon(new WebLinksAddon());
-    term.loadAddon(new ClipboardAddon(undefined, clipboard));
+    term.loadAddon(new ClipboardAddon(undefined, xtermClipboard));
     // The default DOM renderer: the WebGL one drew nothing at device pixel ratio 2 in testing.
     term.open(host);
     fit.fit();
@@ -238,12 +163,12 @@ export default function TerminalView({ id, onMenu }: { id: string; onMenu: () =>
     document.addEventListener('visibilitychange', onVisible);
 
     const themeMq = matchMedia('(prefers-color-scheme: dark)');
-    const retheme = () => applyTheme(term);
+    const retheme = () => applyXtermTheme(term);
     themeMq.addEventListener('change', retheme);
     const themeObs = new MutationObserver(retheme);
     themeObs.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
 
-    const untouch = touchUI ? touchScroll(term, host) : () => {};
+    const untouch = touchUI ? xtermTouchScroll(term, host) : () => {};
 
     return () => {
       disposed = true;
