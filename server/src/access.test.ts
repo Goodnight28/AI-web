@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, test } from 'node:test';
 import Fastify from 'fastify';
-import { listAccess, registerAccessRoutes, setAccess, type AccessPaths, type AccessToggle, type Runner } from './access.ts';
+import { enableMobileAccess, listAccess, registerAccessRoutes, setAccess, type AccessPaths, type AccessToggle, type Runner } from './access.ts';
 
 const NOW_S = 1_800_000_000;
 const NOW = NOW_S * 1000;
@@ -215,4 +215,14 @@ test('routes: POST reports helper failure', async () => {
   assert.equal(r.statusCode, 500);
   assert.equal(r.json().error, 'Не удалось остановить Tailscale');
   assert.equal(changes.length, 1, 'the real state is broadcast even after a failure');
+});
+
+test('mobile setup calls only the fixed root-owned action and filters raw sudo errors', async () => {
+  await enableMobileAccess(async args => {
+    assert.deepEqual(args, ['sudo', '-n', '/usr/local/sbin/claude-web-access', 'on', '@mobile']);
+    return { code: 0, stdout: '', stderr: '' };
+  });
+  const denied = async () => ({ code: 1, stdout: '', stderr: 'sudo: internal details' });
+  await assert.rejects(enableMobileAccess(denied), /с правами администратора/);
+  await assert.rejects(enableMobileAccess(async () => ({ code: 1, stdout: '', stderr: 'AIWEB_ERROR Порт 9443 уже занят' })), /Порт 9443 уже занят/);
 });

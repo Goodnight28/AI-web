@@ -121,6 +121,15 @@ const execRunner: Runner = ([file, ...args]) =>
     });
   });
 
+/** The privileged helper is installed separately by root. Never run a script from the app tree. */
+export async function enableMobileAccess(run: Runner = execRunner): Promise<void> {
+  const result = await run(['sudo', '-n', '/usr/local/sbin/claude-web-access', 'on', '@mobile']);
+  if (result.code !== 0) {
+    const message = result.stderr.match(/^AIWEB_ERROR (.+)$/m)?.[1];
+    throw new Error(message || 'На этом VPS требуется обновить системные компоненты AI-web с правами администратора.');
+  }
+}
+
 export async function setAccess(p: AccessPaths, id: string, on: boolean, run: Runner = execRunner): Promise<void> {
   if (!ACCESS_ID_RE.test(id)) throw new Error('Неверный id');
   const r = await run([...p.helper, on ? 'on' : 'off', id]);

@@ -34,7 +34,8 @@ function field(req: FastifyRequest, name: string) {
 }
 
 export function mobileRoutes(app: FastifyInstance, auth: Pick<AuthService, 'configured' | 'isAlive' | 'mobileDevices' | 'trustDevice' | 'forgetDevice' | 'mobileSession' | 'getLock'>,
-  origin: () => string, closeEndedSockets: () => void) {
+  origin: () => string, closeEndedSockets: () => void, enable?: () => Promise<void>) {
+  let enabling: Promise<void> | undefined;
   const pending = new Map<string, Invitation>();
   const challenges = new Map<string, { id: string; expires: number }>();
   const attempts = new Map<string, number>();
@@ -56,16 +57,26 @@ export function mobileRoutes(app: FastifyInstance, auth: Pick<AuthService, 'conf
     return { ok: true };
   });
   app.post('/api/devices/start', options, async (req, reply) => {
-    const url = origin();
-    if (!url || !auth.configured) return reply.code(409).send({ error: 'Мобильный вход не настроен' });
-    cleanup();
     const source = req.webSession!.hash;
+    if (!auth.configured || auth.getLock() || !auth.isAlive(source)) return reply.code(403).send({ error: 'Вход заблокирован' });
+    if (enable && (!origin() || enabling)) {
+      try {
+        enabling ??= enable().finally(() => { enabling = undefined; });
+        await enabling;
+      } catch (error) {
+        return reply.code(409).send({ error: (error as Error).message });
+      }
+      if (!auth.isAlive(source) || auth.getLock()) return reply.code(403).send({ error: 'Сеанс завершён' });
+    }
+    const url = origin();
+    if (!url) return reply.code(409).send({ error: 'Мобильный вход не настроен' });
+    cleanup();
     for (const [id, p] of pending) if (p.source === source) pending.delete(id);
     if (pending.size >= 16 || auth.mobileDevices().length + pending.size >= 32) return reply.code(409).send({ error: 'Слишком много устройств или заявок' });
     const id = randomToken(16), secret = base32Encode(randomBytes(16));
     const expires = Date.now() + TTL;
     pending.set(id, { id, source, expires, secret });
-    // The fragment never reaches Caddy logs. A 60-bit manual code still needs approval on the Mac.
+    // The fragment never reaches Caddy logs. A 60-bit manual code still needs approval in the originating web session.
     const qr = await QRCode.toDataURL(url + '/#pair=' + secret, { width: 280, margin: 4 });
     return { id, qr, manual: secret.slice(0, 12), expires };
   });

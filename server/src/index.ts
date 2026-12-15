@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { MAX_FRAME_BYTES } from './computer/protocol.ts';
 import { registerDesktopDownloads, DESKTOP_DOWNLOAD_ROUTE } from './desktop-downloads.ts';
@@ -73,7 +74,7 @@ import { registerUsageRoutes } from './usage-routes.ts';
 import { disks, historySince, onSample, saveHistory, systemNow, topProcesses } from './system.ts';
 import { disposition, registerFileRoutes } from './files.ts';
 import { AttachmentError, parseChatUploads, readChatUpload, saveChatUploads } from './chat-attachments.ts';
-import { listAccess, registerAccessRoutes, type AccessToggle } from './access.ts';
+import { enableMobileAccess, listAccess, registerAccessRoutes, type AccessToggle } from './access.ts';
 import { Scheduler, registerScheduleRoutes, validZone } from './schedules.ts';
 import type { CodexLimits, CodexModelInfo } from './codex/account.ts';
 import { registerCodexContextRoutes } from './codex/context.ts';
@@ -885,7 +886,9 @@ await app.register(fastifyWebsocket, { options: { maxPayload: 1024 * 1024 } });
 
 // ---------- auth ----------
 
-mobileRoutes(app, auth, mobileOrigin, closeEndedSockets);
+const standardMobileSetup = !config.disableIpAllowlist && config.mobileOriginFile === DEFAULT_CONFIG.mobileOriginFile &&
+  isDeepStrictEqual(config.access.helper, DEFAULT_CONFIG.access.helper);
+mobileRoutes(app, auth, mobileOrigin, closeEndedSockets, standardMobileSetup ? () => enableMobileAccess() : undefined);
 desktopAuthRoutes(app, auth);
 teamRoutes(app, team);
 telegramSettingsRoutes(app, auth, loadConfig, (role, binding) => {

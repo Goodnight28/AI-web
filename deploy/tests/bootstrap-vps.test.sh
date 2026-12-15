@@ -96,9 +96,10 @@ printf '%s\n' '# Managed by claude-web/deploy/setup-root.sh' 'custom modificatio
 reject 'изменилась вне мастера' bash -c 'source "$installer"; check_caddy_config "$test_dir/Caddyfile"'
 echo 'PASS preserves Caddy edits on interrupted installations'
 
-source="$test_dir/payload"
-mkdir -p "$source/deploy"
-echo '[[ $1 == on ]] || exit 1; echo on >> "$test_dir/mobile.calls"' > "$source/deploy/mobile-access.sh"
+as_dev() {
+  [[ "$*" == "sudo -n /usr/local/sbin/claude-web-access on @mobile" ]] || return 1
+  echo on >> "$test_dir/mobile.calls"
+}
 phase mobile configure_mobile
 phase mobile configure_mobile
 [[ $(cat "$test_dir/mobile.calls") == on ]]

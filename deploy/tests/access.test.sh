@@ -32,6 +32,23 @@ assert_eq() { [[ "$1" == "$2" ]] || fail "$3: expected '$2', got '$1'"; }
 
 # ---------- on / off ----------
 
+test_mobile_only_allows_the_fixed_operation() {
+  mkdir -p "$R/usr/local/sbin"
+  cat > "$R/usr/local/sbin/claude-web-mobile" <<'STUB'
+#!/bin/bash
+[[ $PWD == / && $# == 1 && $1 == on && -z ${CW_ACCESS_TEST_ROOT:-} && $HOME == /root ]] || exit 55
+echo mobile-ready
+STUB
+  chmod +x "$R/usr/local/sbin/claude-web-mobile"
+  run on @mobile; ok_exit $?
+  assert_eq "$(cat "$T/out")" mobile-ready "mobile helper"
+  run off @mobile; bad_exit $? "disable mobile"
+  run on @mobile migrate; bad_exit $? "additional argument"
+  run on '@mobile on'; bad_exit $? "invalid mobile id"
+  run on @mobile:22; bad_exit $? "custom port"
+  [[ ! -s $T/calls.log ]] || fail "regular site rules changed"
+}
+
 test_on_adds_rules_and_flag() {
   run on examplesite; ok_exit $?
   has_rule '8443/tcp|-|198.51.100.10|cw-access:examplesite' || fail "no rule for 198.51.100.10"

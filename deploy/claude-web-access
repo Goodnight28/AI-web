@@ -2,6 +2,7 @@
 # Switch access to registered sites on this host (and Tailscale) on and off. Runs as root;
 # Claude Web calls `on` / `off` through a sudoers rule, a systemd timer runs `expire`.
 #   claude-web-access on <id> | off <id>   (id: a site from /etc/claude-web/sites, or "tailscale")
+#   claude-web-access on @mobile    enable only the fixed AI-web PWA endpoint
 #   claude-web-access expire               switch off what has expired or lost its flag
 #   claude-web-access sync                 re-apply ufw rules of enabled sites after an allowlist change
 #   claude-web-access render [--no-reload] write Caddy site files for the registered sites
@@ -342,6 +343,13 @@ case "$cmd" in
   on|off)
     [[ $# -eq 2 ]] || die "Использование: claude-web-access $cmd <id>"
     id="$2"
+    # Outside the site ID grammar. No user arguments reach the mobile installer,
+    # and the web process cannot request off, migrate, or an arbitrary port.
+    if [[ $cmd == on && $id == @mobile ]]; then
+      cd /
+      exec /usr/bin/env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME=/root LC_ALL=C \
+        "$R/usr/local/sbin/claude-web-mobile" on
+    fi
     [[ $id =~ $ID_RE ]] || die "Неверный id: $id"
     lock
     if [[ $id == tailscale ]]; then

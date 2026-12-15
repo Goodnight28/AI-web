@@ -1,3 +1,3 @@
 # Installed by setup-root.sh as /etc/sudoers.d/claude-web-access (@APP_USER@ is replaced).
-# Lets Claude Web switch site and Tailscale access; the helper validates the id itself.
+# Allows registered sites, Tailscale and the fixed on @mobile operation only.
 @APP_USER@ ALL=(root) NOPASSWD: /usr/local/sbin/claude-web-access on *, /usr/local/sbin/claude-web-access off *

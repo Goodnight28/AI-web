@@ -216,7 +216,8 @@ PY
 # Never execute code from the app user's home as root. The Mac uploads a private
 # release under /root. The service must be healthy before enabling the public port.
 configure_mobile() {
-  bash "$source/deploy/mobile-access.sh" on ||
+  # Exercise the same narrowly scoped permission the web service uses.
+  as_dev sudo -n /usr/local/sbin/claude-web-access on @mobile ||
     fail 'Не удалось настроить вход с телефона. Проверьте порт 9443 и повторите настройку.'
 }
 

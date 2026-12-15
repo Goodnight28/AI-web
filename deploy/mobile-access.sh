@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PWA listener for the VPS wizard. Only the Mac installation bundle supplies migration code.
+# PWA listener for AI-web. The service account may only invoke "on" through claude-web-access.
 set -euo pipefail
 
 render_mobile() {
@@ -65,7 +65,7 @@ main() {
       systemctl reload caddy
       echo 'Мобильный вход отключён. Привязки сохранены.'
       return ;;
-    on) ;;
+    on) [[ $# == 1 ]] || fail 'Лишние аргументы' ;;
     migrate)
       [[ -f /etc/claude-web/hosts && -f /etc/caddy/Caddyfile ]] ||
         fail 'На этом VPS нет стандартной конфигурации AI-web с Caddy.'
@@ -90,10 +90,10 @@ main() {
   [[ $rules == 'Status: active'* ]] || fail 'UFW не активен'
   if grep -Eq '^9443([ /]|$)' <<< "$rules"; then fail 'В UFW уже есть правило для 9443'; fi
   if [[ $1 == migrate ]]; then
-    # This mode is only invoked using the desktop bundle staged in a root-only directory.
+    # Maintenance mode requires a release staged in a root-only directory.
     local here
     here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
-    [[ $here == /root/.ai-web-install.*/deploy ]] || fail 'Запустите настройку из приложения AI-web на Mac.'
+    [[ $here == /root/.ai-web-install.*/deploy ]] || fail 'Для обновления требуется пакет установки в закрытом каталоге root.'
     migrate_helpers "$here"
   fi
   local site
@@ -109,7 +109,7 @@ main() {
   systemctl reload caddy
   printf 'https://%s:9443\n' "$ip" > "$flag"
   chmod 644 "$flag"
-  curl -fsS --noproxy '*' --max-time 8 --connect-to "$ip:9443:127.0.0.1:9443" "https://$ip:9443/api/auth/status" |
+  curl -q -fsS --noproxy '*' --max-time 8 --connect-to "$ip:9443:127.0.0.1:9443" "https://$ip:9443/api/auth/status" |
     python3 -c 'import json,sys; sys.exit(0 if json.load(sys.stdin).get("mobile") is True else 1)' ||
     fail 'Проверка HTTPS не прошла. Проверьте сертификат и обновите AI-web.'
   ufw allow proto tcp from 0.0.0.0/0 to any port 9443 comment ai-web-mobile

@@ -177,3 +177,32 @@ test('QR fragment becomes a single-use HttpOnly handoff, with cancellation, expi
   live = false;
   assert.equal((await post('mobile/claim', { key }, revoked.cookie)).statusCode, 410);
 });
+
+test('only an explicit pairing request provisions the listener and waits for verified readiness', async t => {
+  const app = Fastify();
+  t.after(() => app.close());
+  let url = '', calls = 0, live = true;
+  app.addHook('onRequest', async req => { req.webSession = { hash: 'trusted', id: 'one' }; });
+  mobileRoutes(app, {
+    configured: true, isAlive: () => live, getLock: () => null, mobileDevices: () => [],
+    trustDevice: () => assert.fail(), forgetDevice: () => {}, mobileSession: () => assert.fail(),
+  }, () => url, () => {}, async () => {
+    calls++;
+    if (calls === 1) throw Error('Порт занят');
+    if (calls === 2) return;
+    if (calls === 3) { live = false; return; }
+    url = mobile;
+    await new Promise(resolve => setTimeout(resolve, 30));
+  });
+  const start = () => app.inject({ method: 'POST', url: '/api/devices/start', payload: {} });
+  await app.inject({ method: 'GET', url: '/api/devices' });
+  assert.equal(calls, 0);
+  assert.equal((await start()).json().error, 'Порт занят');
+  assert.equal((await start()).statusCode, 409);
+  assert.equal((await start()).statusCode, 403);
+  live = true;
+  const results = await Promise.all([start(), start()]);
+  assert.ok(results.every(r => r.json().qr.startsWith('data:image/png')));
+  assert.equal((await start()).statusCode, 200);
+  assert.equal(calls, 4);
+});

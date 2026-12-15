@@ -2,7 +2,6 @@ import { useCallback, useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import { fmtDateTime, relTime } from '../lib/format';
 import { toast } from '../lib/toast';
-import { desktopMode } from '../lib/desktop';
 import { Modal } from './Modal';
 
 interface Device { id: string; name: string; createdAt: number; lastSeenAt: number }
@@ -47,6 +46,7 @@ export function MobileDevices({ refresh }: { refresh: () => Promise<void> }) {
       if (action === 'start') {
         setClaim(undefined);
         setInvite(await api.post('/api/devices/start'));
+        if (!data?.origin) void load();
         return;
       }
       if (action === 'revoke') {
@@ -67,14 +67,13 @@ export function MobileDevices({ refresh }: { refresh: () => Promise<void> }) {
 
   return <div className="mobile-devices card">
     <strong>Доступ с телефона</strong>
-    {data?.origin && <>
-      <p className="settings-description">Открывайте чаты с домашнего экрана в любой сети. Подключайте только свои устройства.</p>
-      <button className="btn btn-primary" disabled={busy} onClick={() => void act('start')}>Подключить телефон</button>
-    </>}
-    {data && !data.origin && <>
-      <p className="modal-text">В приложении AI-web на Mac откройте «Настройки → Настроить вход с телефона». На уже установленном сервере это нужно сделать один раз. Затем обновите страницу.</p>
-      {desktopMode().unified && <a className="btn btn-primary" href="aiweb://settings/app">Открыть настройки приложения</a>}
-      <button className="btn btn-small" onClick={() => void load()}>Проверить подключение</button>
+    {data && <>
+      <p className="settings-description">{data.origin
+        ? 'Открывайте чаты с домашнего экрана в любой сети. Подключайте только свои устройства.'
+        : 'AI-web настроит защищённый вход на порту 9443 и покажет QR-код.'}</p>
+      <button className="btn btn-primary" disabled={busy} onClick={() => void act('start')}>
+        {busy && !data.origin ? 'Настраиваем вход…' : 'Подключить телефон'}
+      </button>
     </>}
     {error && <div className="login-error" role="alert">{error}</div>}
     {!!data?.devices.length && <ul className="web-sessions">{data.devices.map(d => <li key={d.id}>
