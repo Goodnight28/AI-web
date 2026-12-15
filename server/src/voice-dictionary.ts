@@ -57,11 +57,20 @@ export function loadReplacements(file = VOICE_REPLACEMENTS): Replacement[] {
   }
 }
 
+const pendingLogs = new Map<string, Promise<void>>();
+
 /** One line per recognized phrase. `text` is what the user got and is written only when a rule changed `raw`, Whisper's own answer. */
 export function logPhrase(raw: string, text: string, file = VOICE_LOG): void {
   if (!raw) return;
   const line = JSON.stringify(text === raw ? { t: new Date().toISOString(), raw } : { t: new Date().toISOString(), raw, text });
-  fs.appendFile(file, line + '\n', { mode: 0o600 }, (err) => {
-    if (err) console.error('voice log failed', err.message); // dictation goes on without the journal
-  });
+  const prev = pendingLogs.get(file) ?? Promise.resolve();
+  const next = prev
+    .then(() => fs.promises.appendFile(file, line + '\n', { mode: 0o600 }))
+    .catch((err: Error) => {
+      console.error('voice log failed', err.message); // dictation goes on without the journal
+    })
+    .finally(() => {
+      if (pendingLogs.get(file) === next) pendingLogs.delete(file);
+    });
+  pendingLogs.set(file, next);
 }
