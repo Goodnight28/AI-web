@@ -1,3 +1,5 @@
+import { matchKey, useHistorySearch, type HistoryMatch } from './HistorySearch';
+import { searchPhrase, searchText as normalizeText } from '../../../server/src/search-text';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { flushSync } from 'react-dom';
 import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
@@ -8,7 +10,7 @@ import { closeTerminal, openTerminal, renameTerminal, terminalTitle } from '../l
 import { navigate, useRoute } from '../lib/router';
 import { handoff, toast } from '../lib/toast';
 import { ENGINE_NAMES, baseName, chatEngine, money, relTime, shortPath } from '../lib/format';
-import type { Engine, SessionItem, TerminalItem } from '../lib/types';
+import type { SessionItem, TerminalItem } from '../lib/types';
 import {
   IconArchive,
   IconCopy,
@@ -53,26 +55,14 @@ type ListRow =
   | { type: 'more'; cwd: string; expanded: boolean; nested?: boolean }
   | { type: 'session'; s: SessionItem; index: number; markArchived: boolean; nested?: boolean };
 
-interface HistoryMatch {
-  sessionId: string;
-  snippet: string;
-  messageId?: string;
-  title?: string;
-  engine?: Engine;
-}
-interface HistorySearch {
-  matches: HistoryMatch[];
-  truncated: boolean;
-  nextCursor?: string;
-}
 type SearchRow =
   | { type: 'search-heading'; key: string; text: string }
   | { type: 'search-note'; key: string; text: string }
   | { type: 'search-more'; key: string; pending: boolean }
   | { type: 'search-match'; key: string; match: HistoryMatch };
 
-function SearchSnippet({ snippet, query }: { snippet: string; query: string }) {
-  const index = snippet.toLowerCase().indexOf(query.toLowerCase());
+function SearchSnippet({ snippet, query, highlight }: { snippet: string; query: string; highlight?: number }) {
+  const index = highlight ?? snippet.toLowerCase().indexOf(query.toLowerCase());
   if (index < 0) return <>{snippet}</>;
   return <>{snippet.slice(0, index)}<mark>{snippet.slice(index, index + query.length)}</mark>{snippet.slice(index + query.length)}</>;
 }
@@ -755,11 +745,8 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
   const order = useStore((s) => s.sidebarOrder);
   const home = useStore((s) => s.bootstrap?.home);
   const route = useRoute();
-  const [query, setQuery] = useState('');
-  const [searching, setSearching] = useState(false);
-  const searchText = query.trim();
-  const [historySearch, setHistorySearch] = useState<{ query: string; result?: HistorySearch; error?: string; pendingMore?: boolean }>();
-  const loadingMore = useRef<AbortController | null>(null);
+  const { query, setQuery, searchText, searching, team, start, closeSearch, whole, setWhole,
+    current, searchMore, openMatch, selected: matchIndex, matches } = useHistorySearch();
   const searchInput = useRef<HTMLInputElement>(null);
   const [tab, setTab] = useState<'active' | 'archive'>('active');
   const [selecting, setSelecting] = useState(false);
@@ -784,47 +771,6 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
     }
   }, [collapsed]);
 
-  useEffect(() => {
-    if (!searching || searchText.length < 2) return;
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      api.get<HistorySearch>(`/api/sessions/search?${new URLSearchParams({ q: searchText })}`, controller.signal).then(
-        (result) => { if (!controller.signal.aborted) setHistorySearch({ query: searchText, result }); },
-        (error) => { if (!controller.signal.aborted) setHistorySearch({ query: searchText, error: (error as Error).message }); },
-      );
-    }, 300);
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-      loadingMore.current?.abort();
-      loadingMore.current = null;
-    };
-  }, [searching, searchText]);
-
-  function searchMore() {
-    const cursor = historySearch?.result?.nextCursor;
-    if (loadingMore.current || !cursor || historySearch.query !== searchText) return;
-    const controller = new AbortController();
-    loadingMore.current = controller;
-    setHistorySearch({ ...historySearch, pendingMore: true, error: undefined });
-    const params = new URLSearchParams({ q: searchText, cursor });
-    api.get<HistorySearch>(`/api/sessions/search?${params}`, controller.signal).then(
-      (page) => {
-        if (controller.signal.aborted) return;
-        setHistorySearch((old) => {
-          if (old?.query !== searchText || !old.result) return old;
-          const seen = new Set(old.result.matches.map((match) => match.sessionId));
-          const matches = old.result.matches.concat(page.matches.filter((match) => !seen.has(match.sessionId)));
-          return { query: searchText, result: { ...page, matches } };
-        });
-      },
-      (e) => {
-        if (controller.signal.aborted) return;
-        setHistorySearch((old) => old?.query === searchText ? { ...old, pendingMore: false, error: (e as Error).message } : old);
-      },
-    ).finally(() => { if (loadingMore.current === controller) loadingMore.current = null; });
-  }
-
   const toggle = useCallback((cwd: string) => {
     setCollapsed((prev) => {
       const next = new Set(prev);
@@ -836,22 +782,14 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
   // Chats grouped by working directory, groups and chats in the order the user dragged them into.
   // Team chats live under one collapsible team section, nested by repository.
   const rows = useMemo((): ListRow[] => {
-    const q = query.trim().toLowerCase();
+    const q = searchText.toLowerCase();
+    const find = searchPhrase(q, whole);
     const shown = (s: SessionItem) => {
       // The search covers both tabs: they are hidden while it is open.
       if (!q && (tab === 'archive' ? !s.archived : s.archived)) return false;
       const name = (s.cwd && names[s.cwd]) || '';
-      return (
-        !q ||
-        s.title.toLowerCase().includes(q) ||
-        (s.firstPrompt || '').toLowerCase().includes(q) ||
-        (s.lastPrompt || '').toLowerCase().includes(q) ||
-        (s.cwd || '').toLowerCase().includes(q) ||
-        name.toLowerCase().includes(q) ||
-        (s.teamName || '').toLowerCase().includes(q) ||
-        (s.teamRepo?.name || '').toLowerCase().includes(q) ||
-        s.id.startsWith(q)
-      );
+      return !q || [s.title, s.firstPrompt, s.lastPrompt, s.cwd, name, s.teamName, s.teamRepo?.name, s.id]
+        .some(value => value && find(normalizeText(value)));
     };
     const out: ListRow[] = [];
     let index = 0;
@@ -893,7 +831,7 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
       }
     }
     return out;
-  }, [sessions, order, query, tab, names, collapsed, expandedGroups, draggedGroup]);
+  }, [sessions, order, searchText, whole, tab, names, collapsed, expandedGroups, draggedGroup]);
 
   const onDragEnd = useCallback((item: DragItem, target: DropTarget | null, top: number) => {
     if (item.kind === 'group') dropped.current = { cwd: item.key, top };
@@ -945,14 +883,20 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
 
   const openSearch = () => {
     // Focused within the tap itself, or iOS won't bring up the keyboard.
-    flushSync(() => setSearching(true));
+    flushSync(start);
     searchInput.current?.focus();
   };
-  const closeSearch = () => {
-    setQuery('');
-    setSearching(false);
-    setHistorySearch(undefined);
-  };
+  useEffect(() => {
+    const shortcut = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey || event.code !== 'KeyK') return;
+      if (selecting || (teamView && !project) || !window.matchMedia('(min-width: 861px)').matches) return;
+      event.preventDefault();
+      if (!searching) openSearch();
+      searchInput.current?.select();
+    };
+    window.addEventListener('keydown', shortcut);
+    return () => window.removeEventListener('keydown', shortcut);
+  });
 
   const selectedChats = useMemo(() => {
     const chats: SessionItem[] = [];
@@ -997,21 +941,31 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
 
   const activeId = route.name === 'session' ? route.id : null;
   const listRows = useMemo(() => {
-    if (searchText.length < 2) return rows;
+    if (!searching) return rows;
+    const find = searchPhrase(searchText, whole);
+    const chats = team ? (project?.chats ?? []).filter(c => find(normalizeText(c.title))).map((c): SearchRow => ({
+      type: 'search-match', key: 'title:' + c.id, match: { sessionId: c.id, title: c.title, snippet: '' },
+    })) : rows;
+    if (searchText.length < 2) return [{ type: 'search-note' as const, key: 'hint', text: 'Для поиска в сообщениях введите от 2 символов' }, ...chats];
     const searchRows: SearchRow[] = [];
-    const current = historySearch?.query === searchText ? historySearch : undefined;
-    searchRows.push({ type: 'search-heading', key: 'messages', text: 'Сообщения' });
+    searchRows.push({ type: 'search-heading', key: 'messages', text: current?.result ? 'Сообщения · ' + current.result.matches.length + (current.result.nextCursor ? '+' : '') : 'Сообщения' });
     if (!current) searchRows.push({ type: 'search-note', key: 'pending', text: 'Ищем в истории…' });
     else if (current.error) searchRows.push({ type: 'search-note', key: 'error', text: current.error });
     if (current?.result) {
-      searchRows.push(...current.result.matches.map((match): SearchRow => ({ type: 'search-match', key: match.sessionId, match })));
+      searchRows.push(...current.result.matches.map((match): SearchRow => ({ type: 'search-match', key: matchKey(match), match })));
       if (!current.result.matches.length) searchRows.push({ type: 'search-note', key: 'empty', text: current.result.nextCursor ? 'В просмотренных сообщениях совпадений нет' : 'Совпадений в сообщениях нет' });
       if (current.result.nextCursor) searchRows.push({ type: 'search-more', key: 'more', pending: Boolean(current.pendingMore) });
       else if (current.result.truncated) searchRows.push({ type: 'search-note', key: 'truncated', text: 'Часть истории сейчас недоступна для поиска.' });
     }
-    if (rows.length) searchRows.push({ type: 'search-heading', key: 'chats', text: 'Чаты' });
-    return [...searchRows, ...rows];
-  }, [historySearch, rows, searchText]);
+    if (chats.length) searchRows.push({ type: 'search-heading', key: 'chats', text: 'Чаты' });
+    return [...searchRows, ...chats];
+  }, [current, rows, searchText, team, project, searching, whole]);
+  useLayoutEffect(() => {
+    if (searching) virtuoso.current?.scrollTo({ top: 0 });
+  }, [searchText, searching, whole]);
+  useEffect(() => {
+    if (matchIndex >= 0) virtuoso.current?.scrollIntoView({ index: matchIndex + 1 });
+  }, [matchIndex]);
 
   return (
     <aside className="sidebar">
@@ -1040,8 +994,8 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
         </div>
       </div>
       <div className="tabs scope-tabs" role="group" aria-label="Раздел чатов">
-        <button className={!teamView ? 'on' : ''} aria-pressed={!teamView} onClick={() => { if (teamView) navigate('/new'); }}>Мои чаты</button>
-        <button className={teamView ? 'on' : ''} aria-pressed={teamView} onClick={() => navigate('/team')}><IconTeam size={15}/>Команда</button>
+        <button className={!teamView ? 'on' : ''} aria-pressed={!teamView} onClick={() => { closeSearch(); if (teamView) navigate('/new'); }}>Мои чаты</button>
+        <button className={teamView ? 'on' : ''} aria-pressed={teamView} onClick={() => { closeSearch(); navigate('/team'); }}><IconTeam size={15}/>Команда</button>
       </div>
       <div className="new-chat-row">
         <button className="btn btn-primary new-chat" onClick={() => navigate(teamView ? project ? '/team/new' : '/team' : '/new')}>
@@ -1056,20 +1010,28 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
           <IconClock size={17} />
         </button>
       </div>
-      {teamView ? <TeamSidebar/> : <>
+      {teamView && !searching ? <>
+        {project && <button className="btn btn-small" onClick={openSearch}><IconSearch size={15}/> Поиск по чатам команды</button>}
+        <TeamSidebar/>
+      </> : <>
       <div className="sidebar-filters">
         {searching ? (
           <div className="search">
             <IconSearch size={14} />
             <input
               ref={searchInput}
-              placeholder="Поиск по чатам и сообщениям"
+              placeholder={team ? "Поиск по чатам команды" : "Поиск по чатам и сообщениям"}
               aria-label="Поиск по чатам и сообщениям"
               maxLength={256}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              onKeyDown={(e) => e.key === 'Escape' && closeSearch()}
-              onBlur={() => !query.trim() && closeSearch()}
+              onKeyDown={(e) => {
+                if (e.key === 'Escape') closeSearch();
+                if (e.key === 'Enter' && matches.length && !e.nativeEvent.isComposing) {
+                  e.currentTarget.blur();
+                  openMatch(matches[((matchIndex < 0 && e.shiftKey ? 0 : matchIndex) + (e.shiftKey ? -1 : 1) + matches.length) % matches.length]);
+                }
+              }}
             />
             <button className="icon-btn tiny" onMouseDown={(e) => e.preventDefault()} onClick={closeSearch} aria-label="Закрыть поиск">
               <IconX size={13} />
@@ -1084,7 +1046,7 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
               </button>
             </div>
             {!selecting && (
-              <button className="search-btn" onClick={openSearch} title="Поиск по чатам и сообщениям" aria-label="Поиск по чатам и сообщениям">
+              <button className="search-btn" onClick={openSearch} title="Поиск по чатам и сообщениям (Ctrl/⌘ K)" aria-label="Поиск по чатам и сообщениям">
                 <IconSearch size={15} />
               </button>
             )}
@@ -1096,7 +1058,11 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
           </>
         )}
       </div>
-      {selecting && (
+      {searching && <label className="search-whole">
+        <input type="checkbox" checked={whole} onChange={e => setWhole(e.target.checked)}/> Слова целиком
+        <span>{team ? 'Команда' : 'Мои чаты'}</span>
+      </label>}
+      {!searching && selecting && (
         <div className="sidebar-selection">
           <span role="status">{selectedChats.length ? `Выбрано ${selectedChats.length}` : 'Отметьте чаты'}</span>
           <button className="btn btn-small btn-primary" disabled={!selectedChats.length} onClick={() => setMoveOpen(true)}>
@@ -1123,15 +1089,15 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
               if (r.type === 'search-more') return <div className="search-note"><button className="btn btn-small" disabled={r.pending} onClick={searchMore}>{r.pending ? 'Ищем…' : 'Искать дальше'}</button></div>;
               if (r.type === 'search-match') {
                 const match = r.match;
-                const chat = sessions.get(match.sessionId);
+                const chat = team ? project?.chats.find(c => c.id === match.sessionId) : sessions.get(match.sessionId);
+                const active = matches[matchIndex] === match;
                 return (
-                  <button type="button" className="search-message" onClick={() => {
+                  <button type="button" className="search-message" aria-current={active || undefined} onClick={() => {
                     searchInput.current?.blur();
-                    const params = match.messageId ? `?${new URLSearchParams({ message: match.messageId, ...(match.engine ? { engine: match.engine } : {}) })}` : '';
-                    navigate(`/s/${match.sessionId}${params}`);
+                    openMatch(match);
                   }}>
-                    <span className="search-message-title ellipsis">{chat?.title || match.title || `Чат ${ENGINE_NAMES[chatEngine(match)]}`}</span>
-                    <span className="search-message-snippet"><SearchSnippet snippet={match.snippet} query={searchText} /></span>
+                    <span className="search-message-title ellipsis">{chat?.archived ? 'Архив · ' : ''}{chat?.title || match.title || (team ? 'Чат команды' : `Чат ${ENGINE_NAMES[chatEngine(match)]}`)}</span>
+                    {match.snippet && <span className="search-message-snippet"><SearchSnippet snippet={match.snippet} query={searchText} highlight={match.highlight} /></span>}
                   </button>
                 );
               }

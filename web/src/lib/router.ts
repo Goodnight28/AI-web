@@ -11,7 +11,7 @@ export type Route =
   | { name: 'schedules' }
   | { name: 'schedule'; id: string | null }
   | { name: 'usage'; engine: 'claude' | 'codex' }
-  | { name: 'team'; creating?: boolean; from?: string; chat?: string; repo?: string; add?: boolean }
+  | { name: 'team'; creating?: boolean; from?: string; chat?: string; line?: string; repo?: string; add?: boolean }
   | { name: 'system' }
   | { name: 'browser' }
   | { name: 'settings' };
@@ -57,7 +57,7 @@ function parse(path: string, search = ''): Route {
   if (path === '/team/new' || path === '/team') {
     const params = new URLSearchParams(search);
     const id = (key: string) => /^[\da-f-]{36}$/.test(params.get(key) || '') ? params.get(key)! : undefined;
-    return { name: 'team', creating: path === '/team/new', from: id('from'), chat: id('chat'), repo: id('repo'), add: params.get('add') === '1' };
+    return { name: 'team', creating: path === '/team/new', from: id('from'), chat: id('chat'), line: /^\d{1,4}$/.test(params.get('line') || '') ? params.get('line')! : undefined, repo: id('repo'), add: params.get('add') === '1' };
   }
   if (path === '/system') return { name: 'system' };
   if (path === '/settings') return { name: 'settings' };

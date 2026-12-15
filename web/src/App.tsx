@@ -1,3 +1,4 @@
+import { HistorySearchProvider } from './components/HistorySearch';
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { desktopMode } from './lib/desktop';
 import { api, setUnauthorizedHandler } from './lib/api';
@@ -219,12 +220,12 @@ export function App() {
   }
 
   return (
-    <TeamSpaceProvider><div className={`shell${drawer ? ' drawer-open' : ''}`}>
+    <TeamSpaceProvider><HistorySearchProvider><div className={`shell${drawer ? ' drawer-open' : ''}`}>
       <Sidebar onClose={() => setDrawer(false)} />
       <div className="scrim" onClick={() => setDrawer(false)} />
       <main className="main">{main}</main>
       <Toasts />
       <UpdateBanner />
-    </div></TeamSpaceProvider>
+    </div></HistorySearchProvider></TeamSpaceProvider>
   );
 }

@@ -1,3 +1,4 @@
+import { SearchSteps, useSearchTarget } from './HistorySearch';
 import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import { teamChatIndicator } from '../lib/chatStatus';
@@ -23,6 +24,7 @@ export function TeamProject({ onMenu, route }: { onMenu: () => void; route: Extr
   const summary = project?.chats.find(c => c.id === selected);
   const [editing, setEditing] = useState<TeamRepo>();
   const [chat, setChat] = useState<SharedChat>();
+  const target = useSearchTarget(!!chat);
   const [deleting, setDeleting] = useState(false);
   const [failure, setFailure] = useState('');
   const [busy, setBusy] = useState(false);
@@ -76,6 +78,7 @@ export function TeamProject({ onMenu, route }: { onMenu: () => void; route: Extr
       <button className="icon-btn only-mobile" onClick={onMenu} aria-label="Меню"><IconMenu /></button>
       <h2 className="chat-title">Команда</h2>
     </div></header>
+    {route.line && <div className="message-context-bar"><SearchSteps/><button className="btn btn-small" onClick={() => navigate('/team?chat=' + route.chat)}>К началу чата</button></div>}
     <div key={chat?.id ?? 'list'} className="page-body narrow team-project">
       {setup && <TeamSettings onReady={refresh} />}
       {error && <div className="team-project-error" role="alert">
@@ -101,7 +104,8 @@ export function TeamProject({ onMenu, route }: { onMenu: () => void; route: Extr
           {deleting && <div className="card"><p>Убрать чат из проекта и прекратить синхронизацию? У автора сохранится локальная история. Продолжения останутся в проекте.</p>
             <div className="settings-actions"><button className="btn btn-danger" disabled={busy} onClick={remove}>Удалить из проекта</button>
               <button className="btn" onClick={() => setDeleting(false)}>Отмена</button></div></div>}
-          {chat.messages.map((line, i) => <div key={i} className={'team-line ' + line.role}>
+          {chat.messages.map((line, i) => <div key={i} ref={route.line === String(i) ? target : undefined}
+            className={'team-line ' + line.role + (route.line === String(i) ? ' message-context-match' : '')}>
             <strong>{line.role === 'user' ? 'Пользователь' : 'Агент'}</strong>
             <pre>{line.text}</pre>
           </div>)}

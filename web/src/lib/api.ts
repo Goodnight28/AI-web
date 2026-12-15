@@ -37,6 +37,6 @@ async function request<T>(method: string, url: string, body?: unknown, binary = 
 export const api = {
   delete: <T>(url: string) => request<T>('DELETE', url),
   get: <T>(url: string, signal?: AbortSignal) => request<T>('GET', url, undefined, false, signal),
-  post: <T>(url: string, body: unknown = {}) => request<T>('POST', url, body),
+  post: <T>(url: string, body: unknown = {}, signal?: AbortSignal) => request<T>('POST', url, body, false, signal),
   postBinary: <T>(url: string, body: BodyInit) => request<T>('POST', url, body, true),
 };

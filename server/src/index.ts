@@ -36,7 +36,8 @@ import { AgentBrowser, agentBrowserConfig, registerAgentBrowserControl, register
 import { GitChangesError, gitWorkspaceChanges, gitWorkspaceFileDiff, repository } from './git-changes.ts';
 import { chatWorktreeOptions, createChatWorktree, listGitBranches, type ChatWorktree } from './git-worktree.ts';
 import { AuthService, COOKIE_NAME } from './auth.ts';
-import { HistorySearchCursors, searchHistory, untilSearchAbort, type HistorySource } from './history-search.ts';
+import { searchLocal } from './history-worker.ts';
+import { HistorySearchCursors, legacyEntry, untilSearchAbort, type HistorySource } from './history-search.ts';
 import { CODEX_MODES, ChatError, CodexHistories, adoptHistory, codexModels, codexRunnerFactory, codexThreadCwd, openCodexChat, parseCodexSettings, prepareCodex, resolveEngine as resolveEngineOf, updateCodexSettings, withinMs } from './codex/chats.ts';
 import { CodexRunner, skillCommands } from './codex/runner.ts';
 import { ArchiveCleanup } from './codex/archive-cleanup.ts';
@@ -1283,11 +1284,22 @@ async function historySearchSources(signal: AbortSignal) {
   return { sources: sources.sort((a, b) => b.updatedAt - a.updatedAt), incomplete: !claudeReady || !primary, position: { index: 0 } };
 }
 
+// Warm the worker after startup. An interactive search always takes precedence.
+const warmup = new AbortController();
+setTimeout(async () => {
+  if (warmup.signal.aborted) return;
+  try {
+    const page = await historySearchSources(warmup.signal);
+    await searchLocal(page.sources, null, warmup.signal, page.position, false);
+  } catch (e) { console.warn('History search warmup:', (e as Error).message); }
+}, 1500).unref();
+
 app.get('/api/sessions/search', async (req, reply) => {
   const { q, cursor } = req.query as { q?: unknown; cursor?: unknown };
   if (typeof q !== 'string' || q.trim().length < 2) return { matches: [], truncated: false };
   if (q.length > 256) return fail(reply, 400, 'Запрос длиннее 256 символов');
-  const owner = req.webSession!.hash;
+  const whole = (req.query as Record<string, string>).whole === '1';
+  const owner = req.webSession!.hash + ':' + whole;
   const query = q.trim();
   const previous = typeof cursor === 'string' ? searchCursors.get(cursor, owner, query) : undefined;
   if (cursor !== undefined && !previous) return fail(reply, 400, 'Поиск устарел. Запустите его заново');
@@ -1302,7 +1314,9 @@ app.get('/api/sessions/search', async (req, reply) => {
       const nextCursor = controller.signal.aborted ? undefined : searchCursors.add(owner, query);
       return { matches: [], truncated: true, nextCursor };
     }
-    const result = await searchHistory(page.sources, query, signal, page.position);
+    warmup.abort();
+    const result = await searchLocal(page.sources, query, controller.signal, page.position, whole);
+    if (!result) return { matches: [], truncated: true };
     const nextCursor = result.next && !controller.signal.aborted
       ? searchCursors.add(owner, query, { ...page, position: result.next, incomplete: page.incomplete || result.skipped === true })
       : undefined;
@@ -1420,10 +1434,10 @@ app.get('/api/sessions/:id/messages', async (req, reply) => {
   }
   if (!idx) return { total: 0, epoch: 0, start: 0, items: [], toolResults: {}, missing: true, ...(around ? { matchMissing: true } : {}) };
   if (around) {
-    const match = await idx.fullEntry(around);
+    const match = await idx.fullEntry(around) ?? await legacyEntry(idx, around);
     if (match && match.seq >= 0) {
       const start = Math.max(0, match.seq - 12);
-      return idx.window({ after: start, limit: match.seq - start + 22 });
+      return { ...(await idx.window({ after: start, limit: match.seq - start + 22 })), matchId: match.uuid };
     }
     return { ...(await idx.window({ tail: 34 })), matchMissing: true };
   }

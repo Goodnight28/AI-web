@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type WebSocket from 'ws';
+import { searchPhrase, searchText } from '../search-text.ts';
 import { control } from './failover.ts';
 import { ProjectError, repoNameFromUrl, type SharedEngine } from './project-types.ts';
 import { normalizeRemoteUrl } from './repos.ts';
@@ -36,6 +37,42 @@ function cleanMessages(raw: unknown) {
 // Explicit text snapshots only. No local paths, agent sessions, tool output or executable actions.
 export class TeamProject {
   private db: DatabaseSync;
+  private searchCache = new Map<string, ReturnType<typeof searchText>[]>();
+
+  private warmup?: NodeJS.Immediate;
+
+  private indexMessages(sessionId: string, messages: string) {
+    const lines: { text: string }[] = JSON.parse(messages);
+    const entries = lines.map(m => searchText(m.text));
+    this.searchCache.set(sessionId, entries);
+    return entries;
+  }
+
+  // Only public snapshots are searchable here, including when a peer calls us directly.
+  private search(body: any) {
+    if (typeof body.q !== 'string' || body.q.trim().length < 2 || body.q.length > 256) throw new ProjectError('Укажите от 2 до 256 символов.');
+    const find = searchPhrase(body.q, body.whole === true);
+    const matches = [];
+    const cursor = body.cursor;
+    if (cursor !== undefined && (typeof cursor !== 'string' || !/^[0-9a-f-]{36}:\d{1,4}$/.test(cursor))) throw new ProjectError('Неверная страница поиска.');
+    const [resume, line] = cursor?.split(':') ?? [];
+    const chats = this.db.prepare('SELECT id FROM chats ORDER BY updated DESC, id').all();
+    const start = resume ? chats.findIndex(c => c.id === resume) : 0;
+    if (start < 0) throw new ProjectError('Чат удалён. Повторите поиск.');
+    const read = this.db.prepare('SELECT messages FROM chats WHERE id = ?');
+    for (let i = start; i < chats.length; i++) {
+      const sessionId = String(chats[i].id);
+      const entries = this.searchCache.get(sessionId) ?? this.indexMessages(sessionId, String(read.get(sessionId)!.messages));
+      const last = entries.length - 1;
+      for (let n = sessionId === resume ? Math.min(last, Number(line)) : last; n >= 0; n--) {
+        const hit = find(entries[n]);
+        if (!hit) continue;
+        if (matches.length === 60) return { matches, nextCursor: sessionId + ':' + n, truncated: true };
+        matches.push({ sessionId, messageId: String(n), ...hit });
+      }
+    }
+    return { matches, truncated: false };
+  }
 
   constructor(path: string) {
     this.db = new DatabaseSync(path);
@@ -58,9 +95,27 @@ export class TeamProject {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('repos') WHERE name = 'remote_url'").get()) {
       this.db.exec('ALTER TABLE repos ADD COLUMN remote_url TEXT');
     }
+    // Rebuild one snapshot per tick, leaving the event loop free for live chats.
+    const pending = this.db.prepare('SELECT id FROM chats ORDER BY updated').all();
+    const read = this.db.prepare('SELECT messages FROM chats WHERE id = ?');
+    const warm = () => {
+      const row = pending.pop();
+      if (!row) return;
+      const id = String(row.id);
+      if (!this.searchCache.has(id)) {
+        const chat = read.get(id);
+        if (chat) this.indexMessages(id, String(chat.messages));
+      }
+      this.warmup = setImmediate(warm).unref();
+    };
+    this.warmup = setImmediate(warm).unref();
   }
 
   run(sender: number, owner: number, body: any) {
+    if (body.action === 'search') {
+      const { matches, truncated, nextCursor } = this.search(body);
+      return { matches, truncated, nextCursor };
+    }
     if (body.action === 'list') {
       return {
         repos: this.db.prepare('SELECT id, name, remote_url AS remoteUrl FROM repos ORDER BY name').all(),
@@ -131,6 +186,7 @@ export class TeamProject {
         this.db.prepare('DELETE FROM chats WHERE id = ?').run(id);
         this.db.exec('COMMIT');
       } catch (e) { this.db.exec('ROLLBACK'); throw e; }
+      this.searchCache.delete(id);
       return { deleted: true };
     }
     if (!syncing || (existing && existing.author !== sender)) throw new ProjectError('Нет доступа к изменению чата.');
@@ -153,6 +209,7 @@ export class TeamProject {
       return { id };
     }
 
+    this.searchCache.delete(id);
     this.db.prepare('INSERT OR REPLACE INTO chats(id, title, author, updated, count, messages, repo, engine, archived) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').run(
       id, title, sender, Math.max(Date.now(), existing ? Number(existing.updated) + 1 : 0), body.messages.length, messages, repo, engine, existing?.archived ?? 0);
     return { id };
@@ -163,7 +220,7 @@ export class TeamProject {
     return typeof row?.name === 'string' && row.name ? row.name : undefined;
   }
 
-  close() { this.db.close(); }
+  close() { clearImmediate(this.warmup); this.searchCache.clear(); this.db.close(); }
 }
 
 function send(ws: WebSocket, id: string, value: unknown) {

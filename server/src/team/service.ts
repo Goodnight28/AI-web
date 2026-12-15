@@ -422,6 +422,7 @@ export class Team {
       // Never pass credentials, local session identifiers or unknown fields through the relay.
       const { action, id, title, messages, repo, engine: chatEngine, name, remoteUrl } = body;
       result = await this.channel.request(this.upstream, { action, id, title, repo, engine: chatEngine, name, remoteUrl,
+        ...(action === 'search' ? { q: body.q, whole: body.whole === true, cursor: body.cursor } : {}),
         messages: action === 'sync' && Array.isArray(messages)
           ? messages.map(({ role, text }) => ({ role, text })) : undefined });
     }
@@ -1342,8 +1343,9 @@ export function teamRoutes(app: FastifyInstance, team: Team) {
   app.get('/api/team', async () => team.status());
   app.post('/api/team/project', async (req, reply) => {
     const body = (req.body ?? {}) as Fields;
-    if (typeof body.action !== 'string' || !['list', 'read', 'archive', 'unarchive', 'delete', 'bindRepo', 'cloneRepo'].includes(body.action)) return reply.code(400).send({ error: 'Неизвестное действие.' });
+    if (typeof body.action !== 'string' || !['list', 'read', 'search', 'archive', 'unarchive', 'delete', 'bindRepo', 'cloneRepo'].includes(body.action)) return reply.code(400).send({ error: 'Неизвестное действие.' });
     try {
+      if (body.action === 'search' && (!team.projectKey() || body.projectKey !== team.projectKey())) throw new ProjectError('Откройте проект команды заново.');
       if (body.action === 'bindRepo') return await team.bindRepository(body);
       if (body.action === 'cloneRepo') return await team.cloneRepositoryAction(body);
       return await team.shared(body);

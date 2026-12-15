@@ -1987,3 +1987,13 @@ dialog.menu.chat-context {
 @media (hover: hover) {
   .session-row > .chat-more { display: none; }
 }
+
+.search-whole, .search-steps { display: flex; align-items: center; gap: 6px; color: var(--text-2); font-size: 12px; }
+.search-whole { cursor: pointer; padding: 3px 6px; }
+.search-whole input { margin: 0; width: 16px; height: 16px; accent-color: var(--accent); }
+.search-whole span { margin-left: auto; color: var(--muted); }
+.search-message { grid-template-columns: minmax(0, 1fr); }
+.search-message[aria-current] { background: var(--accent-soft); }
+.search-steps { white-space: nowrap; font-variant-numeric: tabular-nums; }
+.search-steps button:first-child svg { transform: rotate(180deg); }
+::highlight(chat-search) { background: #ffda73; color: #242012; }

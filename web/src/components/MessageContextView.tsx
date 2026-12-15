@@ -1,4 +1,5 @@
-import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { SearchSteps, useSearchTarget } from './HistorySearch';
+import { Suspense, lazy, useEffect, useMemo, useState } from 'react';
 import { api } from '../lib/api';
 import { displayItems } from '../lib/chatDisplay';
 import { buildRows } from '../lib/chatRows';
@@ -21,11 +22,11 @@ const FilePreviewPanel = lazy(() =>
 
 export function MessageContextView({ id, message, engine, onMenu }: { id: string; message: string; engine?: Engine; onMenu: () => void }) {
   const session = useStore((s) => s.sessions.get(id));
-  const [history, setHistory] = useState<WindowResult & { matchMissing?: boolean }>();
+  const [history, setHistory] = useState<WindowResult & { matchMissing?: boolean; matchId?: string }>();
   const [error, setError] = useState('');
   const [open, setOpen] = useState<Set<string>>(() => new Set());
   const [bodyEl, setBodyEl] = useState<HTMLDivElement | null>(null);
-  const target = useRef<HTMLDivElement>(null);
+  const target = useSearchTarget(!!history);
   useFileLinks(bodyEl, session?.cwd);
   const preview = useChatFilePreview(`${id}:${message}`);
 
@@ -33,7 +34,7 @@ export function MessageContextView({ id, message, engine, onMenu }: { id: string
     const controller = new AbortController();
     const params = new URLSearchParams({ around: message });
     if (engine) params.set('engine', engine);
-    api.get<WindowResult & { matchMissing?: boolean }>(`/api/sessions/${id}/messages?${params}`, controller.signal).then(
+    api.get<WindowResult & { matchMissing?: boolean; matchId?: string }>(`/api/sessions/${id}/messages?${params}`, controller.signal).then(
       (result) => { if (!controller.signal.aborted) setHistory(result); },
       (e) => { if (!controller.signal.aborted) setError((e as Error).message); },
     );
@@ -42,16 +43,12 @@ export function MessageContextView({ id, message, engine, onMenu }: { id: string
 
   const results = useMemo(() => new Map(Object.entries(history?.toolResults ?? {})), [history]);
   const rows = useMemo(() => history ? buildRows(displayItems(history.items, null, history.start)) : [], [history]);
-  useLayoutEffect(() => {
-    target.current?.scrollIntoView({ block: 'start' });
-  }, [rows]);
-
   return (
     <div className={`chat-layout${preview.active ? ' has-file-preview' : ''}`}>
     <div className="page">
       <ChatPageHeader id={id} onMenu={onMenu} label="Результат поиска" />
       <div className="message-context-bar">
-        <span>Результат поиска</span>
+        <SearchSteps/>
         <button className="btn btn-small" onClick={() => navigate(`/s/${id}`)}>К последним сообщениям</button>
       </div>
       <div className="page-body message-context-body" ref={setBodyEl}>
@@ -71,7 +68,7 @@ export function MessageContextView({ id, message, engine, onMenu }: { id: string
                 });
               }} />;
             }
-            const matched = row.item.uuid === message || row.item.itemId === message;
+            const matched = row.item.uuid === (history?.matchId ?? message) || row.item.itemId === message;
             return (
               <div key={row.key} ref={matched ? target : undefined} className={matched ? 'message-context-match' : undefined}>
                 <MessageRow item={row.item} prevKind={afterAssistant ? 'assistant' : row.prev?.kind} expandText={matched} {...props} />

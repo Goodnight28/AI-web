@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, open, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdtemp, open, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { searchLocal } from './history-worker.ts';
+import type { HistoryIndex } from './transcripts.ts';
+import { TeamProject } from './team/project.ts';
+import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
-import { HistorySearchCursors, searchHistory, type HistorySource } from './history-search.ts';
+import { HistorySearchCursors, legacyEntry, searchHistory, type HistorySource } from './history-search.ts';
 
 const jsonl = (...rows: unknown[]) => rows.map((row) => JSON.stringify(row) + '\n').join('');
 
@@ -55,7 +59,7 @@ test('search handles a match across chunk boundaries and cancels before opening 
   assert.deepEqual(await searchHistory([source], 'запрос', signal.signal), { matches: [], truncated: true, next: { index: 0, end: undefined } });
 });
 
-test('search cursor resumes inside a single large transcript and finds its earliest message', async (t) => {
+test('worker finds the earliest message beyond the old 128 MiB scan limit on the first page', async (t) => {
   const dir = await mkdtemp(path.join(os.tmpdir(), 'cw-search-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const source: HistorySource = { sessionId: 'large', file: path.join(dir, 'large.jsonl'), engine: 'claude' };
@@ -71,15 +75,10 @@ test('search cursor resumes inside a single large transcript and finds its earli
   }
 
   const signal = new AbortController().signal;
-  const first = await searchHistory([source], 'needle', signal);
-  assert.deepEqual(first.matches, []);
-  assert.equal(first.truncated, true);
-  assert.equal(first.next?.index, 0);
-  assert.ok(first.next?.end && first.next.end <= 2 * 1024 * 1024 + 1);
-  const second = await searchHistory([source], 'needle', signal, first.next);
-  assert.equal(second.matches[0]?.messageId, 'first');
-  assert.equal(second.truncated, false);
-  assert.equal(second.next, undefined);
+  const first = await searchLocal([source], 'needle', signal, { index: 0 }, false);
+  assert.equal(first?.matches[0]?.messageId, 'first');
+  assert.equal(first?.truncated, false);
+  assert.equal(first?.next, undefined);
 });
 
 test('a search cursor belongs to the original query and web session', () => {
@@ -88,4 +87,63 @@ test('a search cursor belongs to the original query and web session', () => {
   assert.equal(cursors.get(token, 'owner', 'needle')?.page?.position.end, 100);
   assert.equal(cursors.get(token, 'other', 'needle'), undefined);
   assert.equal(cursors.get(token, 'owner', 'other query'), undefined);
+});
+
+test('pages within a chat, includes partial words and invalidates rewritten and appended history', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'cw-search-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'history.jsonl');
+  const source: HistorySource = { sessionId: 'session', file, engine: 'gemini' };
+  const signal = new AbortController().signal;
+  const row = (uuid: string, content: string) => jsonl({ type: 'user', uuid, message: { content } });
+  await writeFile(file, Array.from({ length: 105 }, (_, i) => row(String(i), 'Тестовый пример')).join(''));
+  const first = searchHistory([source], 'ЕсТ', signal);
+  assert.equal(first.matches.length, 100);
+  assert.equal(first.matches[0].messageId, '104');
+  assert.ok(first.next);
+  await appendFile(file, row('new', 'Тестовый тест. C++'));
+  const rest = searchHistory([source], 'ЕсТ', signal, first.next);
+  assert.deepEqual(rest.matches.map(m => m.messageId), ['4', '3', '2', '1', '0']);
+  const exact = searchHistory([source], 'тест', signal, undefined, true);
+  assert.deepEqual(exact.matches.map(m => [m.messageId, m.highlight]), [['new', 9]]);
+  assert.equal(searchHistory([source], 'C++', signal, undefined, true).matches.length, 1);
+  await writeFile(file, row('other', 'Дополнение'));
+  assert.equal(searchHistory([source], 'тест', signal).matches.length, 0);
+});
+
+test('team search pages public snapshots with line numbers, including archive and subsequent edits', t => {
+  const project = new TeamProject(':memory:');
+  t.after(() => project.close());
+  const id = randomUUID();
+  const sync = (texts: string[]) => project.run(1, 1, { action: 'sync', title: 'Team', id,
+    messages: texts.map(text => ({ role: 'user', text })) });
+  const search = (whole = false, cursor?: string) => project.run(2, 1, { action: 'search', q: 'КЛЮЧ', whole, cursor });
+  sync(['Ключ!', ...Array(63).fill('Ключевой ответ')]);
+  project.run(1, 1, { action: 'archive', id });
+  const page = search();
+  assert.equal(page.matches?.length, 60);
+  assert.equal(page.matches?.[0].messageId, '63');
+  assert.deepEqual(search(false, page.nextCursor).matches?.map(m => m.messageId), ['3', '2', '1', '0']);
+  assert.deepEqual(search(true).matches?.map(m => m.messageId), ['0']);
+  sync(['Обновлено']);
+  assert.deepEqual(search().matches, []);
+  sync(['Ключ']);
+  assert.equal(search().matches?.length, 1);
+  project.run(1, 1, { action: 'delete', id });
+  assert.deepEqual(search().matches, []);
+});
+
+test('Codex prefers completed IDs, preserves identical replies and locates legacy messages', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'cw-search-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'rollout.jsonl');
+  const source: HistorySource = { sessionId: 'session', file, engine: 'codex' };
+  const raw = { type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'same answer' }] } };
+  const completed = (id: string) => ({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', id, text: 'same answer' } } });
+  await writeFile(file, jsonl(raw, completed('a'), raw, completed('b'),
+    { type: 'event_msg', payload: { type: 'user_message', message: 'same answer' } }));
+  const { matches } = searchHistory([source], 'same', new AbortController().signal);
+  assert.deepEqual(matches.slice(1).map(m => m.messageId), ['b', 'a']);
+  const idx = { total: 1, window: async () => ({ items: [{ kind: 'user', text: 'same answer', uuid: 'from-api' }] }) } as unknown as HistoryIndex;
+  assert.equal((await legacyEntry(idx, matches[0].messageId!))?.uuid, 'from-api');
 });
