@@ -52,9 +52,9 @@ const listeners = new Map<string, Set<() => void>>();
 
 const AGENT_OUTPUT_SELECTOR = '.row-assistant, .perm-card .plan-body';
 const DISALLOWED_CONTAINER_SELECTOR =
-  'input, textarea, select, [contenteditable], .composer-wrap, .quote-popover, .quote-selection-bar, .row-user, .to-bottom, .perm-actions';
+  'input, textarea, select, [contenteditable], .composer-wrap, .quote-popover, .quote-selection-bar, .row-user, .to-bottom, .perm-actions, .chat-term-drawer';
 const CHROME_ONLY_SELECTOR =
-  '.assistant-head, .code-copy, .code-lang, .activity-head, .thinking-head, .tool-head, button';
+  '.assistant-head, .code-actions, .code-run, .code-copy, .code-lang, .activity-head, .thinking-head, .tool-head, button';
 
 /**
  * Cleans selected agent text for quoting: normalizes line endings & NBSP,

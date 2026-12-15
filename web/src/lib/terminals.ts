@@ -2,8 +2,17 @@ import { api } from './api';
 import { baseName } from './format';
 import { navigate } from './router';
 import { getState, setTerminals } from './store';
+import { terminalCommandTitle } from './terminalCommands';
 import { toast } from './toast';
 import type { TerminalItem } from './types';
+
+export interface CreateTerminalParams {
+  cwd?: string;
+  command?: string;
+  title?: string;
+  cols?: number;
+  rows?: number;
+}
 
 export function terminalTitle(t: Pick<TerminalItem, 'title' | 'cwd'>, home?: string): string {
   if (t.title) return t.title;
@@ -11,13 +20,39 @@ export function terminalTitle(t: Pick<TerminalItem, 'title' | 'cwd'>, home?: str
   return t.cwd === home ? '~' : baseName(t.cwd);
 }
 
-export async function openTerminal(cwd?: string) {
+export async function createTerminal(params: CreateTerminalParams = {}): Promise<string | null> {
   try {
-    const { id } = await api.post<{ id: string }>('/api/terminals', { cwd });
-    navigate(`/t/${id}`);
+    const { id } = await api.post<{ id: string }>('/api/terminals', params);
+    return id;
   } catch (err) {
     toast((err as Error).message, 'error');
+    return null;
   }
+}
+
+export async function openTerminal(cwd?: string, opts?: Omit<CreateTerminalParams, 'cwd'>) {
+  const id = await createTerminal({ cwd, ...opts });
+  if (id) navigate(`/t/${id}`);
+}
+
+type ChatTerminalHandler = (command: string) => Promise<void> | void;
+let chatTerminalHandler: ChatTerminalHandler | null = null;
+
+/** Registers the in-chat terminal drawer handler while a chat view is mounted. */
+export function setChatTerminalHandler(fn: ChatTerminalHandler | null): () => void {
+  chatTerminalHandler = fn;
+  return () => {
+    if (chatTerminalHandler === fn) chatTerminalHandler = null;
+  };
+}
+
+/** Runs a shell command in a new terminal — inside the active chat drawer if open, or in a full terminal view otherwise. */
+export async function runCommandInTerminal(command: string): Promise<void> {
+  if (chatTerminalHandler) {
+    await chatTerminalHandler(command);
+    return;
+  }
+  await openTerminal(undefined, { command, title: terminalCommandTitle(command) });
 }
 
 /** An empty title goes back to the folder name. */

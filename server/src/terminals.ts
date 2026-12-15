@@ -48,7 +48,7 @@ set -g window-size latest
  * claude-web runs with NODE_ENV=production and systemd's bookkeeping variables;
  * none of that belongs in an interactive shell (the login shell sets the rest).
  */
-const ENV_KEEP = ['HOME', 'USER', 'LOGNAME', 'SHELL', 'PATH', 'LANG', 'LANGUAGE', 'TZ', 'XDG_RUNTIME_DIR', 'XDG_DATA_DIRS', 'DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK'];
+const ENV_KEEP = ['HOME', 'USER', 'LOGNAME', 'SHELL', 'PATH', 'LANG', 'LANGUAGE', 'TZ', 'XDG_RUNTIME_DIR', 'XDG_DATA_DIRS', 'DBUS_SESSION_BUS_ADDRESS', 'SSH_AUTH_SOCK', 'TMUX_TMPDIR'];
 function shellEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
@@ -84,6 +84,39 @@ function canUseScope(): Promise<boolean> {
 }
 
 const clean = (s: string, max: number) => s.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, max);
+
+const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Normalizes a shell snippet so it executes cleanly in an interactive shell.
+ * Multiline blocks are grouped in `{ ... }` (or `begin ... end` for fish) so the shell
+ * parses the whole block before running line 1 — preventing interactive prompts like
+ * `sudo` from consuming subsequent command lines from the TTY input buffer, while still
+ * running in the current shell so `cd` and `export` persist.
+ */
+export function prepareTerminalCommand(command: string, shellPath = process.env.SHELL || ''): string {
+  const normalized = command.replace(/\r\n?/g, '\n');
+  const lines = normalized.split('\n');
+  while (lines.length && !lines[0].trim()) lines.shift();
+  while (lines.length && !lines[lines.length - 1].trim()) lines.pop();
+  if (!lines.length) return '';
+  if (lines.length === 1) return lines[0];
+
+  const body = lines.join('\n');
+  const shell = path.basename(shellPath).toLowerCase();
+  if (shell === 'fish') return `begin\n${body}\nend`;
+
+  // If the last line ends with an unescaped backslash, leave a blank line before `}`.
+  const last = lines[lines.length - 1];
+  const trailingSlashes = /\\+$/.exec(last)?.[0].length || 0;
+  const sep = trailingSlashes % 2 === 1 ? '\n\n' : '\n';
+  return `{\n${body}${sep}}`;
+}
+
+export interface CreateTerminalOptions {
+  title?: string;
+  command?: string;
+}
 
 export class TerminalManager {
   constructor() {
@@ -122,7 +155,7 @@ export class TerminalManager {
     }
   }
 
-  async create(cwd: string, cols: number, rows: number): Promise<string> {
+  async create(cwd: string, cols: number, rows: number, opts?: CreateTerminalOptions): Promise<string> {
     let id = '';
     do id = randomBytes(3).toString('hex');
     while (await this.exists(id));
@@ -130,7 +163,41 @@ export class TerminalManager {
     // The first session starts the tmux server: run it in a scope of its own so it survives us.
     if (await canUseScope()) await run('systemd-run', ['--user', '--scope', '--quiet', '--collect', 'tmux', ...args]);
     else await run('tmux', args);
+    if (opts?.title) {
+      await this.rename(id, opts.title).catch(() => {});
+    }
+    if (opts?.command) {
+      await this.runCommand(id, opts.command);
+    }
     return id;
+  }
+
+  /** Wait briefly for the shell prompt to appear, then paste and run a command in the pane. */
+  async runCommand(id: string, command: string) {
+    const payload = prepareTerminalCommand(command);
+    if (!payload) return;
+    // Wait until the new shell prints its prompt so echoed input does not collide with startup output.
+    for (let i = 0; i < 15; i++) {
+      try {
+        const out = await tmux('capture-pane', '-p', '-t', `${target(id)}:`);
+        if (out.trim()) {
+          await delay(30);
+          break;
+        }
+      } catch {
+        break;
+      }
+      await delay(30);
+    }
+    const buf = `cw_${randomBytes(4).toString('hex')}`;
+    await tmux('set-buffer', '-b', buf, '--', payload);
+    try {
+      await tmux('paste-buffer', '-d', '-b', buf, '-t', `${target(id)}:`);
+      await tmux('send-keys', '-t', `${target(id)}:`, 'Enter');
+    } catch (err) {
+      await tmux('delete-buffer', '-b', buf).catch(() => {});
+      throw err;
+    }
   }
 
   async rename(id: string, title: string) {

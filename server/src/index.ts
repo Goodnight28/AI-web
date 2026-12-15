@@ -2376,10 +2376,17 @@ app.get('/api/terminals', async () => ({ terminals: await terminals.list() }));
 
 app.post('/api/terminals', async (req, reply) => {
   const b = (req.body || {}) as any;
-  const cwd = typeof b.cwd === 'string' && b.cwd ? path.resolve(b.cwd) : os.homedir();
-  if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) return fail(reply, 400, 'Папка не существует');
+  const command = typeof b.command === 'string' && b.command.trim() ? b.command : undefined;
+  if (command && command.length > 64 * 1024) return fail(reply, 400, 'Команда слишком длинная');
+  const title = typeof b.title === 'string' ? b.title : undefined;
+  const requestedCwd = typeof b.cwd === 'string' && b.cwd ? path.resolve(b.cwd) : '';
+  let cwd = requestedCwd || os.homedir();
+  if (!fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
+    if (command) cwd = os.homedir();
+    else return fail(reply, 400, 'Папка не существует');
+  }
   try {
-    const id = await terminals.create(cwd, termSize(b.cols, 120, 1000), termSize(b.rows, 32, 500));
+    const id = await terminals.create(cwd, termSize(b.cols, 120, 1000), termSize(b.rows, 32, 500), { command, title });
     void pushTerminals();
     return { id };
   } catch (err) {

@@ -3,6 +3,8 @@ import DOMPurify from 'dompurify';
 import { toast } from './toast';
 import { followPathLink } from './files';
 import { extractFileHref, filesUrl, headingSlug, resolvePath } from './filePreview';
+import { extractTerminalCommand, isShellLanguage } from './terminalCommands';
+import { runCommandInTerminal } from './terminals';
 export { extractFileHref, headingSlug } from './filePreview';
 import hljs from 'highlight.js/lib/core';
 import bash from 'highlight.js/lib/languages/bash';
@@ -58,8 +60,13 @@ const marked = new Marked({
     code({ text, lang }) {
       const language = (lang || '').split(/\s/)[0];
       const label = language ? `<span class="code-lang">${escapeHtml(language)}</span>` : '';
-      // The button goes after <pre>: iOS WebKit lets a scrollable box swallow taps on an earlier sibling drawn over it.
-      return `<div class="code-block">${label}<pre><code class="hljs">${highlight(text, language)}</code></pre><button class="code-copy" type="button" data-copy>Копировать</button></div>`;
+      const runnable = isShellLanguage(language) && Boolean(extractTerminalCommand(text, language));
+      const langAttr = runnable && language ? ` data-lang="${escapeHtml(language)}"` : '';
+      // Actions go after <pre>: iOS WebKit lets a scrollable box swallow taps on an earlier sibling drawn over it.
+      const actions = runnable
+        ? `<div class="code-actions"><button class="code-run" type="button" data-run title="Запустить в новом терминале" aria-label="Запустить в новом терминале"><span class="code-run-icon" aria-hidden="true"></span>Запустить</button><button class="code-copy" type="button" data-copy>Копировать</button></div>`
+        : `<button class="code-copy" type="button" data-copy>Копировать</button>`;
+      return `<div class="code-block${runnable ? ' code-block-shell' : ''}"${langAttr}>${label}<pre><code class="hljs">${highlight(text, language)}</code></pre>${actions}</div>`;
     },
   },
 });
@@ -149,8 +156,8 @@ const PURIFY_CFG = {
     'li', 'ol', 'p', 'pre', 's', 'span', 'strong', 'sub', 'sup', 'table', 'tbody', 'td', 'th', 'thead', 'tr', 'ul', 'button', 'details', 'summary',
   ],
   ALLOWED_ATTR: [
-    'href', 'class', 'title', 'src', 'alt', 'type', 'checked', 'disabled',
-    'data-copy', 'data-path', 'data-file-uri', 'data-line', 'data-end-line', 'data-hash', 'data-image-path', 'align', 'start',
+    'href', 'class', 'title', 'src', 'alt', 'type', 'checked', 'disabled', 'aria-label', 'aria-hidden',
+    'data-copy', 'data-run', 'data-lang', 'data-path', 'data-file-uri', 'data-line', 'data-end-line', 'data-hash', 'data-image-path', 'align', 'start',
   ],
 };
 
@@ -192,9 +199,24 @@ export function handleMarkdownClick(e: React.MouseEvent) {
       return;
     }
   }
+  const runBtn = target.closest('[data-run]') as HTMLButtonElement | null;
+  if (runBtn) {
+    if (runBtn.disabled) return;
+    const block = runBtn.closest<HTMLElement>('.code-block');
+    const code = block?.querySelector('pre')?.textContent || '';
+    const cmd = extractTerminalCommand(code, block?.dataset.lang);
+    if (!cmd) return;
+    runBtn.disabled = true;
+    runBtn.classList.add('busy');
+    void runCommandInTerminal(cmd).finally(() => {
+      runBtn.disabled = false;
+      runBtn.classList.remove('busy');
+    });
+    return;
+  }
   const btn = target.closest('[data-copy]') as HTMLElement | null;
   if (!btn) return;
-  const pre = btn.parentElement?.querySelector('pre');
+  const pre = (btn.closest('.code-block') || btn.parentElement)?.querySelector('pre');
   const code = pre?.textContent || '';
   void copyText(code).then((ok) => {
     if (!ok && pre) {

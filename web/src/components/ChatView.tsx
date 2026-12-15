@@ -13,8 +13,10 @@ import { buildRows, firstRowIndex, type ChatRow } from '../lib/chatRows';
 import { EngineContext, effortLevelsFor } from '../lib/engine';
 import { chatEngine, ENGINE_NAMES, engineData, uuid as makeUuid } from '../lib/format';
 import { useFileLinks } from '../lib/files';
+import { usesComputerFiles } from '../lib/computers';
 import { composeQuotedMessage, MAX_QUOTES, mergeDraftQuote, useDraftQuotes, type DraftQuote } from '../lib/quotes';
 import { useChatFilePreview } from '../lib/useFilePreview';
+import { useChatTerminal } from '../lib/useChatTerminal';
 import type {
   ChatFile,
   ClientItem,
@@ -51,6 +53,12 @@ const PAGE = 80;
 
 const FilePreviewPanel = lazy(() =>
   import('./FilePreviewPanel').catch((err) => {
+    location.reload();
+    throw err;
+  }),
+);
+const ChatTerminalDrawer = lazy(() =>
+  import('./ChatTerminalDrawer').catch((err) => {
     location.reload();
     throw err;
   }),
@@ -985,6 +993,8 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   useFileLinks(body, cwd);
   const selectionQuote = useSelectionQuote(body, id, Boolean(engine === 'codex' && goal.draft));
   const preview = useChatFilePreview(id);
+  const localCwd = mac || usesComputerFiles(session?.computer) ? undefined : cwd || undefined;
+  const chatTerminal = useChatTerminal(id, localCwd);
 
   function openSelectionComment() {
     const selected = selectionQuote.active?.text;
@@ -1216,6 +1226,33 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         )}
       </div>
       </EngineContext.Provider>
+      {chatTerminal.active && (
+        <Suspense
+          fallback={
+            <section className="chat-term-drawer" aria-label="Загрузка терминала">
+              <div className="chat-term-head">
+                <div className="chat-term-title">
+                  <IconTerminal size={14} className="chat-term-icon" />
+                  <span className="ellipsis">{chatTerminal.active.title}</span>
+                  <span className="spinner" />
+                </div>
+              </div>
+            </section>
+          }
+        >
+          <ChatTerminalDrawer
+            tabs={chatTerminal.tabs}
+            active={chatTerminal.active}
+            minimized={chatTerminal.minimized}
+            onSelect={chatTerminal.select}
+            onDismissTab={chatTerminal.dismissTab}
+            onKillTab={chatTerminal.killTab}
+            onRerun={chatTerminal.runCommand}
+            onToggleMinimized={chatTerminal.toggleMinimized}
+            onClose={chatTerminal.closeAll}
+          />
+        </Suspense>
+      )}
       <Composer
         draftKey={draftKey}
         mac={mac}
