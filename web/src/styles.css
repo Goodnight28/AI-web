@@ -672,6 +672,7 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 .new-chat-worktree { display: grid; gap: 12px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); }
 .worktree-choice { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 13px; }
 .worktree-choice .switch::after { inset: -8px; }
+.new-chat-worktree select { font-family: var(--mono); font-size: 13.5px; color: var(--text); padding: 9px 11px; width: 100%; min-width: 0; max-width: 100%; }
 .new-chat-worktree .field-hint { display: block; }
 
 /* folder picker */
@@ -1064,7 +1065,7 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
    (iOS turns the first tap into a hover). Rename/archive live in the chat menu there. */
 @media (hover: none) {
   /* Safari on iPhone zooms the page into any field with text under 16px, and stays zoomed */
-  input, select, textarea, .inline-edit, .title-input, .field input { font-size: 16px; }
+  input, select, textarea, .inline-edit, .title-input, .field input, .new-chat-worktree select { font-size: 16px; }
   .session-row .row-actions { display: none !important; }
   /* the row slides over its swipe actions, so it needs an opaque background, also under a :hover left by a tap */
   .session-row { background: var(--surface); touch-action: pan-y; -webkit-touch-callout: none; -webkit-user-select: none; user-select: none; }
