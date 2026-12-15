@@ -209,28 +209,76 @@ test('selecting agent output lets the user quote and reply on desktop and mobile
           assert.equal(await page.locator('.quote-popover').count(), 0);
         }
 
-        // 4. Clicking quote attaches the excerpt to Composer, clears selection, and focuses its dedicated comment input.
+        // 4. Clicking quote opens the inline comment editor (floating above selection on desktop, docked on mobile) and focuses its textarea.
         await trigger.click();
-        await page.locator('.composer-quote').waitFor();
-        assert.equal(await page.locator('.composer-quote-text').first().innerText(), 'TTL кэша и повторные попытки');
-        assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('composer-quote-input')), true);
+        const inlineInput = page.locator('.quote-editor-input');
+        await inlineInput.waitFor();
+        assert.equal(await page.locator('.composer-quote').count(), 0, 'not saved to composer until confirmed');
+        assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('quote-editor-input')), true);
         assert.equal(await page.evaluate(() => window.getSelection()?.toString() || ''), '');
-        await page.locator('.composer-quote-input').first().fill('Сделай TTL 60 секунд');
+        if (!mobile) {
+          assert.equal(await page.locator('.quote-popover-editor').count(), 1);
+          const editorInside = await page.evaluate(() => {
+            const pop = document.querySelector('.quote-popover-editor')!.getBoundingClientRect();
+            const body = document.querySelector('.chat-body')!.getBoundingClientRect();
+            return pop.left >= body.left && pop.right <= body.right && pop.top >= body.top && pop.bottom <= body.bottom;
+          });
+          assert.equal(editorInside, true, 'inline comment popover fits inside .chat-body bounds');
+        } else {
+          assert.equal(await page.locator('.quote-selection-editor').count(), 1);
+        }
 
-        // 5. Selecting from a second agent response adds a second quote card and focuses the second comment input.
+        // 5. Typing comment #1 and pressing Enter (desktop) or clicking Save (mobile) saves WITHOUT sending and focuses the main prompt input.
+        await inlineInput.fill('Сделай TTL 60 секунд');
+        if (!mobile) {
+          await inlineInput.press('Enter');
+        } else {
+          await page.locator('.quote-editor-save').click();
+        }
+        await page.locator('.composer-quote').waitFor();
+        assert.equal(await page.locator('.quote-editor-input').count(), 0, 'inline editor closes after save');
+        assert.equal(sentPayloads.length, 0, 'plain Enter saves comment and must NOT send immediately');
+        assert.equal(await page.locator('.composer-quote-text').first().innerText(), 'TTL кэша и повторные попытки');
+        assert.equal(await page.locator('.composer-quote-input').first().inputValue(), 'Сделай TTL 60 секунд');
+        assert.equal(
+          await page.evaluate(() => document.activeElement === document.querySelector('.composer > textarea')),
+          true,
+          'focus moves to the main prompt input after saving a comment',
+        );
+
+        // 6. Selecting from a second agent response opens a fresh inline editor; saving adds a second quote card without sending.
         await selectSubstring('[data-message-id="a-2"] .md', 'живёт в памяти сервера');
         await trigger.waitFor();
         await trigger.click();
+        await inlineInput.waitFor();
+        await inlineInput.fill('Сохраняй на диск');
+        if (!mobile) {
+          await inlineInput.press('Enter');
+        } else {
+          await page.locator('.quote-editor-save').click();
+        }
         assert.equal(await page.locator('.composer-quote').count(), 2);
-        await page.locator('.composer-quote-input').nth(1).fill('Сохраняй на диск');
+        assert.equal(sentPayloads.length, 0, 'multiple comments can be accumulated before sending');
 
-        // 6. Removing the first quote keeps the second quote and its comment intact.
+        // 7. Plain Enter while editing an already-saved quote card in Composer also moves focus to prompt without sending.
+        if (!mobile) {
+          const savedInput = page.locator('.composer-quote-input').nth(1);
+          await savedInput.focus();
+          await savedInput.press('Enter');
+          assert.equal(sentPayloads.length, 0);
+          assert.equal(
+            await page.evaluate(() => document.activeElement === document.querySelector('.composer > textarea')),
+            true,
+          );
+        }
+
+        // 8. Removing the first quote keeps the second quote and its comment intact.
         await page.locator('.composer-quote-remove').first().click();
         assert.equal(await page.locator('.composer-quote').count(), 1);
         assert.equal(await page.locator('.composer-quote-text').first().innerText(), 'живёт в памяти сервера');
         assert.equal(await page.locator('.composer-quote-input').first().inputValue(), 'Сохраняй на диск');
 
-        // 7. Quoting from a live streaming message adds a second independent quote+comment pair.
+        // 9. Quoting from a live streaming message and pressing Cmd/Ctrl+Enter (or clicking Send) immediately sends all quotes together!
         socket.send(JSON.stringify({
           type: 'stream',
           sessionId: id,
@@ -244,20 +292,22 @@ test('selecting agent output lets the user quote and reply on desktop and mobile
         await selectSubstring('.md.streaming', 'Стриминговый фрагмент');
         await trigger.waitFor();
         await trigger.click();
-        assert.equal(await page.locator('.composer-quote').count(), 2);
-        await page.locator('.composer-quote-input').nth(1).fill('Раскрой этот пункт подробнее');
-
-        // 8. Sending works directly from per-quote comments (even with empty main input) and renders paired items.
-        const mainInput = page.locator('.composer > textarea');
-        assert.equal(await mainInput.inputValue(), '');
-        await page.locator('.send-btn:not(.stop)').click();
+        await inlineInput.waitFor();
+        await inlineInput.fill('Раскрой этот пункт подробнее');
+        if (!mobile) {
+          await inlineInput.press('Control+Enter');
+        } else {
+          await page.locator('.quote-editor-send').click();
+        }
         await page.locator('.user-bubble.pending .user-quote-item').first().waitFor();
+        await inlineInput.waitFor({ state: 'detached' });
 
         assert.equal(sentPayloads.length, 1);
         assert.equal(
           sentPayloads[0].text,
           '> живёт в памяти сервера\n\nСохраняй на диск\n\n> Стриминговый фрагмент\n\nРаскрой этот пункт подробнее',
         );
+        assert.equal(await page.locator('.quote-editor-input').count(), 0);
         assert.equal(await page.locator('.composer-quote').count(), 0);
         assert.equal(await page.locator('.user-bubble.pending .user-quote-item').count(), 2);
         assert.equal(await page.locator('.user-bubble.pending .user-quote-comment').nth(0).innerText(), 'Сохраняй на диск');

@@ -744,7 +744,7 @@ test('quote popover positioning flips near top, clamps horizontally, and hides o
     670,
   );
 
-  // Scrolled completely out of view returns null.
+  // Scrolled completely out of view returns null by default, or pins cleanly when pinOffscreen is enabled (open editor).
   assert.equal(
     computePopoverPosition({ top: 10, bottom: 50, left: 500, right: 600, width: 100, height: 40 }, bounds, size),
     null,
@@ -752,6 +752,15 @@ test('quote popover positioning flips near top, clamps horizontally, and hides o
   assert.equal(
     computePopoverPosition({ top: 720, bottom: 750, left: 500, right: 600, width: 100, height: 30 }, bounds, size),
     null,
+  );
+  const editorSize = { width: 380, height: 146 };
+  assert.deepEqual(
+    computePopoverPosition({ top: 10, bottom: 50, left: 500, right: 600, width: 100, height: 40 }, bounds, editorSize, undefined, { pinOffscreen: true }),
+    { x: 60, y: 10, placement: 'inside' },
+  );
+  assert.deepEqual(
+    computePopoverPosition({ top: 720, bottom: 750, left: 500, right: 600, width: 100, height: 30 }, bounds, editorSize, undefined, { pinOffscreen: true }),
+    { x: 60, y: 484, placement: 'inside' },
   );
 });
 
@@ -768,6 +777,7 @@ test('draft quote store isolates chats, deduplicates, enforces limit, and preser
     MAX_QUOTES,
     addDraftQuote,
     clearDraftQuotes,
+    mergeDraftQuote,
     readDraftQuotes,
     removeDraftQuote,
     updateDraftQuoteComment,
@@ -788,6 +798,20 @@ test('draft quote store isolates chats, deduplicates, enforces limit, and preser
   assert.equal(readDraftQuotes(keyA).length, 1);
   assert.equal(readDraftQuotes(keyB).length, 0, 'quotes stay isolated per chat');
 
+  // Re-adding an existing quote with an explicit comment updates it in place instead of duplicating.
+  const updated = addDraftQuote(keyA, 'First excerpt', '  Inline comment  ');
+  assert.equal(updated.status, 'updated');
+  assert.equal(readDraftQuotes(keyA).length, 1);
+  assert.equal(readDraftQuotes(keyA)[0].comment, 'Inline comment');
+  assert.equal(addDraftQuote(keyA, 'First excerpt', 'Inline comment').status, 'duplicate');
+
+  // Pure mergeDraftQuote computes quick-send payload without mutating stored drafts.
+  const merged = mergeDraftQuote(readDraftQuotes(keyA), 'Quick excerpt', 'Send now');
+  assert.equal(merged.status, 'added');
+  assert.equal(merged.quotes.length, 2);
+  assert.equal(merged.quotes[1].comment, 'Send now');
+  assert.equal(readDraftQuotes(keyA).length, 1, 'mergeDraftQuote must not mutate persisted draft quotes');
+
   updateDraftQuoteComment(keyA, first.quote!.id, 'Comment on first');
   assert.equal(readDraftQuotes(keyA)[0].comment, 'Comment on first');
   assert.ok(mem.get(`quotes:${keyA}`)?.includes('Comment on first'), 'per-quote comment persists to storage');
@@ -799,9 +823,11 @@ test('draft quote store isolates chats, deduplicates, enforces limit, and preser
   assert.equal(snapAfterAdd1, snapAfterAdd2);
 
   for (let i = 2; i <= MAX_QUOTES; i++) {
-    assert.equal(addDraftQuote(keyA, `Quote ${i}`).status, 'added');
+    const added = addDraftQuote(keyA, `Quote ${i}`, `Note ${i}`);
+    assert.equal(added.status, 'added');
+    assert.equal(added.quote?.comment, `Note ${i}`);
   }
-  assert.equal(addDraftQuote(keyA, 'One too many').status, 'limit');
+  assert.equal(addDraftQuote(keyA, 'One too many', 'Overflow').status, 'limit');
   assert.equal(readDraftQuotes(keyA).length, MAX_QUOTES);
 
   removeDraftQuote(keyA, first.quote!.id);

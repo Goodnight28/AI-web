@@ -106,9 +106,10 @@ export function Composer({
   onRemoveQuote,
   inputRef,
   quoteInputRefs,
+  submitRef,
 }: {
   /** `queue`: wait for the end of the current turn instead of joining it */
-  onSend: (text: string, files: File[], queue?: boolean) => Promise<boolean>;
+  onSend: (text: string, files: File[], queue?: boolean, quotesOverride?: DraftQuote[]) => Promise<boolean>;
   onStop?: () => void;
   running: boolean;
   commands: SlashCommand[];
@@ -129,6 +130,7 @@ export function Composer({
   onRemoveQuote?: (id: string) => void;
   inputRef?: React.MutableRefObject<HTMLTextAreaElement | null>;
   quoteInputRefs?: React.MutableRefObject<Map<string, HTMLTextAreaElement>>;
+  submitRef?: React.MutableRefObject<((opts?: { queue?: boolean; quotesOverride?: DraftQuote[] }) => Promise<boolean>) | null>;
 }) {
   const [text, setText] = useDraft(draftKey);
   const goalDraft = goal?.draft;
@@ -280,29 +282,40 @@ export function Composer({
     }
   }
 
-  async function submit(queue = false) {
+  async function submit(queue = false, quotesOverride?: DraftQuote[]): Promise<boolean> {
     const t = inputText.trim();
     if (goalDraft) {
-      if (!t || sending || goal!.saving || voice !== 'idle') return;
+      if (!t || sending || goal!.saving || voice !== 'idle') return false;
       setSending(true);
-      try { await goal!.submit(onCreateGoal); }
-      finally { setSending(false); }
-      return;
+      try {
+        await goal!.submit(onCreateGoal);
+        return true;
+      } finally {
+        setSending(false);
+      }
     }
-    if ((!t && !hasQuoteComments && !attachments.length) || attachmentsTooLarge || sending || voice === 'starting' || voice === 'recording') return;
+    const effectiveQuotes = quotesOverride ?? quotes;
+    const effectiveHasQuoteComments = Boolean(effectiveQuotes && effectiveQuotes.some((q) => Boolean(q.comment?.trim())));
+    if ((!t && !effectiveHasQuoteComments && !attachments.length) || attachmentsTooLarge || sending || voice === 'starting' || voice === 'recording') {
+      return false;
+    }
     setSending(true);
     try {
-      const ok = await onSend(t, attachments.map((item) => item.file), queue && running);
+      const ok = await onSend(t, attachments.map((item) => item.file), queue && running, quotesOverride);
       if (ok) {
         setText('');
         previews.current.forEach((url) => URL.revokeObjectURL(url));
         previews.current.clear();
         setAttachments([]);
       }
+      return ok;
     } finally {
       setSending(false);
     }
   }
+
+  if (submitRef) submitRef.current = (opts) => submit(Boolean(opts?.queue), opts?.quotesOverride);
+  useEffect(() => () => { if (submitRef) submitRef.current = null; }, [submitRef]);
 
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (suggestions.length) {
@@ -393,9 +406,20 @@ export function Composer({
   }
 
   function onQuoteKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === 'Enter' && !e.shiftKey && !coarse && !e.nativeEvent.isComposing) {
+    if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
+    if (e.metaKey || e.ctrlKey) {
       e.preventDefault();
-      void submit(e.metaKey || e.ctrlKey);
+      void submit(false);
+      return;
+    }
+    if (!e.shiftKey && !coarse) {
+      e.preventDefault();
+      const input = ta.current;
+      if (input) {
+        input.focus();
+        const end = input.value.length;
+        input.setSelectionRange(end, end);
+      }
     }
   }
 
