@@ -47,7 +47,7 @@ export interface Config {
   /** Separate bot for chat notifications and replies (`claude-web chatbot`). */
   chatBot: TelegramBinding;
   claudePath: string;
-  /** Codex CLI pinned by deploy/install-codex.sh. */
+  /** Codex CLI managed by deploy/install-codex.sh; the default installation updates automatically. */
   codexPath: string;
   /** Default working directory on the Mac connected via the private reverse SSH socket. */
   codexMac?: { cwd: string };

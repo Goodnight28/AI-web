@@ -59,9 +59,13 @@
 
 ## Подводные камни
 
-- Codex (`server/src/codex/`): CLI **0.164.0** закреплён в `version.ts`, устанавливается целиком (включая
-  `codex-code-mode-host` и `codex-resources`) через `bash deploy/install-codex.sh`. Одного `bin/codex` недостаточно.
-  Типы протокола обновлять тем же CLI: `cd server && npm run codex:types` (с временным `CODEX_HOME`).
+- Codex (`server/src/codex/`): CLI без закрепления версии: `deploy/install-codex.sh` ставит последний стабильный
+  `@openai/codex` целиком (включая `codex-code-mode-host` и `codex-resources`). Одного `bin/codex` недостаточно.
+  Стандартная установка проверяется при запуске сервера и каждый час; отдельный `codexPath` обновляется владельцем.
+  Версии лежат в `codex-releases/`, `codex` — атомарно заменяемый симлинк. Работающий CLI и помощники сохраняются;
+  app-server меняется, когда у него не осталось чатов. Список моделей приходит из `model/list`, без локального списка.
+  Типы протокола — снимок для разработки, не ограничение версии CLI; обновлять: `cd server && npm run codex:types`
+  (с временным `CODEX_HOME`). После обновления типов проверять совместимость и тесты.
   Боевой app-server всегда с `CODEX_HOME=<DATA_DIR>/codex-home`, не `~/.codex`. Живые эксперименты — только с временным
   `CODEX_HOME`; токены / `auth.json` не копировать и не логировать. Вход пользователя — «Настройки → Codex», код устройства.
   Тесты — на `fake-appserver.ts`: массив последовательных шагов либо `{mode:'byMethod', handlers:{...}}`;

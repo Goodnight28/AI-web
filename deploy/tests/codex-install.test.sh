@@ -4,7 +4,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SCRIPT="$HERE/../install-codex.sh"
-VERSION="$(sed -n "s/^export const CODEX_VERSION = '\([^']*\)';.*/\1/p" "$HERE/../../server/src/codex/version.ts")"
+VERSION=0.177.4
 ORIG_PATH="$PATH"
 fails=0
 
@@ -13,17 +13,19 @@ setup() {
   mkdir -p "$T/stubs"
   export CLAUDE_WEB_DATA_DIR="$T/data" PATH="$T/stubs:$ORIG_PATH"
   unset CODEX_INSTALL_ARCH
+  export CODEX_TEST_VERSION="$VERSION"
   : > "$T/npm.log"
   # npm pack <spec>: кладёт в cwd tgz с бинарём для обеих платформ, как настоящий пакет
   cat > "$T/stubs/npm" <<STUB
 #!/usr/bin/env bash
 echo "\$*" >> "$T/npm.log"
+if [ "\$1" = view ]; then echo "\$CODEX_TEST_VERSION"; exit 0; fi
 [ "\$1" = pack ] || exit 1
 spec="\${@: -1}"
 w="\$(mktemp -d)"
 for tr in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
   mkdir -p "\$w/package/vendor/\$tr/bin"
-  printf '#!/bin/sh\necho "codex-cli fake %s"\n' "\$spec" > "\$w/package/vendor/\$tr/bin/codex"
+  printf '#!/bin/sh\necho "codex-cli %s"\n' "\$CODEX_TEST_VERSION" > "\$w/package/vendor/\$tr/bin/codex"
   printf '#!/bin/sh\necho helper\n' > "\$w/package/vendor/\$tr/bin/codex-code-mode-host"
   mkdir -p "\$w/package/vendor/\$tr/codex-resources/voice/bin"
   printf '#!/bin/sh\n' > "\$w/package/vendor/\$tr/codex-resources/voice/bin/codex-voice-host"
@@ -45,7 +47,7 @@ test_installs_binary() {
   [[ -x "$bin" ]] || fail "binary missing or not executable"
   assert_eq "$(grep -c "pack.*@openai/codex@$VERSION-linux-x64\$" "$T/npm.log")" 1 "npm pack call"
   assert_eq "$(cat "$T/data/codex/VERSION")" "$VERSION" "VERSION file"
-  grep -q "$VERSION-linux-x64" "$bin" || fail "binary is not from the x64 package"
+  [[ -L "$T/data/codex" ]] || fail "installation is not a versioned symlink"
 }
 
 test_installs_helpers_next_to_binary() {
@@ -56,11 +58,12 @@ test_installs_helpers_next_to_binary() {
 }
 
 test_old_layout_is_reinstalled() {
-  CODEX_INSTALL_ARCH=x86_64 bash "$SCRIPT" > /dev/null 2>&1
-  rm -rf "$T/data/codex/bin/codex-code-mode-host" "$T/data/codex/codex-package.json" "$T/data/codex/codex-resources"
-  : > "$T/npm.log"
-  CODEX_INSTALL_ARCH=x86_64 bash "$SCRIPT" > /dev/null 2>&1
-  assert_eq "$(wc -l < "$T/npm.log" | tr -d ' ')" 1 "npm calls for an install without helpers"
+  mkdir -p "$T/data/codex/bin"
+  printf '#!/bin/sh\necho old\n' > "$T/data/codex/bin/codex"
+  chmod +x "$T/data/codex/bin/codex"
+  echo "$VERSION" > "$T/data/codex/VERSION"
+  CODEX_INSTALL_ARCH=x86_64 bash "$SCRIPT" > /dev/null 2> "$T/err" || fail "exit $?"
+  assert_eq "$(grep -c '^pack' "$T/npm.log")" 1 "npm downloads for legacy install"
   [[ -x "$T/data/codex/bin/codex-code-mode-host" ]] || fail "helper not restored"
 }
 
@@ -73,16 +76,17 @@ test_second_run_downloads_nothing() {
   CODEX_INSTALL_ARCH=x86_64 bash "$SCRIPT" > /dev/null 2>&1
   : > "$T/npm.log"
   CODEX_INSTALL_ARCH=x86_64 bash "$SCRIPT" > /dev/null 2> "$T/err" || fail "exit $?"
-  assert_eq "$(wc -l < "$T/npm.log" | tr -d ' ')" 0 "npm calls on rerun"
+  assert_eq "$(grep -c '^view' "$T/npm.log")" 1 "latest release checked on rerun"
+  assert_eq "$(grep -c '^pack' "$T/npm.log")" 0 "no download on rerun"
 }
 
 test_other_version_reinstalls() {
   CODEX_INSTALL_ARCH=x86_64 bash "$SCRIPT" > /dev/null 2>&1
-  echo 0.0.1 > "$T/data/codex/VERSION"
+  export CODEX_TEST_VERSION=0.178.0
   : > "$T/npm.log"
   CODEX_INSTALL_ARCH=x86_64 bash "$SCRIPT" > /dev/null 2>&1
-  assert_eq "$(wc -l < "$T/npm.log" | tr -d ' ')" 1 "npm calls after version change"
-  assert_eq "$(cat "$T/data/codex/VERSION")" "$VERSION" "VERSION file"
+  assert_eq "$(grep -c '^pack' "$T/npm.log")" 1 "npm download after version change"
+  assert_eq "$(cat "$T/data/codex/VERSION")" "$CODEX_TEST_VERSION" "new VERSION file"
 }
 
 test_unsupported_arch_fails() {
@@ -97,6 +101,43 @@ test_failed_download_leaves_nothing() {
   CODEX_INSTALL_ARCH=x86_64 bash "$SCRIPT" > /dev/null 2>&1 && fail "expected failure"
   [[ -e "$T/data/codex/bin/codex" || -e "$T/data/codex/VERSION" ]] && fail "partial install left"
   return 0
+}
+
+test_failed_upgrade_keeps_previous_installation() {
+  CODEX_INSTALL_ARCH=x86_64 bash "$SCRIPT" > /dev/null 2>&1
+  local previous
+  previous="$(readlink "$T/data/codex")"
+  printf '#!/bin/sh\nif [ "$1" = view ]; then echo 0.178.0; else exit 1; fi\n' > "$T/stubs/npm"
+  CODEX_INSTALL_ARCH=x86_64 bash "$SCRIPT" > /dev/null 2>&1 && fail "expected failed download"
+  assert_eq "$(readlink "$T/data/codex")" "$previous" "previous symlink preserved"
+  assert_eq "$(cat "$T/data/codex/VERSION")" "$VERSION" "previous version preserved"
+  [[ -x "$T/data/codex/bin/codex-code-mode-host" ]] || fail "previous helpers removed"
+}
+
+test_running_legacy_release_is_preserved_and_unused_releases_are_removed() {
+  mkdir -p "$T/data/codex/bin" "$T/data/codex-releases/obsolete/bin"
+  cp /bin/sleep "$T/data/codex/bin/codex"
+  "$T/data/codex/bin/codex" 60 &
+  local running=$!
+  # Confirm exec before the installer snapshots /proc.
+  for attempt in {1..100}; do
+    [[ "$(readlink "/proc/$running/exe")" = "$T/data/codex/bin/codex" ]] && break
+    sleep 0.01
+  done
+  CODEX_INSTALL_ARCH=x86_64 bash "$SCRIPT" > /dev/null 2> "$T/err" || fail "install failed"
+  local executable
+  executable="$(readlink "/proc/$running/exe")"
+  [[ "$executable" = "$T/data/codex-releases/legacy-"* ]] || fail "running release was deleted: $executable"
+  [[ -x "$executable" ]] || fail "running executable removed"
+  [[ ! -e "$T/data/codex-releases/obsolete" ]] || fail "unused release not removed"
+  kill "$running"
+  wait "$running" 2>/dev/null || true
+}
+
+test_prerelease_tag_is_rejected_without_replacing_installation() {
+  export CODEX_TEST_VERSION=0.178.0-beta.1
+  CODEX_INSTALL_ARCH=x86_64 bash "$SCRIPT" > /dev/null 2>&1 && fail "expected invalid version rejection"
+  [[ ! -e "$T/data/codex" ]] || fail "prerelease was installed"
 }
 
 for t in $(declare -F | awk '{print $3}' | grep '^test_'); do

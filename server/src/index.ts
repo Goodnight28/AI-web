@@ -46,7 +46,7 @@ import { CodexHost } from './codex/host.ts';
 import { registerProviderInstallRoutes } from './provider-install.ts';
 import { ComputerManager } from './computer/manager.ts';
 import { registerComputerControl, registerComputerRoutes } from './computer/routes.ts';
-import { CODEX_VERSION } from './codex/version.ts';
+import { CodexAutoUpdater } from './codex/auto-update.ts';
 import { codexConfigArgs, codexThreadConfig, projectSkillRoot, syncCodexEnv } from './codex/env-sync.ts';
 import { CodexAccount } from './codex/account.ts';
 import { CodexTitles } from './codex/titles.ts';
@@ -186,6 +186,7 @@ function watchCodexHistory(srv: AppServer) {
 codexHost.onRestart((srv) => {
   codexCatalog.sync();
   codexAccount.sync();
+  void codexAccount.publishOverview(() => codexHost.ensure());
   codexTitles.sync();
   // подписка живёт, пока жив этот процесс
   watchCodexHistory(srv);
@@ -1040,7 +1041,11 @@ async function codexBootstrap() {
 fs.rmSync(path.join(LOGIN_BROWSER_DIR, 'sessions'), { recursive: true, force: true });
 const claudeLogin = new ClaudeLogin(() => claudeExecutable(config.claudePath) ?? config.claudePath);
 const stopCodexInstall = registerProviderInstallRoutes(app, {
-  name: 'Codex', binary: () => config.codexPath, defaultPath: DEFAULT_CONFIG.codexPath, versionOutput: `codex-cli ${CODEX_VERSION}`,
+  name: 'Codex', binary: () => config.codexPath, defaultPath: DEFAULT_CONFIG.codexPath,
+});
+const codexAutoUpdater = new CodexAutoUpdater({
+  binary: () => config.codexPath, defaultPath: DEFAULT_CONFIG.codexPath, dataDir: DATA_DIR,
+  onUpdated: () => codexHost.reloadWhenUnused(),
 });
 const stopGeminiInstall = registerProviderInstallRoutes(app, {
   name: 'Gemini', binary: () => config.geminiPath, defaultPath: DEFAULT_CONFIG.geminiPath,
@@ -2603,6 +2608,7 @@ chatbot.start();
 void team.start();
 scheduler.start();
 serverUpdater.start();
+codexAutoUpdater.start();
 fs.rmSync(CONTROL_SOCKET, { force: true }); // left by the previous run
 await control.listen({ path: CONTROL_SOCKET });
 fs.chmodSync(CONTROL_SOCKET, 0o600);
@@ -2610,6 +2616,7 @@ await app.listen({ host: config.host, port: config.port });
 console.log(`claude-web listening on http://${config.host}:${config.port}`);
 
 function shutdown() {
+  codexAutoUpdater.stop();
   serverUpdater.stop();
   computers.stop();
   stopCodexInstall();

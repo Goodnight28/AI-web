@@ -101,11 +101,10 @@ export const ENGINE_NAMES: Record<Engine, string> = { claude: 'Claude', codex: '
 
 /** Models, modes and effort levels the given engine offers; Codex ones are absent on a server without Codex. */
 export function engineData(boot: Bootstrap | null | undefined, engine: Engine): { models: ModelInfo[]; modes: PermissionMode[] } {
-  if (engine === 'codex') return { models: boot?.codex?.models.filter((m) => CODEX_MODELS.has(m.value)) ?? NO_MODELS, modes: boot?.codex?.modes ?? NO_MODES };
+  if (engine === 'codex') return { models: boot?.codex?.models ?? NO_MODELS, modes: boot?.codex?.modes ?? NO_MODES };
   if (engine === 'gemini') return { models: boot?.gemini?.models ?? NO_MODELS, modes: boot?.gemini?.modes ?? NO_MODES };
   return { models: boot?.models ?? NO_MODELS, modes: boot?.modes ?? NO_MODES };
 }
-const CODEX_MODELS = new Set(['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.1-terra', 'gpt-6-luna']);
 const NO_MODELS: ModelInfo[] = [];
 const NO_MODES: PermissionMode[] = [];
 

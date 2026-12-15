@@ -952,3 +952,11 @@ test('personal sidebar groups all team chats under one collapsible team section 
     ['team-wt-1', 'team-wt-2', 'team-direct'],
   );
 });
+
+test('Codex picker follows the server catalog, including new and unknown model IDs', async () => {
+  const { engineData } = await moduleOf('format');
+  const models = [{ value: 'gpt-6.3-astra' }, { value: 'gpt-6.2-sol' }, { value: 'future-model' }];
+  const boot = { codex: { models, modes: ['default'] } };
+  assert.equal(engineData(boot, 'codex').models, models);
+  assert.deepEqual(engineData(undefined, 'codex').models, []);
+});

@@ -32,6 +32,7 @@ export class CodexHost {
   private srv: AppServer | null = null;
   private startedAt = 0;
   private starting: Promise<AppServer> | null = null;
+  private reloadPending = false;
   private runners = new Map<string, HostedRunner>();
   private stopped = false;
   private attempt = 0;
@@ -60,8 +61,26 @@ export class CodexHost {
     return this.launch();
   }
 
+  /** Adopt an updated CLI after all hosted chats have closed; active chats keep their process. */
+  reloadWhenUnused(): void {
+    if (this.stopped || (!this.srv && !this.starting)) return;
+    this.reloadPending = true;
+    if (!this.runners.size && !this.starting) void this.launch().catch((e) => {
+      console.error('[codex] обновление процесса:', e instanceof Error ? e.message : e);
+    });
+  }
+
   private launch(): Promise<AppServer> {
     if (this.stopped) return Promise.reject(new Error('Codex остановлен'));
+    if (this.reloadPending && !this.runners.size && !this.starting) {
+      this.reloadPending = false;
+      const old = this.srv;
+      this.srv = null;
+      old?.stop();
+      for (const h of [...this.stopHandlers]) {
+        try { h(); } catch (e) { console.error('[codex] обработчик остановки:', e); }
+      }
+    }
     const cur = this.server();
     if (cur) return Promise.resolve(cur);
     if (this.starting) return this.starting;
@@ -77,6 +96,10 @@ export class CodexHost {
     this.clearTimer();
     const p = this.spawn().finally(() => {
       if (this.starting === p) this.starting = null;
+      // Let callers awaiting this launch register their runners before considering replacement.
+      if (this.reloadPending) setImmediate(() => {
+        if (this.reloadPending) this.reloadWhenUnused();
+      }).unref();
     });
     this.starting = p;
     return p;
@@ -194,6 +217,7 @@ export class CodexHost {
 
   unregisterRunner(threadId: string, r?: HostedRunner): void {
     if (!r || this.runners.get(threadId) === r) this.runners.delete(threadId);
+    if (this.reloadPending) this.reloadWhenUnused();
   }
 
   private async route(method: string, params: any): Promise<unknown> {

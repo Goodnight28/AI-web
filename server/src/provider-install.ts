@@ -14,10 +14,9 @@ interface ProviderInstall {
   name: 'Codex' | 'Gemini';
   binary: () => string;
   defaultPath: string;
-  versionOutput?: string;
 }
 
-export function registerProviderInstallRoutes(app: FastifyInstance, { name, binary, defaultPath, versionOutput }: ProviderInstall) {
+export function registerProviderInstallRoutes(app: FastifyInstance, { name, binary, defaultPath }: ProviderInstall) {
   const provider = name.toLowerCase();
   const endpoint = `/api/${provider}/install`;
   const script = path.join(DEPLOY_DIR, `install-${provider}.sh`);
@@ -70,7 +69,7 @@ export function registerProviderInstallRoutes(app: FastifyInstance, { name, bina
         try {
           if (code !== 0) throw new Error('Install failed');
           const { stdout } = await findVersion(binary(), ['--version'], { timeout: 5000 });
-          if (!stdout.trim() || (versionOutput && stdout.trim() !== versionOutput)) throw new Error('Unexpected version');
+          if (!stdout.trim()) throw new Error('Unexpected version');
         } catch { failure ??= `Не удалось установить ${name}. Попробуйте ещё раз.`; }
         finally { child = undefined; }
       })();

@@ -183,6 +183,7 @@ export class CodexAccount {
     if (this.subscribed?.server === server) return;
     this.subscribed?.off();
     this.subscribed = null;
+    this.invalidate();
     // новый app-server: незавершённый вход старого уже не придёт
     this.login = null;
     this.early = null;
@@ -458,13 +459,21 @@ export class CodexAccount {
     return { loggedIn: this.loggedIn, limits: on ? this.limits : null, models: on ? this.modelList : [] };
   }
 
+  /** Refresh and publish the catalog after replacing app-server, including for already open tabs. */
+  async publishOverview(ensure: () => Promise<unknown>): Promise<void> {
+    await this.overview(ensure);
+    const pending = this.refreshing;
+    if (pending) await pending;
+    if (!this.closed && this.loggedIn !== null) this.emit({ kind: 'codex', loggedIn: this.loggedIn, limits: this.loggedIn ? this.limits : null, models: this.loggedIn ? this.modelList : [] });
+  }
+
   /** Читает устаревшее; если за время чтения эпоха сменилась, результат отбрасывается и чтение идёт заново. */
   private async refresh(ensure: () => Promise<unknown>): Promise<void> {
     try {
       await ensure();
       for (let i = 0; i < 3 && !this.closed; i++) {
-        const ep = this.epoch;
         this.sync();
+        const ep = this.epoch;
         await this.refreshOnce(ep);
         if (this.epoch === ep) return;
       }

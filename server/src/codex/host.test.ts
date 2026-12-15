@@ -319,3 +319,55 @@ test('ensure во время паузы запускает сразу и сни�
     done();
   }
 });
+
+test('CLI update waits for hosted chats, then starts a new process and notifies lifecycle listeners', async () => {
+  const { host, launches, done } = setup([[], []]);
+  try {
+    const first = await host.ensure();
+    let stops = 0;
+    host.onStop(() => { stops++; });
+    const runner = { onServerRequest: async () => ({}) };
+    host.registerRunner('active', runner);
+    host.reloadWhenUnused();
+    assert.equal(await host.ensure(), first);
+    assert.equal(launches().length, 1);
+    host.unregisterRunner('active', { onServerRequest: async () => ({}) });
+    assert.equal(await host.ensure(), first, 'unregistering a different runner must not allow replacement');
+    host.unregisterRunner('active', runner);
+    const second = await host.ensure();
+    assert.notEqual(second, first);
+    assert.equal(launches().length, 2);
+    assert.equal(stops, 1);
+  } finally { done(); }
+});
+
+test('CLI update replaces an unused process and does not start an unused host', async () => {
+  const { host, launches, done } = setup([[], []]);
+  try {
+    host.reloadWhenUnused();
+    assert.equal(launches().length, 0);
+    const first = await host.ensure();
+    host.reloadWhenUnused();
+    assert.notEqual(await host.ensure(), first);
+    assert.equal(launches().length, 2);
+    host.stop();
+    host.reloadWhenUnused();
+    assert.equal(launches().length, 2);
+  } finally { done(); }
+});
+
+test('update during startup lets the awaiting caller register its chat before replacement', async () => {
+  const { host, launches, done } = setup([[], []]);
+  try {
+    const starting = host.ensure();
+    host.reloadWhenUnused();
+    const first = await starting;
+    host.registerRunner('new-chat', { onServerRequest: async () => ({}) });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(await host.ensure(), first);
+    assert.equal(launches().length, 1);
+    host.unregisterRunner('new-chat');
+    assert.notEqual(await host.ensure(), first);
+    assert.equal(launches().length, 2);
+  } finally { done(); }
+});

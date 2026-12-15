@@ -709,3 +709,19 @@ test('browser login rejects URLs outside the OpenAI authorization hosts', async 
   ]);
   try { await assert.rejects(acc.startBrowserLogin(), /страниц/); } finally { done(); }
 });
+
+test('replacing app-server invalidates the cached models and publishes its new catalog to open tabs', async (t) => {
+  const previous = await prime();
+  const next = stub();
+  t.after(() => { previous.acc.stop(); next.acc.stop(); });
+  next.auto['account/read'] = LOGGED;
+  next.auto['account/rateLimits/read'] = LIMITS;
+  next.auto['model/list'] = { data: [model({ model: 'gpt-6.3-astra' })], nextCursor: null };
+  previous.acc['server'] = () => next.acc['server']();
+  previous.acc.sync();
+  await previous.acc.publishOverview(ensureNoop);
+  const event = previous.events.findLast((e) => e.kind === 'codex');
+  assert.equal(event?.kind, 'codex');
+  assert.equal(event?.kind === 'codex' && event.models[0]?.value, 'gpt-6.3-astra');
+  assert.equal(next.count('model/list'), 1);
+});

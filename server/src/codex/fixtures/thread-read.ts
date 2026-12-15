@@ -36,6 +36,7 @@ export const threadRead = {
       {
         id: 't1',
         rootTurnId: null,
+        clientTurnId: null,
         items: [
           {
             type: 'userMessage',
@@ -89,6 +90,7 @@ export const threadRead = {
           },
           {
             type: 'agentMessage',
+            moderation: null,
             id: 'am1',
             text: 'Готово',
             phase: null,
@@ -107,6 +109,7 @@ export const threadRead = {
       {
         id: 't2',
         rootTurnId: null,
+        clientTurnId: null,
         items: [
           {
             type: 'userMessage',
@@ -151,6 +154,7 @@ export const threadRead = {
           },
           {
             type: 'mcpToolCall',
+            environmentId: null,
             id: 'mcp1',
             server: 'docs',
             tool: 'search',
@@ -221,6 +225,7 @@ export const threadRead = {
           },
           {
             type: 'agentMessage',
+            moderation: null,
             id: 'am2',
             text: 'Сделано',
             phase: null,
