@@ -2,9 +2,10 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID } from 'node:crypto';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { IndexCache } from './transcripts.ts';
 import { TeamSync } from './team/sync.ts';
 import { TeamProject } from './team/project.ts';
 import { forkPrompt, sharedText } from './team/project-types.ts';
@@ -172,4 +173,39 @@ test('team chats persist engine across sync, backfill legacy chats without bumpi
   assert.equal(sync.renameIfUnnamed('codex-local', 'Позднее автоназвание'), false);
   await sync.flush();
   assert.equal(project.run(1, 1, { action: 'read', id: codexSummary.id }).chat!.title, 'Ручное название');
+});
+
+test('TeamSync uploads chats read through IndexCache.window() with engine metadata', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'sync-index-'));
+  const project = new TeamProject(join(root, 'project.sqlite'));
+  const transcript = join(root, 'chat.jsonl');
+  writeFileSync(transcript, [
+    JSON.stringify({ type: 'user', uuid: 'u1', parentUuid: null, timestamp: '2026-12-15T14:00:00.000Z', message: { role: 'user', content: 'Выбор ветки для worktree' } }),
+    JSON.stringify({ type: 'assistant', uuid: 'a1', parentUuid: 'u1', timestamp: '2026-12-15T14:00:05.000Z', message: { role: 'assistant', content: [{ type: 'text', text: 'Сделаем выбор базовой ветки.' }] } }),
+  ].join('\n') + '\n');
+
+  const indexes = new IndexCache();
+  const sync = new TeamSync(
+    join(root, 'links.json'),
+    async id => {
+      assert.equal(id, 'local-gemini');
+      const idx = await indexes.get(transcript);
+      const win = await idx.window({ tail: 2000 });
+      return { items: win.items, start: win.start, engine: 'gemini' };
+    },
+    async body => project.run(1, 1, body),
+  );
+  t.after(() => { sync.close(); project.close(); rmSync(root, { recursive: true, force: true }); });
+
+  const repo = String(project.run(1, 1, { action: 'addRepo', name: 'AI-web' }).repo!.id);
+  sync.track('local-gemini', 'Git Worktree Branch Selection', repo, 'gemini');
+  await sync.flush();
+
+  assert.equal(sync.delayed, 0);
+  const chats = project.run(1, 1, { action: 'list' }).chats!;
+  assert.equal(chats.length, 1);
+  assert.equal(chats[0].title, 'Git Worktree Branch Selection');
+  assert.equal(chats[0].repo, repo);
+  assert.equal(chats[0].engine, 'gemini');
+  assert.equal(chats[0].count, 2);
 });
