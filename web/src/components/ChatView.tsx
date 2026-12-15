@@ -960,7 +960,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
       const r = await api.post<{ id: string; forked?: boolean }>(`/api/sessions/${id}/send`, {
         text: composed,
         uuid: msgUuid,
-        queue: queue || undefined,
+        queue: Boolean(queue),
         images,
         files,
         fork: session?.live ? true : undefined,
@@ -1040,7 +1040,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     }
     setQuickSendingQuote(true);
     try {
-      const ok = (await composerSubmitRef.current?.({ queue: false, quotesOverride: merged.quotes })) ?? false;
+      const ok = (await composerSubmitRef.current?.({ quotesOverride: merged.quotes })) ?? false;
       if (ok) selectionQuote.dismiss(true);
     } finally {
       setQuickSendingQuote(false);
@@ -1256,6 +1256,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
       <Composer
         draftKey={draftKey}
         mac={mac}
+        engine={engine}
         onSend={(text, files, queue, quotesOverride) => send(text, files, queue, quotesOverride)}
         onStop={running ? interrupt : undefined}
         running={running}

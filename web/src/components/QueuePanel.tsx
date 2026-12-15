@@ -50,7 +50,12 @@ export function QueuePanel({
               {m.files?.length ? <span className="muted"> {(mainText || quotes.length > 0) && '· '}{m.files.map((file) => file.name).join(', ')}</span> : null}
               {m.images > 0 && <span className="muted"> · {m.images} изобр.</span>}
             </span>
-            <button className="link-btn" disabled={busy === m.uuid} onClick={() => void act(m.uuid, onNow)}>
+            <button
+              className="link-btn"
+              disabled={busy === m.uuid}
+              onClick={() => void act(m.uuid, onNow)}
+              title={running ? 'Сразу скорректировать работу агента' : 'Отправить сообщение'}
+            >
               {running ? 'Сейчас' : 'Отправить'}
             </button>
             <button className="icon-btn tiny" disabled={busy === m.uuid} onClick={() => void act(m.uuid, onCancel)} aria-label="Убрать из очереди" title="Убрать из очереди">

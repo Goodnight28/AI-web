@@ -5,6 +5,7 @@ import type { ComputerInfo, ComputerBinding } from './computer/protocol.ts';
 /** Valid values depend on the model and engine; routes check them against the model's list. */
 export type EffortLevel = string;
 export type PermissionMode = 'default' | 'acceptEdits' | 'bypassPermissions' | 'plan' | 'dontAsk' | 'auto';
+export type BusySendMode = 'steer' | 'queue';
 
 export interface SessionSettings {
   computerBinding?: string;
@@ -138,6 +139,8 @@ export interface AppState {
   browserZone?: string;
   /** automatic server update state, release history and post-update "What's new" state */
   updates?: UpdatesState;
+  /** default behavior for messages sent while an agent is working: steer immediately or enqueue */
+  busySendMode?: BusySendMode;
 }
 
 const EMPTY: AppState = {

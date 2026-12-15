@@ -9,6 +9,7 @@ export interface UsageBucket {
 }
 
 export type Engine = 'claude' | 'codex' | 'gemini';
+export type BusySendMode = 'steer' | 'queue';
 
 export interface SessionItem {
   teamChat?: boolean;
@@ -391,6 +392,7 @@ export interface Bootstrap {
   codex?: { configured: boolean; loggedIn: boolean; pending?: true; limits: CodexLimits | null; models: ModelInfo[]; modes: PermissionMode[] };
   gemini?: { configured: boolean; loggedIn: boolean; plan?: string; models: ModelInfo[]; modes: PermissionMode[] };
   updates?: UpdateStatus;
+  busySendMode?: BusySendMode;
 }
 
 /** A site on this host or Tailscale, switched with claude-web-access (see server/src/access.ts). */

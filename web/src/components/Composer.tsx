@@ -1,10 +1,10 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ApiError } from '../lib/api';
 import { isInlineImage, MAX_ATTACHMENTS } from '../lib/attachments';
-import { bytes, uuid } from '../lib/format';
+import { bytes, ENGINE_NAMES, uuid } from '../lib/format';
 import { useStore } from '../lib/store';
 import { toast } from '../lib/toast';
-import type { SlashCommand } from '../lib/types';
+import type { Engine, SlashCommand } from '../lib/types';
 import { startRecording, transcribe, useTranscribing, warmUp, type Recording } from '../lib/voice';
 import { joinText, VoiceSessionError } from '../lib/voice-session';
 import { readDraft, useDraft, writeDraft } from '../lib/drafts';
@@ -101,6 +101,7 @@ export function Composer({
   goal,
   onCreateGoal,
   mac,
+  engine,
   quotes,
   onChangeQuoteComment,
   onRemoveQuote,
@@ -125,6 +126,7 @@ export function Composer({
   goal?: GoalController;
   onCreateGoal?: (patch: GoalPatch) => Promise<boolean>;
   mac?: boolean;
+  engine?: Engine;
   quotes?: DraftQuote[];
   onChangeQuoteComment?: (id: string, comment: string) => void;
   onRemoveQuote?: (id: string) => void;
@@ -154,6 +156,10 @@ export function Composer({
   const ta = useRef<HTMLTextAreaElement | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const voiceAvailable = useStore((s) => Boolean(s.bootstrap?.voice));
+  const busySendMode = useStore((s) => s.busySendMode);
+  const defaultQueue = busySendMode === 'queue';
+  const agentName = engine ? ENGINE_NAMES[engine] : 'Агент';
+  const steerHint = engine === 'gemini' ? 'прервёт текущий шаг и сразу передаст сообщение' : `${agentName} учтёт на ближайшей паузе`;
   const [voiceState, setVoice] = useState<'idle' | 'starting' | 'recording' | 'transcribing'>('idle');
   const transcribing = useTranscribing(draftKey);
   const voice = transcribing ? 'transcribing' : voiceState;
@@ -282,7 +288,7 @@ export function Composer({
     }
   }
 
-  async function submit(queue = false, quotesOverride?: DraftQuote[]): Promise<boolean> {
+  async function submit(queue = defaultQueue, quotesOverride?: DraftQuote[]): Promise<boolean> {
     const t = inputText.trim();
     if (goalDraft) {
       if (!t || sending || goal!.saving || voice !== 'idle') return false;
@@ -314,7 +320,7 @@ export function Composer({
     }
   }
 
-  if (submitRef) submitRef.current = (opts) => submit(Boolean(opts?.queue), opts?.quotesOverride);
+  if (submitRef) submitRef.current = (opts) => submit(opts?.queue ?? defaultQueue, opts?.quotesOverride);
   useEffect(() => () => { if (submitRef) submitRef.current = null; }, [submitRef]);
 
   function onKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
@@ -341,7 +347,8 @@ export function Composer({
     }
     if (e.key === 'Enter' && !e.shiftKey && !coarse && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      void submit(e.metaKey || e.ctrlKey);
+      const alt = e.metaKey || e.ctrlKey;
+      void submit(alt ? !defaultQueue : defaultQueue);
     }
     if (e.key === 'Escape' && goalDraft) { e.preventDefault(); goal!.cancel(); return; }
     if (e.key === 'Escape' && running && onStop && voice !== 'recording') onStop();
@@ -409,7 +416,7 @@ export function Composer({
     if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
     if (e.metaKey || e.ctrlKey) {
       e.preventDefault();
-      void submit(false);
+      void submit(defaultQueue);
       return;
     }
     if (!e.shiftKey && !coarse) {
@@ -612,8 +619,8 @@ export function Composer({
                   }
                 }}
                 disabled={sending || (goalDraft ? goal?.saving || voice !== 'idle' : attachmentsTooLarge) || !hasContent}
-                aria-label={goalDraft ? goalDraft.editing ? 'Сохранить цель' : 'Запустить цель' : running ? 'Отправить сразу' : 'Отправить'}
-                title={coarse ? undefined : goalDraft ? goalDraft.editing ? 'Сохранить цель' : 'Запустить цель' : running ? `Отправить сразу (Enter) · в очередь — ${queueKey}` : 'Отправить (Enter) · перенос — Shift+Enter'}
+                aria-label={goalDraft ? goalDraft.editing ? 'Сохранить цель' : 'Запустить цель' : running ? (defaultQueue ? 'В очередь' : 'Отправить сразу') : 'Отправить'}
+                title={coarse ? undefined : goalDraft ? goalDraft.editing ? 'Сохранить цель' : 'Запустить цель' : running ? (defaultQueue ? `В очередь (Enter) · сразу скорректировать — ${queueKey}` : `Сразу скорректировать (Enter) · в очередь — ${queueKey}`) : 'Отправить (Enter) · перенос — Shift+Enter'}
               >
                 {sending && !goalDraft ? <span className="spinner" /> : <IconSend size={18} />}
               </button>
@@ -633,18 +640,18 @@ export function Composer({
                     {running ? (
                       <>
                         <button role="menuitem" onClick={() => chooseSend(false)}>
-                          Отправить сразу
-                          <span>Claude увидит на ближайшей паузе</span>
+                          Сразу скорректировать{!defaultQueue ? ' · по умолчанию' : ''}
+                          <span>{steerHint}</span>
                         </button>
                         <button role="menuitem" onClick={() => chooseSend(true)}>
-                          В очередь
-                          <span>уйдёт после конца ответа</span>
+                          В очередь{defaultQueue ? ' · по умолчанию' : ''}
+                          <span>уйдёт после завершения ответа</span>
                         </button>
                       </>
                     ) : (
                       <button role="menuitem" onClick={() => chooseSend(false)}>
                         Отправить
-                        <span>Claude сейчас свободен — очередь не нужна</span>
+                        <span>{agentName} сейчас свободен — очередь не нужна</span>
                       </button>
                     )}
                   </div>
