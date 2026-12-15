@@ -1,17 +1,23 @@
 import { useEffect, useState } from 'react';
 import { api } from '../lib/api';
+import { teamChatIndicator } from '../lib/chatStatus';
 import { navigate, type Route } from '../lib/router';
 import { fmtDateTime } from '../lib/format';
+import { markChatSeen, useStore } from '../lib/store';
 import type { SharedChat, TeamRepo } from '../../../server/src/team/project-types';
 import { IconMenu, IconPlus, IconChevron, IconTeam, IconFolder } from './icons';
 import { NewChat } from './NewChat';
 import { TeamSettings } from './TeamSettings';
-import { newTeamChat, projectPath, useTeamSpace } from './TeamSpace';
+import { ChatStatusDot, TeamChatEngine, newTeamChat, projectPath, teamChatEngine, useTeamSpace } from './TeamSpace';
 import { TeamRepository } from './TeamRepository';
 import './TeamProject.css';
 
 export function TeamProject({ onMenu, route }: { onMenu: () => void; route: Extract<Route, { name: 'team' }> }) {
-  const { project, setup, error: networkError, refresh } = useTeamSpace();
+  const { project, teamBaseline, setup, error: networkError, refresh } = useTeamSpace();
+  const sessions = useStore(s => s.sessions);
+  const activity = useStore(s => s.activity);
+  const computerPending = useStore(s => s.computerPending);
+  const seen = useStore(s => s.chatSeen);
   const { creating, from } = route;
   const selected = creating ? from : route.chat;
   const summary = project?.chats.find(c => c.id === selected);
@@ -29,7 +35,11 @@ export function TeamProject({ onMenu, route }: { onMenu: () => void; route: Extr
     if (!selected || summary?.updated === undefined) return;
     let disposed = false;
     api.post<{ chat: SharedChat }>(projectPath, { action: 'read', id: selected }).then(data => {
-      if (!disposed) { setChat(data.chat); setFailure(''); }
+      if (!disposed) {
+        setChat(data.chat);
+        setFailure('');
+        markChatSeen('team:' + data.chat.id, data.chat.updated);
+      }
     }).catch(e => { if (!disposed) setFailure(e.message); });
     return () => { disposed = true; };
   }, [selected, summary?.updated, retry]);
@@ -78,7 +88,10 @@ export function TeamProject({ onMenu, route }: { onMenu: () => void; route: Extr
         {project.delayed > 0 && <p role="status">Не удалось обновить чаты ({project.delayed}). AI-web повторит синхронизацию автоматически.</p>}
         {selected && <div><button className="link-btn" disabled={busy} onClick={back}>← {project.name}</button></div>}
         {missing ? null : chat ? <>
-          <h3>{chat.title}</h3>
+          <h3 className="team-chat-title">
+            <TeamChatEngine engine={teamChatEngine({ engine: chat.engine ?? summary?.engine, localId }, sessions)} size={16} />
+            <span>{chat.title}</span>
+          </h3>
           <p>{repoName(chat.repo)} · {chat.author === project.me ? 'Вы' : chat.author} · {fmtDateTime(chat.updated)} · {chat.count} сообщ.</p>
           <div className="settings-actions">
             {localId && <button className="btn btn-primary" onClick={() => navigate('/s/' + localId)}>Открыть свой чат</button>}
@@ -136,9 +149,22 @@ export function TeamProject({ onMenu, route }: { onMenu: () => void; route: Extr
           </div>
           <div className="card team-project-list">
             {!chats.length && <div className="empty-note"><IconTeam size={18} /> Пока нет общих чатов</div>}
-            {chats.map(c => <button key={c.id} onClick={() => navigate('/team?chat=' + c.id)}>
-              <span><strong>{c.title}</strong><small>{repoName(c.repo)} · {c.author === project.me ? 'Вы' : c.author} · {fmtDateTime(c.updated)} · {c.count} сообщ.</small></span><IconChevron size={18}/>
-            </button>)}
+            {chats.map(c => {
+              const status = teamChatIndicator(c, { activity, computerPending, seen, teamBaseline, active: false });
+              return <button key={c.id} onClick={() => navigate(c.localId ? '/s/' + c.localId : '/team?chat=' + c.id)}>
+                <span className="team-project-chat">
+                  <strong className="team-chat-title">
+                    <TeamChatEngine engine={teamChatEngine(c, sessions)} />
+                    <span>{c.title}</span>
+                  </strong>
+                  <small>{repoName(c.repo)} · {c.author === project.me ? 'Вы' : c.author} · {fmtDateTime(c.updated)} · {c.count} сообщ.</small>
+                </span>
+                <span className="team-project-chat-end">
+                  <ChatStatusDot status={status} />
+                  <IconChevron size={18}/>
+                </span>
+              </button>;
+            })}
           </div>
         </>}
       </>}

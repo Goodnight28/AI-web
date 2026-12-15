@@ -823,3 +823,32 @@ test('team chat sync strips private fields, synthetic turns, tools and reasoning
   assert.doesNotMatch(forkPrompt(messages, 'Проверь'), /private/);
   assert.ok(forkPrompt(messages, 'Проверь').endsWith('Проверь'));
 });
+
+test('chat status indicators prioritize user action, agent running, and unread reply for personal and team chats', async () => {
+  const { localChatIndicator, teamChatIndicator } = await moduleOf('chatStatus');
+
+  // Priority: waiting (yellow) > running (gray blinking) > replied (blue) > null.
+  assert.equal(localChatIndicator({ status: 'requires_action', pending: 1, repliedAt: 500 }, 0, 0, false), 'waiting');
+  assert.equal(localChatIndicator({ status: 'running', pending: 0 }, 1, 0, false), 'waiting', 'computer pending request requires action');
+  assert.equal(localChatIndicator({ status: 'running', pending: 0, repliedAt: 500 }, 0, 0, false), 'running');
+  assert.equal(localChatIndicator({ status: 'starting', pending: 0 }, 0, 0, false), 'running');
+  assert.equal(localChatIndicator({ status: 'idle', pending: 0, repliedAt: 500 }, 0, 100, false), 'replied');
+  assert.equal(localChatIndicator({ status: 'idle', pending: 0, repliedAt: 500 }, 0, 500, false), null, 'seen reply clears blue dot');
+  assert.equal(localChatIndicator({ status: 'idle', pending: 0, repliedAt: 500 }, 0, 0, true), null, 'currently open chat shows no unread dot');
+  assert.equal(localChatIndicator({ status: 'requires_action', pending: 1 }, 0, 999, true), 'waiting', 'waiting still shows even when open');
+
+  // Team chats: own chats use local activity; teammates' chats mark newer updates until seen.
+  const base = {
+    activity: { local1: { status: 'running', pending: 0 }, local2: { status: 'idle', pending: 0, repliedAt: 200 } },
+    computerPending: {},
+    seen: { local2: 100, 'team:peer-seen': 300 },
+    teamBaseline: 250,
+    active: false,
+  };
+  assert.equal(teamChatIndicator({ id: 'shared-1', localId: 'local1', updated: 100 }, base), 'running');
+  assert.equal(teamChatIndicator({ id: 'shared-2', localId: 'local2', updated: 100 }, base), 'replied');
+  assert.equal(teamChatIndicator({ id: 'peer-old', updated: 200 }, base), null);
+  assert.equal(teamChatIndicator({ id: 'peer-new', updated: 260 }, base), 'replied');
+  assert.equal(teamChatIndicator({ id: 'peer-seen', updated: 300 }, base), null);
+  assert.equal(teamChatIndicator({ id: 'peer-new', updated: 260 }, { ...base, active: true }), null);
+});

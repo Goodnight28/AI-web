@@ -15,7 +15,7 @@ export const geminiHistory = {
     return Object.entries(state.data.geminiChats ?? {}).map(([id, chat]) => ({
       id, engine: 'gemini', cwd: chat.cwd, projectDir: chat.cwd, title: chat.title || chat.firstPrompt || 'Чат Gemini',
       firstPrompt: chat.firstPrompt, lastPrompt: chat.lastPrompt, prompts: chat.prompts, createdAt: chat.createdAt, updatedAt: chat.updatedAt,
-      titleSource: chat.title ? 'custom' : chat.firstPrompt ? 'prompt' : 'none',
+      titleSource: chat.title ? (chat.titleSource ?? 'custom') : chat.firstPrompt ? 'prompt' : 'none',
       contextTokens: chat.context?.used, contextWindow: chat.context?.size,
       cost: 0, tokens: { cost: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, size: 0,
     }));
@@ -51,7 +51,16 @@ export const geminiHistory = {
     const chat = find(id);
     if (!chat) throw new Error('Чат Gemini не найден');
     chat.title = title;
+    chat.titleSource = 'custom';
     state.save();
+  },
+  renameIfUnnamed(id: string, title: string, source: 'ai' | 'custom' = 'ai'): boolean {
+    const chat = find(id);
+    if (!chat || chat.title) return false;
+    chat.title = title;
+    chat.titleSource = source;
+    state.save();
+    return true;
   },
   append(id: string, entry: { uuid: string } & Record<string, unknown>, prompt?: string) {
     const chat = find(id);

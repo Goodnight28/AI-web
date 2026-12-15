@@ -96,3 +96,76 @@ test('legacy team chats remain unassigned and a chat cannot switch repositories 
   sync(id, second);
   assert.equal(read(id), repo);
 });
+
+test('team chats persist engine across sync, backfill legacy chats without bumping updated, and reject invalid engines', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'engines-'));
+  const file = join(root, 'project.sqlite');
+  const old = new DatabaseSync(file);
+  const legacyId = randomUUID();
+  old.exec('CREATE TABLE chats(id TEXT PRIMARY KEY, title TEXT, author INTEGER, updated INTEGER, count INTEGER, messages TEXT, repo TEXT)');
+  old.prepare('INSERT INTO chats VALUES (?, ?, 1, 12345, 1, ?, NULL)').run(
+    legacyId, 'Legacy', JSON.stringify([{ role: 'user', text: 'Hello' }]),
+  );
+  old.close();
+
+  const project = new TeamProject(file);
+  const linksFile = join(root, 'links.json');
+  const sync = new TeamSync(
+    linksFile,
+    async id => ({
+      start: 0,
+      engine: id === 'legacy-local' ? 'gemini' : 'codex',
+      items: [{ kind: 'user', uuid: 'u1', seq: 0, text: id === 'legacy-local' ? 'Hello' : 'Run tests' }],
+    }),
+    async body => project.run(1, 1, body),
+  );
+  t.after(() => { sync.close(); project.close(); rmSync(root, { recursive: true, force: true }); });
+
+  const repo = String(project.run(1, 1, { action: 'addRepo', name: 'AI-web' }).repo!.id);
+
+  // Invalid engine is rejected.
+  assert.throws(() => project.run(1, 1, {
+    action: 'sync', id: randomUUID(), repo, engine: 'unknown', title: 'Bad', messages: [{ role: 'user', text: 'Hi' }],
+  }));
+
+  // Backfilling engine on a legacy chat keeps its original `updated` timestamp and prevents switching later.
+  project.run(1, 1, {
+    action: 'sync', id: legacyId, engine: 'gemini', title: 'Legacy', messages: [{ role: 'user', text: 'Hello' }],
+  });
+  const legacyChat = project.run(1, 1, { action: 'read', id: legacyId }).chat!;
+  assert.equal(legacyChat.engine, 'gemini');
+  assert.equal(legacyChat.updated, 12345);
+  project.run(1, 1, {
+    action: 'sync', id: legacyId, engine: 'claude', title: 'Legacy renamed', messages: [{ role: 'user', text: 'Hello' }],
+  });
+  assert.equal(project.run(1, 1, { action: 'read', id: legacyId }).chat!.engine, 'gemini');
+
+  // Tracked chats save engine immediately and expose it in list() and read().
+  sync.track('codex-local', 'Codex task', repo, 'codex');
+  assert.equal(sync.engine('codex-local'), 'codex');
+  await sync.flush();
+
+  const listed = project.run(1, 1, { action: 'list' }).chats!;
+  const codexSummary = listed.find((c: any) => c.title === 'Codex task') as any;
+  assert.equal(codexSummary?.engine, 'codex');
+  assert.equal(codexSummary?.repo, repo);
+  assert.equal(project.run(1, 1, { action: 'read', id: codexSummary.id }).chat!.engine, 'codex');
+
+  // A tracked chat without explicit engine discovers it from history() and persists it.
+  sync.track('legacy-local', 'Gemini task', repo);
+  await sync.flush();
+  assert.equal(sync.engine('legacy-local'), 'gemini');
+  const geminiSummary = project.run(1, 1, { action: 'list' }).chats!.find((c: any) => c.title === 'Gemini task') as any;
+  assert.equal(geminiSummary?.engine, 'gemini');
+
+  // AI-generated titles rename unnamed team chats, while explicit/manual titles are preserved.
+  assert.equal(sync.renameIfUnnamed('codex-local', 'Автоназвание для Codex'), true);
+  await sync.flush();
+  assert.equal(project.run(1, 1, { action: 'read', id: codexSummary.id }).chat!.title, 'Автоназвание для Codex');
+
+  sync.changed('codex-local', 'Ручное название', true);
+  await sync.flush();
+  assert.equal(sync.renameIfUnnamed('codex-local', 'Позднее автоназвание'), false);
+  await sync.flush();
+  assert.equal(project.run(1, 1, { action: 'read', id: codexSummary.id }).chat!.title, 'Ручное название');
+});

@@ -92,7 +92,7 @@ export function modelLabel(model: string | undefined): string {
 
 /** Claude 5 models have a 1M window; earlier generations 200K (unless the [1m] variant). */
 /** Engine of a chat: `engine` is absent for Claude (older servers, older chats). */
-export function chatEngine(c?: { engine?: Engine; settings?: { engine?: Engine } } | null): Engine {
+export function chatEngine(c?: { engine?: Engine | null; settings?: { engine?: Engine | null } } | null): Engine {
   const e = c?.engine ?? c?.settings?.engine;
   return e === 'codex' || e === 'gemini' ? e : 'claude';
 }

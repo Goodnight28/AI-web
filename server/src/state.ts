@@ -73,6 +73,7 @@ export interface GeminiChat {
   updatedAt: number;
   prompts: number;
   title?: string;
+  titleSource?: 'custom' | 'ai';
   firstPrompt?: string;
   lastPrompt?: string;
   nativeId?: string;

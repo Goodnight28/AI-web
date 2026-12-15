@@ -2,12 +2,19 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type WebSocket from 'ws';
 import { control } from './failover.ts';
-import { ProjectError, repoNameFromUrl } from './project-types.ts';
+import { ProjectError, repoNameFromUrl, type SharedEngine } from './project-types.ts';
 import { normalizeRemoteUrl } from './repos.ts';
 
 const LIMIT = 512 * 1024;
 const PART = 32 * 1024;
+const ENGINES = new Set<SharedEngine>(['claude', 'codex', 'gemini']);
 export { ProjectError };
+
+function cleanEngine(value: unknown): SharedEngine | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string' || !ENGINES.has(value as SharedEngine)) throw new ProjectError('Неизвестный агент.');
+  return value as SharedEngine;
+}
 
 export function repoName(value: unknown) {
   const name = typeof value === 'string' ? value.trim() : '';
@@ -42,6 +49,9 @@ export class TeamProject {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('chats') WHERE name = 'repo'").get()) {
       this.db.exec('ALTER TABLE chats ADD COLUMN repo TEXT');
     }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('chats') WHERE name = 'engine'").get()) {
+      this.db.exec('ALTER TABLE chats ADD COLUMN engine TEXT');
+    }
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('repos') WHERE name = 'remote_url'").get()) {
       this.db.exec('ALTER TABLE repos ADD COLUMN remote_url TEXT');
     }
@@ -51,7 +61,7 @@ export class TeamProject {
     if (body.action === 'list') {
       return {
         repos: this.db.prepare('SELECT id, name, remote_url AS remoteUrl FROM repos ORDER BY name').all(),
-        chats: this.db.prepare('SELECT id, title, author, updated, count, repo FROM chats ORDER BY updated DESC').all(),
+        chats: this.db.prepare('SELECT id, title, author, updated, count, repo, engine FROM chats ORDER BY updated DESC').all(),
       };
     }
     if (body.action === 'addRepo') {
@@ -120,16 +130,23 @@ export class TeamProject {
     if (repo !== null && (typeof repo !== 'string' || !this.db.prepare('SELECT 1 FROM repos WHERE id = ?').get(repo))) {
       throw new ProjectError('Репозиторий не найден в команде.');
     }
+    const incomingEngine = cleanEngine(body.engine);
+    const engine = (existing?.engine as SharedEngine | null) ?? incomingEngine;
     const title = typeof body.title === 'string' ? body.title.trim() : '';
     if (!title || title.length > 180) throw new ProjectError('Введите название до 180 символов.');
     if (!existing && Number(this.db.prepare('SELECT count(*) AS n FROM chats').get()!.n) >= 300) {
       throw new ProjectError('В проекте уже 300 чатов. Удалите ненужные.');
     }
     const messages = cleanMessages(body.messages);
-    if (existing && existing.title === title && existing.messages === messages) return { id };
+    if (existing && existing.title === title && existing.messages === messages) {
+      if (existing.engine !== engine) {
+        this.db.prepare('UPDATE chats SET engine = ? WHERE id = ?').run(engine, id);
+      }
+      return { id };
+    }
 
-    this.db.prepare('INSERT OR REPLACE INTO chats(id, title, author, updated, count, messages, repo) VALUES (?, ?, ?, ?, ?, ?, ?)').run(
-      id, title, sender, Math.max(Date.now(), existing ? Number(existing.updated) + 1 : 0), body.messages.length, messages, repo);
+    this.db.prepare('INSERT OR REPLACE INTO chats(id, title, author, updated, count, messages, repo, engine) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(
+      id, title, sender, Math.max(Date.now(), existing ? Number(existing.updated) + 1 : 0), body.messages.length, messages, repo, engine);
     return { id };
   }
 

@@ -19,6 +19,7 @@ export class CodexTitles {
   private models: () => Promise<Pick<CodexModelInfo, 'value' | 'supportedEffortLevels'>[]>;
   private timeoutMs: number;
   private retryDelaysMs: readonly number[];
+  private onNamed?: (id: string, title: string) => void;
   private attempted = new Set<string>();
   private queue: Promise<void> = Promise.resolve();
   private delays = new Map<NodeJS.Timeout, (ready: boolean) => void>();
@@ -30,7 +31,8 @@ export class CodexTitles {
     models: () => Promise<Pick<CodexModelInfo, 'value' | 'supportedEffortLevels'>[]>,
     timeoutMs = 20_000,
     retryDelaysMs: readonly number[] = [2000, 5000, 15_000],
-  ) { this.server = server; this.catalog = catalog; this.models = models; this.timeoutMs = timeoutMs; this.retryDelaysMs = retryDelaysMs; }
+    onNamed?: (id: string, title: string) => void,
+  ) { this.server = server; this.catalog = catalog; this.models = models; this.timeoutMs = timeoutMs; this.retryDelaysMs = retryDelaysMs; this.onNamed = onNamed; }
 
   /** Observe accepted user input; naming must not wait for the main turn to finish. */
   sync(): void {
@@ -136,8 +138,11 @@ export class CodexTitles {
       let title: unknown;
       try { title = JSON.parse(raw).title; } catch { return false; }
       if (typeof title !== 'string' || !title.trim() || title.trim().length > 90 || /[\r\n]/.test(title)) return false;
-      await this.catalog.renameIfUnnamed(id, title.trim());
-      return this.catalog.get(id)?.titleSource === 'custom';
+      const clean = title.trim();
+      await this.catalog.renameIfUnnamed(id, clean);
+      const updated = this.catalog.get(id);
+      if (updated?.titleSource === 'custom' && updated.title === clean) this.onNamed?.(id, clean);
+      return updated?.titleSource === 'custom';
     } finally {
       clearTimeout(timer);
       off();

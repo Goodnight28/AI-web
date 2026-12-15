@@ -1,7 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
 import { desktopMode } from './lib/desktop';
 import { api, setUnauthorizedHandler } from './lib/api';
-import { loadBootstrap, loadSessions, startGlobalFeed, useStore } from './lib/store';
+import { loadBootstrap, loadSessions, setActiveChat, startGlobalFeed, useStore } from './lib/store';
 import { navigate, onSamePage, useRoute } from './lib/router';
 import { dismissToast, useToasts } from './lib/toast';
 import { IconAlert, IconCheck, IconInfo } from './components/icons';
@@ -94,6 +94,11 @@ export function App() {
 
   useEffect(() => setDrawer(false), [route]);
   useEffect(() => onSamePage(() => setDrawer(false)), []);
+  useEffect(() => {
+    const key = route.name === 'session' ? route.id : route.name === 'team' && route.chat ? `team:${route.chat}` : null;
+    setActiveChat(key);
+    return () => setActiveChat(null);
+  }, [route]);
 
   if (auth === 'checking') return <div className="boot"><span className="spinner" /></div>;
   if (auth === 'out') return <Login onLogin={() => void enter()} notConfigured={notConfigured} desktopApproval={desktopRequest !== null} />;

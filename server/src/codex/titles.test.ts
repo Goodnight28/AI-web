@@ -50,15 +50,17 @@ async function setup(t: TestContext, opts: { name?: string; status?: string; tex
   const catalog = new CodexCatalog(() => server);
   t.after(() => { titles.stop(); catalog.stop(); server.stop(); fs.rmSync(dir, { recursive: true, force: true }); });
   await catalog.refresh();
-  const titles = new CodexTitles(() => server, catalog, async () => opts.models ?? [model], opts.timeoutMs ?? 1000, opts.retryDelaysMs ?? [0, 5, 10]);
+  const named: Array<[string, string]> = [];
+  const titles = new CodexTitles(() => server, catalog, async () => opts.models ?? [model], opts.timeoutMs ?? 1000, opts.retryDelaysMs ?? [0, 5, 10], (id, title) => named.push([id, title]));
   const sent = (method: string) => fs.readFileSync(log, 'utf8').trim().split('\n').map((x) => JSON.parse(x)).filter((x) => x.method === method);
-  return { server, catalog, titles, sent };
+  return { server, catalog, titles, sent, named };
 }
 
 test('Luna high names an unnamed chat from its first prompt once, even when a later message triggers naming', async (t) => {
   const s = await setup(t);
   await Promise.all([s.titles.maybeName('chat', 'Теперь добавь кнопку поиска'), s.titles.maybeName('chat', 'Повторное событие')]);
   assert.equal(s.catalog.get('chat')?.title, 'Исправление прокрутки чата');
+  assert.deepEqual(s.named, [['chat', 'Исправление прокрутки чата']]);
   assert.equal(s.sent('thread/start').length, 1);
   const start = s.sent('thread/start')[0].params;
   assert.equal(start.ephemeral, true);
@@ -89,6 +91,7 @@ test('an unnamed chat can be named before its preview is written', async (t) => 
   const s = await setup(t, { emptyPreview: true });
   await s.titles.maybeName('chat', 'Исправь скачок чата при открытии');
   assert.equal(s.catalog.get('chat')?.title, 'Исправление прокрутки чата');
+  assert.deepEqual(s.named, [['chat', 'Исправление прокрутки чата']]);
 });
 
 test('a first message missed by the catalog is named after delayed refreshes without another user message', async (t) => {
@@ -104,6 +107,7 @@ test('a transient generation error is retried automatically', async (t) => {
   const s = await setup(t, { failFirstStart: true });
   await s.titles.maybeName('chat', chat.preview);
   assert.equal(s.catalog.get('chat')?.title, 'Исправление прокрутки чата');
+  assert.deepEqual(s.named, [['chat', 'Исправление прокрутки чата']]);
   assert.equal(s.sent('thread/start').length, 2);
 });
 
@@ -158,6 +162,7 @@ test('a manual rename while Luna is working wins', async (t) => {
   await s.catalog.rename('chat', 'Название пользователя');
   await work;
   assert.equal(s.catalog.get('chat')?.title, 'Название пользователя');
+  assert.deepEqual(s.named, []);
   assert.equal(s.sent('thread/name/set').length, 1);
 });
 

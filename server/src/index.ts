@@ -50,6 +50,7 @@ import { CODEX_VERSION } from './codex/version.ts';
 import { codexConfigArgs, codexThreadConfig, projectSkillRoot, syncCodexEnv } from './codex/env-sync.ts';
 import { CodexAccount } from './codex/account.ts';
 import { CodexTitles } from './codex/titles.ts';
+import { ClaudeTitles, GeminiTitles } from './chat-titles.ts';
 import { buildListItems, diffItems, engineFor, type ListItem } from './sessionlist.ts';
 import type { ChatRunner, Engine } from './engine.ts';
 import type { AppServer } from './codex/appserver.ts';
@@ -122,7 +123,18 @@ const codexHost: CodexHost = new CodexHost({
 const codexRollouts = new CodexSubagentRollouts(CODEX_HOME_DIR);
 const codexCatalog = new CodexCatalog(() => codexHost.server(), undefined, undefined, codexRollouts);
 const codexAccount = new CodexAccount(() => codexHost.server(), () => codexHost.installed());
-const codexTitles = new CodexTitles(() => codexHost.server(), codexCatalog, () => codexAccount.models());
+function onAiTitle(id: string, title: string) {
+  team.renameIfUnnamed(id, title);
+  void pushSessionDiffs();
+}
+const codexTitles = new CodexTitles(() => codexHost.server(), codexCatalog, () => codexAccount.models(), undefined, undefined, onAiTitle);
+const claudeTitles = new ClaudeTitles({ catalog, claudePath: () => config.claudePath, onNamed: onAiTitle });
+const geminiTitles = new GeminiTitles({
+  find: (id) => geminiHistory.find(id),
+  renameIfUnnamed: (id, title, source) => geminiHistory.renameIfUnnamed(id, title, source),
+  geminiPath: () => config.geminiPath,
+  onNamed: onAiTitle,
+});
 const macHost = new CodexHost({ getConfig, codexHome: CODEX_HOME_DIR, socketPath: CODEX_MAC_SOCKET });
 const macAccount = new CodexAccount(() => macHost.server(), () => macHost.installed());
 const isMacChat = (id: string) => Object.hasOwn(state.data.macChats, id);
@@ -204,7 +216,11 @@ const botFolder = path.join(DATA_DIR, 'telegram-linear');
 const team = new Team({
   root: path.join(DATA_DIR, 'team'), projectsRoot: path.join(DATA_DIR, 'teams'), draft: draftIssue,
   models: engine => withinMs(botModels(engine), 12_000, 'Список моделей недоступен'),
-  history: async id => (await sessionIndex(id))?.window({ tail: 2000 }),
+  history: async id => {
+    const win = (await sessionIndex(id))?.window({ tail: 2000 });
+    return win ? { ...win, engine: engineOf(id) } : undefined;
+  },
+  engine: engineOf,
   allowed: since => !auth.getLock() && auth.revokedBefore() < since,
   reserved: id => [config.telegram, config.chatBot].some(b => b.botToken.split(':')[0] === id),
 });
@@ -244,6 +260,16 @@ function send(c: Client, msg: unknown) {
   if (c.ws.readyState === 1) c.ws.send(JSON.stringify(msg));
 }
 
+const repliedAt = new Map<string, number>();
+function recordReply(id: string) {
+  repliedAt.delete(id);
+  repliedAt.set(id, Date.now());
+  if (repliedAt.size > 500) {
+    const oldest = repliedAt.keys().next().value;
+    if (oldest) repliedAt.delete(oldest);
+  }
+}
+
 function emit(sessionId: string, event: Record<string, unknown>, drafting = false) {
   if (event.type === 'runner' && ['closed', 'error'].includes((event.state as any)?.status)) computers.cancel(sessionId);
   if (sessionId === '*') {
@@ -254,6 +280,10 @@ function emit(sessionId: string, event: Record<string, unknown>, drafting = fals
     }
     return;
   }
+  if (event.type === 'title_updated' && typeof event.title === 'string') {
+    onAiTitle(sessionId, event.title);
+    return;
+  }
   if (event.type === 'runner' || event.type === 'turn_end') team.changed(sessionId);
   if (!drafting && engineOf(sessionId) !== 'gemini') chatbot.onEvent(sessionId, event);
   const msg: Record<string, unknown> = { ...event, sessionId };
@@ -262,10 +292,15 @@ function emit(sessionId: string, event: Record<string, unknown>, drafting = fals
   for (const c of clients) if (c.subs.has(sessionId)) send(c, msg);
   if (event.type === 'runner') {
     const status = (event.state as any)?.status;
+    if (status === 'running' || status === 'starting') repliedAt.delete(sessionId);
     if (status === 'closed' || status === 'error') computers.cancel(sessionId);
     scheduleActivity();
   }
   if (event.type === 'turn_end') {
+    if (!drafting && !(event.result as any)?.interrupted) {
+      recordReply(sessionId);
+      scheduleActivity();
+    }
     if (isMacChat(sessionId)) {
       state.data.macChats[sessionId].updatedAt = Date.now();
       state.save();
@@ -410,8 +445,14 @@ const codexHistories = new CodexHistories(
 );
 
 function activity() {
-  const out: Record<string, { status: string; pending: number }> = {};
-  for (const r of runners.all()) out[r.sessionId] = { status: r.state.status, pending: r.state.pending.length };
+  const out: Record<string, { status: string; pending: number; repliedAt?: number }> = {};
+  for (const r of runners.all()) {
+    const reply = repliedAt.get(r.sessionId);
+    out[r.sessionId] = { status: r.state.status, pending: r.state.pending.length, ...(reply ? { repliedAt: reply } : {}) };
+  }
+  for (const [id, reply] of repliedAt) {
+    if (!out[id]) out[id] = { status: 'idle', pending: 0, repliedAt: reply };
+  }
   return out;
 }
 
@@ -1463,11 +1504,17 @@ app.post('/api/sessions', async (req, reply) => {
   if (projectKey !== undefined && (typeof projectKey !== 'string' || !projectKey || projectKey !== team.projectKey())) {
     return fail(reply, 409, 'Проверьте подключение к команде и откройте общий проект заново.');
   }
+  const engine: Engine = b.engine === 'claude' || b.engine === 'codex' || b.engine === 'gemini' ? b.engine : (state.data.defaults.engine ?? 'claude');
+  const promptText = typeof b.text === 'string' ? b.text : '';
   function createdChat(id: string, worktree?: ChatWorktree) {
+    repliedAt.delete(id);
     if (projectKey) {
-      const title = typeof b.teamTitle === 'string' ? b.teamTitle : typeof b.text === 'string' ? b.text : '';
-      team.track(projectKey, id, title, teamRepo);
+      const explicitTitle = typeof b.teamTitle === 'string' && Boolean(b.teamTitle.trim());
+      const title = explicitTitle ? b.teamTitle : promptText;
+      team.track(projectKey, id, title, teamRepo, engine, explicitTitle);
     }
+    if (engine === 'claude') void claudeTitles.maybeName(id, promptText);
+    else if (engine === 'gemini') void geminiTitles.maybeName(id, promptText);
     return newChatResponse(id, worktree);
   }
   if (b.target !== undefined && b.target !== 'mac') return fail(reply, 400, 'Неизвестный компьютер');
@@ -1481,7 +1528,6 @@ app.post('/api/sessions', async (req, reply) => {
   let computerBinding: string | undefined;
   if (serverWorkspace && (!cwd || !fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory())) return fail(reply, 400, 'Папка не существует');
   const message = buildContent(b.text, b.images);
-  const engine: Engine = b.engine === 'claude' || b.engine === 'codex' || b.engine === 'gemini' ? b.engine : (state.data.defaults.engine ?? 'claude');
   if (mac && engine !== 'codex') return fail(reply, 400, 'На Mac доступен движок Codex');
   const uuid = typeof b.uuid === 'string' && UUID_RE.test(b.uuid) ? b.uuid : undefined;
   let worktree: ChatWorktree | undefined;
@@ -1667,7 +1713,7 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
         const newId = await openCodexChat(deps, { cwd: cloned?.cwd ?? cwd, settings: forkSettings, content, uuid, fromId: id });
         forkBinding = undefined;
         discard = undefined;
-        if (team.inProject(id)) team.track(team.projectKey()!, newId, 'Продолжение чата', team.repo(id));
+        if (team.inProject(id)) team.track(team.projectKey()!, newId, 'Продолжение чата', team.repo(id), 'codex');
         return { id: newId, forked: true };
       }
       await archiveCleanup.wait(id).catch(() => {});
@@ -1696,7 +1742,7 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
         forked.send(content, uuid);
         forkBinding = undefined;
         discard = undefined;
-        if (team.inProject(id)) team.track(team.projectKey()!, newId, 'Продолжение чата', team.repo(id));
+        if (team.inProject(id)) team.track(team.projectKey()!, newId, 'Продолжение чата', team.repo(id), 'claude');
         return { id: newId, forked: true };
       }
       runner = runners.start({ sessionId: id, cwd, resume: id, settings });
@@ -1705,6 +1751,7 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
       if (!(runner instanceof CodexRunner) || !runner.continueAfterCapacity(b.turnId, savedTurnId)) return fail(reply, 409, 'Этот ход уже завершён или продолжен');
     } else if (queue) runner.enqueue(content, uuid);
     else runner.send(content, uuid);
+    repliedAt.delete(id);
     team.changed(id);
     discard = undefined;
   } catch (err) {
@@ -1828,7 +1875,7 @@ app.post('/api/sessions/:id/rename', async (req, reply) => {
   if (!title) return fail(reply, 400, 'Пустое название');
   try {
     await renameChat(id, title);
-    team.changed(id, title);
+    team.changed(id, title, true);
   } catch (err) {
     return fail(reply, 500, (err as Error).message);
   }
@@ -2504,6 +2551,8 @@ function shutdown() {
   stopGitHubLogin();
   const browsersClosed = [team.close(), loginBrowser.stop(), workBrowser.stop(), agentBrowser.stop()];
   codexTitles.stop();
+  claudeTitles.stop();
+  geminiTitles.stop();
   runners.closeAll();
   codexCatalog.stop();
   codexAccount.stop();

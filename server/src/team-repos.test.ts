@@ -329,6 +329,21 @@ test('member auto-clones existing and newly added team repos into teams/<teamId>
   const expectedMemberSecond = join(memberInst.projectsRoot, stableTeamId, 'projects', 'private-api');
   await until(() => memberInst.team.folder(addedByUrl.id) === expectedMemberSecond);
 
+  // 4b. Member syncs a chat over the peer relay -> engine is preserved in host project list & read.
+  const memberChatId = '11111111-2222-4333-8444-555555555555';
+  await memberInst.team.shared({
+    action: 'sync',
+    id: memberChatId,
+    repo: boundOwner.id,
+    engine: 'gemini',
+    title: 'Member Gemini chat',
+    messages: [{ role: 'user', text: 'Check agent icon' }],
+  });
+  const ownerListed = await ownerInst.team.shared({ action: 'list' });
+  assert.equal(ownerListed.chats.find((c: any) => c.id === memberChatId)?.engine, 'gemini');
+  const memberListed = await memberInst.team.shared({ action: 'list' });
+  assert.equal(memberListed.chats.find((c: any) => c.id === memberChatId)?.engine, 'gemini');
+
   // 5. Leaving the team removes team/data but keeps cloned repos under teams/<teamId>/projects intact!
   await memberInst.team.change('leave');
   assert.equal(existsSync(join(dir, 'member', 'team', 'data')), false);

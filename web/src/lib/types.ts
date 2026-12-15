@@ -331,7 +331,7 @@ export interface Bootstrap {
   modes: PermissionMode[];
   projects: string[];
   rateLimits: RateLimits | null;
-  activity: Record<string, { status: RunnerStatus; pending: number }>;
+  activity: Activity;
   telegram: boolean;
   telegramLinearFolder?: string;
   serverTime?: number;
@@ -362,7 +362,7 @@ export interface AccessToggle {
   error?: string;
 }
 
-export type Activity = Record<string, { status: RunnerStatus; pending: number }>;
+export type Activity = Record<string, { status: RunnerStatus; pending: number; repliedAt?: number }>;
 
 export interface TerminalItem {
   id: string;

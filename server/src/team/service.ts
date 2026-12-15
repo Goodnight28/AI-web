@@ -62,6 +62,7 @@ interface Options {
   draft: DraftIssue;
   models?: (engine: Engine) => Promise<BotModel[]>;
   history?: History;
+  engine?: (id: string) => Engine | undefined;
   cloneRepo?: typeof cloneRepository;
   allowed: (since: number) => boolean;
   reserved: (id: string) => boolean;
@@ -196,10 +197,11 @@ export class Team {
   inProject(id: string) { return this.sync?.has(id) ?? false; }
   repo(id: string) { return this.sync?.repo(id); }
   folder(repo: string) { return this.sync?.folder(repo); }
-  track(key: string, id: string, title: string, repo?: string) {
-    if (this.sync && this.sync.key === key) this.sync.track(id, title, repo);
+  track(key: string, id: string, title: string, repo?: string, chatEngine?: Engine, customTitle = false) {
+    if (this.sync && this.sync.key === key) this.sync.track(id, title, repo, chatEngine, customTitle);
   }
-  changed(id: string, title?: string) { this.sync?.changed(id, title); }
+  changed(id: string, title?: string, customTitle = false) { this.sync?.changed(id, title, customTitle); }
+  renameIfUnnamed(id: string, title: string) { return this.sync?.renameIfUnnamed(id, title) ?? false; }
 
   private projectsDir() {
     const id = this.teamId();
@@ -399,8 +401,8 @@ export class Team {
     } else {
       if (c.role !== 'member' || !this.upstream) throw new ProjectError('Сервер создателя проекта сейчас недоступен.');
       // Never pass credentials, local session identifiers or unknown fields through the relay.
-      const { action, id, title, messages, repo, name, remoteUrl } = body;
-      result = await this.channel.request(this.upstream, { action, id, title, repo, name, remoteUrl,
+      const { action, id, title, messages, repo, engine: chatEngine, name, remoteUrl } = body;
+      result = await this.channel.request(this.upstream, { action, id, title, repo, engine: chatEngine, name, remoteUrl,
         messages: action === 'sync' && Array.isArray(messages)
           ? messages.map(({ role, text }) => ({ role, text })) : undefined });
     }
@@ -412,7 +414,14 @@ export class Team {
       result.repos = rawRepos.map(({ id, name, remoteUrl }) => ({
         id, name, remoteUrl: remoteUrl ?? null, cwd: sync?.folder(id), clone: this.cloneState(id),
       }));
-      for (const chat of result.chats) if (chat.author === c.telegramId) chat.localId = sync?.local(chat.id);
+      for (const chat of result.chats) if (chat.author === c.telegramId) {
+        chat.localId = sync?.local(chat.id);
+        if (!chat.engine && chat.localId) chat.engine = sync?.engine(chat.localId) ?? this.options.engine?.(chat.localId) ?? null;
+      }
+    }
+    if (result.chat && result.chat.author === c.telegramId && !result.chat.engine) {
+      const localId = sync?.local(result.chat.id);
+      if (localId) result.chat.engine = sync?.engine(localId) ?? this.options.engine?.(localId) ?? null;
     }
     return { ...result, name: this.projectName || c.groupName, teamId: this.teamId(), me: c.telegramId, owner: c.role === 'host',
       projectKey: sync?.key, delayed: sync?.delayed };

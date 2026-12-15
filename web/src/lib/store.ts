@@ -29,6 +29,30 @@ interface GlobalState {
   schedules: ScheduledTask[] | null;
   /** site and Tailscale toggles; empty when none are set up */
   access: AccessToggle[];
+  /** server timestamps when each chat (sessionId or "team:<id>") was last viewed */
+  chatSeen: Record<string, number>;
+}
+
+const SEEN_KEY = 'cw:chat-seen';
+function readChatSeen(): Record<string, number> {
+  try {
+    if (typeof localStorage === 'undefined') return {};
+    const raw = JSON.parse(localStorage.getItem(SEEN_KEY) || '{}');
+    if (!raw || typeof raw !== 'object') return {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(raw)) if (typeof v === 'number' && Number.isFinite(v)) out[k] = v;
+    return out;
+  } catch {
+    return {};
+  }
+}
+function writeChatSeen(seen: Record<string, number>) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    localStorage.setItem(SEEN_KEY, JSON.stringify(seen));
+  } catch {
+    /* storage unavailable */
+  }
 }
 
 let state: GlobalState = {
@@ -47,7 +71,41 @@ let state: GlobalState = {
   terminals: [],
   schedules: null,
   access: [],
+  chatSeen: readChatSeen(),
 };
+
+let activeChatKey: string | null = null;
+function isTabVisible() {
+  return typeof document === 'undefined' || !document.hidden;
+}
+
+export function markChatSeen(key: string, at?: number) {
+  const stamp = Math.max(at ?? 0, toServerTime(Date.now()));
+  if ((state.chatSeen[key] ?? 0) >= stamp) return;
+  const next = { ...state.chatSeen, [key]: stamp };
+  const keys = Object.keys(next);
+  if (keys.length > 500) {
+    keys.sort((a, b) => next[b] - next[a]);
+    for (const old of keys.slice(500)) delete next[old];
+  }
+  writeChatSeen(next);
+  set({ chatSeen: next });
+}
+
+export function setActiveChat(key: string | null) {
+  activeChatKey = key;
+  if (key && isTabVisible()) {
+    markChatSeen(key, state.activity[key]?.repliedAt);
+  }
+}
+
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+  document.addEventListener('visibilitychange', () => {
+    if (isTabVisible() && activeChatKey) {
+      markChatSeen(activeChatKey, state.activity[activeChatKey]?.repliedAt);
+    }
+  });
+}
 
 const ownBuild = document.querySelector('script[type="module"][src*="/index-"]')?.getAttribute('src') || '';
 
@@ -86,6 +144,9 @@ export function getState() {
 export async function loadSessions() {
   const r = await api.get<{ sessions: SessionItem[]; activity: Activity; sidebarOrder: SidebarOrder }>('/api/sessions');
   set({ sessions: new Map(r.sessions.map((s) => [s.id, s])), sessionsLoaded: true, activity: r.activity, sidebarOrder: r.sidebarOrder ?? state.sidebarOrder });
+  if (activeChatKey && isTabVisible() && r.activity[activeChatKey]?.repliedAt) {
+    markChatSeen(activeChatKey, r.activity[activeChatKey].repliedAt);
+  }
 }
 
 /** Server clock minus browser clock, for timestamps the server hands out. */
@@ -113,6 +174,9 @@ export async function loadBootstrap() {
   const b = await api.get<Bootstrap>(`/api/bootstrap?tz=${encodeURIComponent(Intl.DateTimeFormat().resolvedOptions().timeZone)}`);
   if (b.serverTime) clockOffset = b.serverTime - Date.now();
   set({ computers: b.computers ?? [], bootstrap: b, activity: b.activity, rateLimits: b.rateLimits, projectNames: b.projectNames || {}, access: b.access || [] });
+  if (activeChatKey && isTabVisible() && b.activity[activeChatKey]?.repliedAt) {
+    markChatSeen(activeChatKey, b.activity[activeChatKey].repliedAt);
+  }
   // The server could not list models (probe failed): the picker would be empty, so ask again.
   if (!b.models.length) setTimeout(() => void loadBootstrap().catch(() => {}), 30_000);
   return b;
@@ -190,6 +254,9 @@ export function startGlobalFeed() {
     switch (msg.type) {
       case 'hello':
         set({ activity: msg.activity, rateLimits: msg.rateLimits ?? state.rateLimits, system: msg.system ?? state.system });
+        if (activeChatKey && isTabVisible() && msg.activity?.[activeChatKey]?.repliedAt) {
+          markChatSeen(activeChatKey, msg.activity[activeChatKey].repliedAt);
+        }
         checkBuild(msg.build);
         break;
       case 'build':
@@ -218,6 +285,9 @@ export function startGlobalFeed() {
         break;
       case 'activity':
         set({ activity: msg.activity });
+        if (activeChatKey && isTabVisible() && msg.activity?.[activeChatKey]?.repliedAt) {
+          markChatSeen(activeChatKey, msg.activity[activeChatKey].repliedAt);
+        }
         break;
       case 'rate_limit':
         if ((msg.engine ?? 'claude') === 'codex') patchCodex({ limits: msg.limits ?? null });

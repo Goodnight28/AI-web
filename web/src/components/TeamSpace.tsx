@@ -1,9 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
 import { api } from '../lib/api';
+import { CHAT_INDICATOR_LABELS, teamChatIndicator, type ChatIndicator } from '../lib/chatStatus';
+import { ENGINE_NAMES, chatEngine } from '../lib/format';
 import { navigate, useRoute } from '../lib/router';
 import { useStore } from '../lib/store';
+import type { Engine, SessionItem } from '../lib/types';
 import type { SharedSummary, TeamRepo } from '../../../server/src/team/project-types';
-import { IconFolder, IconPlus, IconTeam } from './icons';
+import { IconClaude, IconFolder, IconOpenAI, IconPlus, IconSparkle, IconTeam } from './icons';
 
 export const projectPath = '/api/team/project';
 export interface Project {
@@ -18,9 +21,37 @@ export interface Project {
 }
 export const newTeamChat = (repo?: string | null) => repo ? '/team/new?repo=' + encodeURIComponent(repo) : '/team/new';
 
+export function teamChatEngine(
+  chat: { engine?: Engine | null; localId?: string },
+  sessions: Map<string, SessionItem>,
+): Engine | undefined {
+  if (chat.engine === 'claude' || chat.engine === 'codex' || chat.engine === 'gemini') return chat.engine;
+  if (chat.localId) {
+    const local = sessions.get(chat.localId);
+    if (local) return chatEngine(local);
+  }
+  return undefined;
+}
+
+export function TeamChatEngine({ engine, size = 14 }: { engine?: Engine | null; size?: number }) {
+  if (engine !== 'claude' && engine !== 'codex' && engine !== 'gemini') return null;
+  const Mark = engine === 'gemini' ? IconSparkle : engine === 'codex' ? IconOpenAI : IconClaude;
+  return (
+    <span className={`session-engine ${engine}`} role="img" aria-label={ENGINE_NAMES[engine]} title={`Чат ${ENGINE_NAMES[engine]}`}>
+      <Mark size={size} />
+    </span>
+  );
+}
+
+export function ChatStatusDot({ status }: { status: ChatIndicator }) {
+  if (!status) return null;
+  const label = CHAT_INDICATOR_LABELS[status];
+  return <span className={`chat-status-dot ${status}`} role="status" aria-label={label} title={label} />;
+}
+
 const TeamSpace = createContext<{
-  active: boolean; project?: Project; setup: boolean; error: string; refresh: () => void;
-}>({ active: false, setup: false, error: '', refresh: () => {} });
+  active: boolean; project?: Project; teamBaseline: number; setup: boolean; error: string; refresh: () => void;
+}>({ active: false, teamBaseline: 0, setup: false, error: '', refresh: () => {} });
 export const useTeamSpace = () => useContext(TeamSpace);
 
 export function TeamSpaceProvider({ children }: { children: ReactNode }) {
@@ -28,6 +59,7 @@ export function TeamSpaceProvider({ children }: { children: ReactNode }) {
   const shared = useStore(s => route.name === 'session' && s.sessions.get(route.id)?.teamChat);
   const active = route.name === 'team' || !!shared;
   const [project, setProject] = useState<Project>();
+  const [teamBaseline, setTeamBaseline] = useState(0);
   const [error, setError] = useState('');
   const [setup, setSetup] = useState(false);
   const [version, setVersion] = useState(0);
@@ -35,6 +67,7 @@ export function TeamSpaceProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     if (!active) {
       setProject(undefined);
+      setTeamBaseline(0);
       setSetup(false);
       setError('');
       return;
@@ -45,7 +78,9 @@ export function TeamSpaceProvider({ children }: { children: ReactNode }) {
       try {
         const data = await api.post<Project>(projectPath, { action: 'list' });
         if (disposed) return;
-        setProject({ ...data, repos: data.repos ?? [] });
+        const normalized = { ...data, repos: data.repos ?? [] };
+        setProject(normalized);
+        setTeamBaseline((prev) => prev || Math.max(Date.now(), ...normalized.chats.map((c) => c.updated)));
         setSetup(false);
         setError('');
       } catch (e) {
@@ -65,11 +100,15 @@ export function TeamSpaceProvider({ children }: { children: ReactNode }) {
     void list();
     return () => { disposed = true; clearTimeout(timer); };
   }, [active, version]);
-  return <TeamSpace.Provider value={{ active, project, setup, error, refresh }}>{children}</TeamSpace.Provider>;
+  return <TeamSpace.Provider value={{ active, project, teamBaseline, setup, error, refresh }}>{children}</TeamSpace.Provider>;
 }
 
 export function TeamSidebar() {
-  const { project, error, setup } = useTeamSpace();
+  const { project, teamBaseline, error, setup } = useTeamSpace();
+  const sessions = useStore(s => s.sessions);
+  const activity = useStore(s => s.activity);
+  const computerPending = useStore(s => s.computerPending);
+  const seen = useStore(s => s.chatSeen);
   const route = useRoute();
   const current = route.name === 'team' ? route.chat : undefined;
   const local = route.name === 'session' ? route.id : undefined;
@@ -86,10 +125,19 @@ export function TeamSidebar() {
             <button onClick={() => navigate(repo.id ? '/team?repo=' + repo.id : '/team')}><IconFolder size={14} /><span className="ellipsis">{repo.name}</span></button>
             {repo.id && <button className="icon-btn tiny" onClick={() => navigate(newTeamChat(repo.id))} aria-label={'Новый чат · ' + repo.name}><IconPlus size={15}/></button>}
           </div>
-          {chats.map(c => <button key={c.id} className={'team-nav-chat' + (current === c.id || (local && c.localId === local) ? ' on' : '')}
-            onClick={() => navigate(c.localId ? '/s/' + c.localId : '/team?chat=' + c.id)}>
-            <span className="ellipsis">{c.title}</span><small>{c.author === project.me ? 'Вы' : c.author} · {c.count} сообщ.</small>
-          </button>)}
+          {chats.map(c => {
+            const isCurrent = current === c.id || Boolean(local && c.localId === local);
+            const status = teamChatIndicator(c, { activity, computerPending, seen, teamBaseline, active: isCurrent });
+            return <button key={c.id} className={'team-nav-chat' + (isCurrent ? ' on' : '')}
+              onClick={() => navigate(c.localId ? '/s/' + c.localId : '/team?chat=' + c.id)}>
+              <span className="team-nav-chat-title">
+                <TeamChatEngine engine={teamChatEngine(c, sessions)} />
+                <span className="ellipsis">{c.title}</span>
+                <ChatStatusDot status={status} />
+              </span>
+              <small>{c.author === project.me ? 'Вы' : c.author} · {c.count} сообщ.</small>
+            </button>;
+          })}
         </section>;
       })}
       <button className="team-add-link" onClick={() => navigate('/team?add=1')}><IconPlus size={15} /> Добавить репозиторий</button>

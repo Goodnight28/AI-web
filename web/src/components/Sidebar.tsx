@@ -8,7 +8,7 @@ import { closeTerminal, openTerminal, renameTerminal, terminalTitle } from '../l
 import { navigate, useRoute } from '../lib/router';
 import { handoff, toast } from '../lib/toast';
 import { ENGINE_NAMES, baseName, chatEngine, money, relTime, shortPath } from '../lib/format';
-import type { Activity, Engine, SessionItem, TerminalItem } from '../lib/types';
+import type { Engine, SessionItem, TerminalItem } from '../lib/types';
 import {
   IconArchive,
   IconCheck,
@@ -31,7 +31,8 @@ import {
   IconX,
 } from './icons';
 import { AccessMenu } from './AccessMenu';
-import { TeamSidebar, useTeamSpace } from './TeamSpace';
+import { ChatStatusDot, TeamSidebar, useTeamSpace } from './TeamSpace';
+import { localChatIndicator, type ChatIndicator } from '../lib/chatStatus';
 import { ChatMoveDialog } from './ChatMoveDialog';
 import { RateLimitMini } from './RateLimits';
 import { cancelDrag, dragByMouse, dragByTouch, dragPointer, holdScrollWhileDragging, setDragHost, snapToHeld, useDragView, type DragItem } from './rowDrag';
@@ -253,7 +254,7 @@ const SessionRow = memo(function SessionRow({
   s,
   index,
   active,
-  act,
+  indicator,
   held,
   markArchived,
   selected,
@@ -262,7 +263,7 @@ const SessionRow = memo(function SessionRow({
   s: SessionItem;
   index: number;
   active: boolean;
-  act?: Activity[string];
+  indicator: ChatIndicator;
   held: boolean;
   /** search results mix both tabs */
   markArchived: boolean;
@@ -274,8 +275,8 @@ const SessionRow = memo(function SessionRow({
   const reorder = useMemo((): DragItem => ({ kind: 'chat', key: s.id, group }), [s.id, group]);
   const swipe = useSwipe(s.id, !editing && !onSelect, reorder);
   const open = swipe.open;
-  const running = act && (act.status === 'running' || act.status === 'starting');
-  const waiting = act && (act.status === 'requires_action' || act.pending > 0);
+  const running = indicator === 'running';
+  const waiting = indicator === 'waiting';
 
   async function rename(title: string) {
     if (!title) return;
@@ -356,7 +357,6 @@ const SessionRow = memo(function SessionRow({
         {onSelect && <span className="session-check" aria-hidden="true">{selected && <IconCheck size={12} />}</span>}
         <div className="session-title">
           {s.teamChat && <span title="Чат команды" role="img" aria-label="Чат команды"><IconTeam size={14}/></span>}
-          {waiting && <span className="dot dot-warn" title="Ждёт вашего ответа" />}
           {s.live && <IconTerminal size={13} className="live-icon" aria-label="Открыт в терминале" />}
           <span className={`session-engine ${chatEngine(s)}`} role="img" aria-label={ENGINE_NAMES[chatEngine(s)]} title={`Чат ${ENGINE_NAMES[chatEngine(s)]}`}>
             {s.engine === 'gemini' ? <IconSparkle size={14} /> : s.engine === 'codex' ? <IconOpenAI size={14} /> : <IconClaude size={14} />}
@@ -367,6 +367,7 @@ const SessionRow = memo(function SessionRow({
           ) : (
             <ScrollingTitle text={s.title} />
           )}
+          {!editing && <ChatStatusDot status={indicator} />}
         </div>
         {!editing && (
           <div className="session-meta">
@@ -650,6 +651,8 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
   const sessions = useStore((s) => s.sessions);
   const loaded = useStore((s) => s.sessionsLoaded);
   const activity = useStore((s) => s.activity);
+  const computerPending = useStore((s) => s.computerPending);
+  const chatSeen = useStore((s) => s.chatSeen);
   const connected = useStore((s) => s.connected);
   const names = useStore((s) => s.projectNames);
   const order = useStore((s) => s.sidebarOrder);
@@ -1027,7 +1030,7 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
                   s={r.s}
                   index={r.index}
                   active={r.s.id === activeId}
-                  act={activity[r.s.id]}
+                  indicator={localChatIndicator(activity[r.s.id], computerPending[r.s.id]?.length ?? 0, chatSeen[r.s.id] ?? 0, r.s.id === activeId)}
                   held={held?.moving === true && held.item.key === r.s.id}
                   markArchived={r.markArchived}
                   selected={selecting && selected.has(r.s.id)}

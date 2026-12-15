@@ -416,6 +416,11 @@ export class GeminiRunner implements ChatRunner {
     } else if (update.sessionUpdate === 'config_option_update') {
       this.configOptions = update.configOptions;
       this.syncConfigState();
+    } else if (update.sessionUpdate === 'session_info_update') {
+      const title = typeof update.title === 'string' ? update.title.trim().replace(/\s+/g, ' ') : '';
+      if (title && title.length <= 90 && geminiHistory.renameIfUnnamed(this.sessionId, title, 'ai')) {
+        this.opts.emit(this.sessionId, { type: 'title_updated', title });
+      }
     } else if (update.sessionUpdate === 'usage_update') {
       const { used, size } = update;
       if (!Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(size) || size <= 0) return;

@@ -1,7 +1,8 @@
 export class ProjectError extends Error {}
 
+export type SharedEngine = 'claude' | 'codex' | 'gemini';
 export type SharedLine = { role: 'user' | 'assistant'; text: string };
-export type SharedSummary = { id: string; title: string; author: number; updated: number; count: number; repo?: string | null };
+export type SharedSummary = { id: string; title: string; author: number; updated: number; count: number; repo?: string | null; engine?: SharedEngine | null };
 export type RepoCloneState = { status: 'cloning' | 'error'; error?: string; needsGitHub?: boolean };
 export type TeamRepo = { id: string; name: string; remoteUrl?: string | null; cwd?: string; clone?: RepoCloneState };
 export type SharedChat = SharedSummary & { messages: SharedLine[] };

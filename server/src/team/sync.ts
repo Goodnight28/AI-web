@@ -1,13 +1,13 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { writeJsonSync } from '../config.ts';
-import { sharedText, type SharedLine } from './project-types.ts';
+import { sharedText, type SharedEngine, type SharedLine } from './project-types.ts';
 import type { ClientItem } from '../transcripts.ts';
 
-export type History = (id: string) => Promise<{ items: ClientItem[]; start: number } | undefined>;
-interface Link { id: string; title: string; digest?: string; repo?: string }
+export type History = (id: string) => Promise<{ items: ClientItem[]; start: number; engine?: SharedEngine } | undefined>;
+interface Link { id: string; title: string; digest?: string; repo?: string; engine?: SharedEngine; customTitle?: boolean }
 interface State { key: string; links: Record<string, Link>; folders?: Record<string, string> }
-interface Snapshot { action: 'sync'; id: string; title: string; messages: SharedLine[]; repo?: string }
+interface Snapshot { action: 'sync'; id: string; title: string; messages: SharedLine[]; repo?: string; engine?: SharedEngine }
 type Push = (snapshot: Snapshot) => Promise<{ deleted?: boolean }>;
 
 function snapshot(items: ClientItem[], start: number) {
@@ -59,6 +59,7 @@ export class TeamSync {
   local(id: string) { return Object.keys(this.state.links).find(k => this.state.links[k].id === id); }
 
   repo(id: string) { return this.state.links[id]?.repo; }
+  engine(id: string) { return this.state.links[id]?.engine; }
   folder(repo: string) { return this.state.folders && Object.hasOwn(this.state.folders, repo) ? this.state.folders[repo] : undefined; }
   bind(repo: string, cwd: string) {
     const folders = { ...this.state.folders, [repo]: cwd };
@@ -66,17 +67,41 @@ export class TeamSync {
     this.state.folders = folders;
   }
 
-  track(id: string, title: string, repo?: string) {
+  track(id: string, title: string, repo?: string, engine?: SharedEngine, customTitle = false) {
     if (this.closed || this.has(id)) return;
-    this.state.links[id] = { id: randomUUID(), repo, title: title.trim().replace(/\s+/g, ' ').slice(0, 180) || 'Новый чат' };
+    this.state.links[id] = {
+      id: randomUUID(),
+      repo,
+      engine,
+      ...(customTitle ? { customTitle: true } : {}),
+      title: title.trim().replace(/\s+/g, ' ').slice(0, 180) || 'Новый чат',
+    };
     this.save();
     this.changed(id);
   }
 
-  changed(id: string, title?: string) {
+  changed(id: string, title?: string, customTitle = false) {
     if (this.closed || !this.has(id)) return;
-    if (title) { this.state.links[id].title = title.slice(0, 180); this.save(); }
+    if (title) {
+      this.state.links[id].title = title.trim().replace(/\s+/g, ' ').slice(0, 180) || this.state.links[id].title;
+      if (customTitle) this.state.links[id].customTitle = true;
+      this.save();
+    }
     this.queue.set(id, 0);
+  }
+
+  renameIfUnnamed(id: string, title: string) {
+    if (this.closed || !this.has(id)) return false;
+    const link = this.state.links[id];
+    if (link.customTitle) return false;
+    const clean = title.trim().replace(/\s+/g, ' ').slice(0, 180);
+    if (!clean) return false;
+    if (link.title !== clean) {
+      link.title = clean;
+      this.save();
+    }
+    this.queue.set(id, 0);
+    return true;
   }
 
   detach(shared: string) {
@@ -104,7 +129,12 @@ export class TeamSync {
           if (!history) throw Error();
           const messages = snapshot(history.items, history.start);
           if (!messages.length) { this.queue.set(id, Date.now() + 15000); continue; }
-          const body = { action: 'sync' as const, id: link.id, repo: link.repo, title: link.title, messages };
+          const engine = link.engine ?? history.engine;
+          if (engine && link.engine !== engine) {
+            link.engine = engine;
+            this.save();
+          }
+          const body: Snapshot = { action: 'sync', id: link.id, repo: link.repo, ...(engine ? { engine } : {}), title: link.title, messages };
           const digest = createHash('sha256').update(JSON.stringify(body)).digest('hex');
           if (link.digest !== digest) {
             const result = await this.push(body);
