@@ -218,8 +218,9 @@ const team = new Team({
   root: path.join(DATA_DIR, 'team'), projectsRoot: path.join(DATA_DIR, 'teams'), draft: draftIssue,
   models: engine => withinMs(botModels(engine), 12_000, 'Список моделей недоступен'),
   history: async id => {
-    const win = (await sessionIndex(id))?.window({ tail: 2000 });
-    return win ? { ...win, engine: engineOf(id) } : undefined;
+    const idx = await sessionIndex(id);
+    const win = idx ? await idx.window({ tail: 2000 }) : undefined;
+    return win ? { items: win.items, start: win.start, engine: engineOf(id) } : undefined;
   },
   engine: engineOf,
   allowed: since => !auth.getLock() && auth.revokedBefore() < since,
@@ -1563,6 +1564,7 @@ app.post('/api/sessions', async (req, reply) => {
     }
     if (engine === 'claude') void claudeTitles.maybeName(id, promptText);
     else if (engine === 'gemini') void geminiTitles.maybeName(id, promptText);
+    void pushSessionDiffs();
     return newChatResponse(id, worktree);
   }
   if (b.target !== undefined && b.target !== 'mac') return fail(reply, 400, 'Неизвестный компьютер');
@@ -1600,9 +1602,7 @@ app.post('/api/sessions', async (req, reply) => {
       discard = saved.discard;
       const id = await openCodexChat(macDeps, { cwd, settings, content: saved.content!, uuid, goal });
       discard = undefined;
-      const res = createdChat(id);
-      void pushSessionDiffs();
-      return res;
+      return createdChat(id);
     }
     const branch = b.worktree === undefined ? undefined : chatWorktreeBranch(b.worktree);
     const computerSettings: SessionSettings = computerBinding
@@ -1653,9 +1653,7 @@ app.post('/api/sessions', async (req, reply) => {
       state.data.geminiDefaults = defaults;
       state.data.defaults = { ...state.data.defaults, ...lastFolder, engine };
       state.save();
-      const res = createdChat(id, worktree);
-      void pushSessionDiffs();
-      return res;
+      return createdChat(id, worktree);
     }
     const defaults = cleanSettings(b);
     const settings = { ...defaults, ...computerSettings };
