@@ -878,3 +878,77 @@ test('chat status indicators prioritize user action, agent running, and unread r
   assert.equal(teamChatIndicator({ id: 'peer-seen', updated: 300 }, base), null);
   assert.equal(teamChatIndicator({ id: 'peer-new', updated: 260 }, { ...base, active: true }), null);
 });
+
+test('personal sidebar groups all team chats under one collapsible team section nested by repository', async () => {
+  const { arrangeSessions, groupKey, moveKey, TEAM_GROUP_KEY, teamRepoGroupKey, NO_REPO_LABEL } = await moduleOf('order');
+  const make = (over: Record<string, unknown>) => ({
+    id: 'id',
+    cwd: '/code/AI-web',
+    projectDir: '',
+    title: 'Chat',
+    titleSource: 'prompt',
+    createdAt: 100,
+    updatedAt: 100,
+    prompts: 1,
+    cost: 0,
+    tokens: { cost: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    size: 0,
+    archived: false,
+    live: null,
+    ...over,
+  });
+
+  const sessions = [
+    make({ id: 'personal-1', cwd: '/code/AI-web', createdAt: 100 }),
+    make({ id: 'personal-2', cwd: '/code/other', createdAt: 200 }),
+    // Team chats created in separate worktrees must NOT create separate folders per chat.
+    make({ id: 'team-wt-1', cwd: '/var/lib/ai-web/data/worktrees/chat-HmrZeU', createdAt: 300, teamChat: true, teamName: 'Alpha Team', teamRepo: { id: 'repo-ai', name: 'AI-web' } }),
+    make({ id: 'team-wt-2', cwd: '/var/lib/ai-web/data/worktrees/chat-VqeH8d', createdAt: 400, teamChat: true, teamName: 'Alpha Team', teamRepo: { id: 'repo-ai', name: 'AI-web' } }),
+    // Team chat created directly in the repo folder must also go under the team section, not mix into personal AI-web.
+    make({ id: 'team-direct', cwd: '/code/AI-web', createdAt: 350, teamChat: true, teamName: 'Alpha Team', teamRepo: { id: 'repo-ai', name: 'AI-web' } }),
+    // Second repository + chat without repository.
+    make({ id: 'team-api', cwd: '/var/lib/ai-web/data/worktrees/chat-CYzWWj', createdAt: 250, teamChat: true, teamName: 'Alpha Team', teamRepo: { id: 'repo-api', name: 'API' } }),
+    make({ id: 'team-norepo', cwd: '/home/dev', createdAt: 150, teamChat: true, teamName: 'Alpha Team' }),
+  ];
+
+  const groups = arrangeSessions(sessions, { groups: [], chats: {} });
+  // Only 3 top-level groups: 2 personal folders + 1 team group (no chat-HmrZeU / chat-VqeH8d / chat-CYzWWj folders).
+  assert.equal(groups.length, 3);
+  const folders = groups.filter((g: any) => g.kind === 'folder');
+  assert.deepEqual(folders.map((g: any) => g.cwd).sort(), ['/code/AI-web', '/code/other']);
+  assert.deepEqual(folders.find((g: any) => g.cwd === '/code/AI-web').list.map((s: any) => s.id), ['personal-1']);
+
+  const team = groups.find((g: any) => g.kind === 'team');
+  assert.ok(team);
+  assert.equal(team.key, TEAM_GROUP_KEY);
+  assert.equal(team.name, 'Alpha Team');
+  assert.deepEqual(
+    team.repos.map((r: any) => ({ repoId: r.repoId, name: r.name, ids: r.list.map((s: any) => s.id) })),
+    [
+      { repoId: 'repo-ai', name: 'AI-web', ids: ['team-wt-2', 'team-direct', 'team-wt-1'] },
+      { repoId: 'repo-api', name: 'API', ids: ['team-api'] },
+      { repoId: '', name: NO_REPO_LABEL, ids: ['team-norepo'] },
+    ],
+  );
+
+  // Drag/order keys use teamRepoGroupKey for team chats and cwd for personal chats.
+  assert.equal(groupKey(sessions[0]), '/code/AI-web');
+  assert.equal(groupKey(sessions[2]), teamRepoGroupKey('repo-ai'));
+  assert.equal(groupKey(sessions[6]), teamRepoGroupKey(''));
+
+  // Saved top-level group order and per-repo chat order are respected.
+  const reorderedTop = moveKey(
+    groups.map((g: any) => (g.kind === 'team' ? g.key : g.cwd)),
+    TEAM_GROUP_KEY,
+    { key: '/code/AI-web', after: true },
+  );
+  const ordered = arrangeSessions(sessions, {
+    groups: reorderedTop,
+    chats: { [teamRepoGroupKey('repo-ai')]: ['team-wt-1', 'team-wt-2', 'team-direct'] },
+  });
+  assert.equal(ordered[ordered.length - 1].kind, 'team');
+  assert.deepEqual(
+    ordered.find((g: any) => g.kind === 'team').repos[0].list.map((s: any) => s.id),
+    ['team-wt-1', 'team-wt-2', 'team-direct'],
+  );
+});

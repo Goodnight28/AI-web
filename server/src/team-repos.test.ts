@@ -344,6 +344,23 @@ test('member auto-clones existing and newly added team repos into teams/<teamId>
   const memberListed = await memberInst.team.shared({ action: 'list' });
   assert.equal(memberListed.chats.find((c: any) => c.id === memberChatId)?.engine, 'gemini');
 
+  // 4c. Tracked team chats expose team name and repository metadata on both host and member.
+  ownerInst.team.track(ownerInst.team.projectKey()!, 'owner-repo-chat', 'Owner repo chat', boundOwner.id, 'claude');
+  ownerInst.team.track(ownerInst.team.projectKey()!, 'owner-norepo-chat', 'Owner no repo', undefined, 'codex');
+  assert.deepEqual(ownerInst.team.chatInfo('owner-repo-chat'), {
+    teamName: 'My Project',
+    teamRepo: { id: boundOwner.id, name: 'AI-web' },
+  });
+  assert.deepEqual(ownerInst.team.chatInfo('owner-norepo-chat'), { teamName: 'My Project' });
+  assert.equal(ownerInst.team.chatInfo('private-chat'), undefined);
+
+  memberInst.team.track(memberInst.team.projectKey()!, 'member-repo-chat', 'Member repo chat', addedByUrl.id, 'gemini');
+  assert.deepEqual(memberInst.team.chatInfo('member-repo-chat'), {
+    teamName: 'My Project',
+    teamRepo: { id: addedByUrl.id, name: 'private-api' },
+  });
+  assert.equal(memberInst.team.chatInfo('member-private-chat'), undefined);
+
   // 5. Leaving the team removes team/data but keeps cloned repos under teams/<teamId>/projects intact!
   await memberInst.team.change('leave');
   assert.equal(existsSync(join(dir, 'member', 'team', 'data')), false);

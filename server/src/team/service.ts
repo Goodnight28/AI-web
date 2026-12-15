@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join } from 'node:path';
 import { repository } from '../git-changes.ts';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { FastifyInstance } from 'fastify';
@@ -195,6 +195,22 @@ export class Team {
   teamId() { return safeTeamId(this.cfg?.teamId) ?? this.sync?.key; }
   projectKey() { return this.sync?.key; }
   inProject(id: string) { return this.sync?.has(id) ?? false; }
+  chatInfo(id: string): { teamName?: string; teamRepo?: { id: string; name: string } } | undefined {
+    if (!this.sync?.has(id)) return undefined;
+    const teamName = this.projectName || this.cfg?.groupName || undefined;
+    const repoId = this.sync.repo(id);
+    if (!repoId) return teamName ? { teamName } : {};
+    const folder = this.sync.folder(repoId);
+    const name =
+      this.project?.repoName(repoId) ||
+      this.sync.repoName(repoId) ||
+      (folder ? basename(folder) : '') ||
+      'Репозиторий';
+    return {
+      ...(teamName ? { teamName } : {}),
+      teamRepo: { id: repoId, name },
+    };
+  }
   repo(id: string) { return this.sync?.repo(id); }
   folder(repo: string) { return this.sync?.folder(repo); }
   track(key: string, id: string, title: string, repo?: string, chatEngine?: Engine, customTitle = false) {
@@ -227,6 +243,7 @@ export class Team {
   private syncRepos(repos: Array<{ id: string; name: string; remoteUrl?: string | null }>) {
     const sync = this.sync;
     if (!sync || this.signal.aborted) return;
+    sync.rememberRepos(repos);
     const ids = new Set(repos.map(r => r.id));
     for (const id of [...this.repoClones.keys()]) if (!ids.has(id)) this.repoClones.delete(id);
     for (const repo of repos) {
@@ -341,6 +358,7 @@ export class Team {
         repo = (await this.shared({ action: 'addRepo', name: repoName(body.name), remoteUrl: detectedUrl })).repo;
       }
       if (!repo || typeof repo.id !== 'string' || !/^[0-9a-f-]{36}$/.test(repo.id)) throw new ProjectError('Обновите список репозиториев.');
+      sync.rememberRepos([repo]);
       sync.bind(repo.id, cwd);
       this.repoClones.delete(repo.id);
       return { id: repo.id, name: repo.name, remoteUrl: repo.remoteUrl ?? null, cwd };
@@ -356,6 +374,7 @@ export class Team {
     }
     if (!repo || typeof repo.id !== 'string' || !/^[0-9a-f-]{36}$/.test(repo.id)) throw new ProjectError('Обновите список репозиториев.');
     if (this.sync !== sync) throw new ProjectError('Команда изменилась.');
+    sync.rememberRepos([repo]);
     const existingCwd = sync.folder(repo.id);
     if (!existingCwd && repo.remoteUrl) {
       this.enqueueClone(repo.id, repo.name, repo.remoteUrl, false);

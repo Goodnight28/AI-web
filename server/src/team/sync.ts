@@ -6,7 +6,7 @@ import type { ClientItem } from '../transcripts.ts';
 
 export type History = (id: string) => Promise<{ items: ClientItem[]; start: number; engine?: SharedEngine } | undefined>;
 interface Link { id: string; title: string; digest?: string; repo?: string; engine?: SharedEngine; customTitle?: boolean }
-interface State { key: string; links: Record<string, Link>; folders?: Record<string, string> }
+interface State { key: string; links: Record<string, Link>; folders?: Record<string, string>; repoNames?: Record<string, string> }
 interface Snapshot { action: 'sync'; id: string; title: string; messages: SharedLine[]; repo?: string; engine?: SharedEngine }
 type Push = (snapshot: Snapshot) => Promise<{ deleted?: boolean }>;
 
@@ -61,10 +61,24 @@ export class TeamSync {
   repo(id: string) { return this.state.links[id]?.repo; }
   engine(id: string) { return this.state.links[id]?.engine; }
   folder(repo: string) { return this.state.folders && Object.hasOwn(this.state.folders, repo) ? this.state.folders[repo] : undefined; }
+  repoName(repo: string) { return this.state.repoNames && Object.hasOwn(this.state.repoNames, repo) ? this.state.repoNames[repo] : undefined; }
   bind(repo: string, cwd: string) {
     const folders = { ...this.state.folders, [repo]: cwd };
     writeJsonSync(this.file, { ...this.state, folders });
     this.state.folders = folders;
+  }
+  rememberRepos(repos: Array<{ id: string; name: string }>) {
+    if (this.closed || !repos.length) return;
+    let changed = false;
+    const repoNames = { ...this.state.repoNames };
+    for (const { id, name } of repos) {
+      if (!id || !name || repoNames[id] === name) continue;
+      repoNames[id] = name;
+      changed = true;
+    }
+    if (!changed) return;
+    writeJsonSync(this.file, { ...this.state, repoNames });
+    this.state.repoNames = repoNames;
   }
 
   track(id: string, title: string, repo?: string, engine?: SharedEngine, customTitle = false) {

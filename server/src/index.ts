@@ -633,9 +633,10 @@ function listItems(): ListItem[] {
   const gemini = geminiHistory.list().map((chat): ListItem => ({ ...chat, engine: 'gemini', archived: Boolean(state.data.archived[chat.id]), live: null }));
   return [...existing, ...gemini].sort((a, b) => b.updatedAt - a.updatedAt).map((item) => {
     const binding = computers.forSession(item.id);
+    const teamInfo = team.chatInfo(item.id);
     return {
       ...item,
-      ...(team.inProject(item.id) ? { teamChat: true } : {}),
+      ...(teamInfo ? { teamChat: true, ...teamInfo } : {}),
       cwd: binding && binding.workspace !== 'vps' ? binding.cwd : chatFolder(item.id, item.cwd) ?? null,
       ...(binding ? { computer: computers.describe(binding) } : {}),
       ...(isMacChat(item.id) ? { target: 'mac' as const } : {}),
@@ -1599,8 +1600,9 @@ app.post('/api/sessions', async (req, reply) => {
       discard = saved.discard;
       const id = await openCodexChat(macDeps, { cwd, settings, content: saved.content!, uuid, goal });
       discard = undefined;
+      const res = createdChat(id);
       void pushSessionDiffs();
-      return createdChat(id);
+      return res;
     }
     const branch = b.worktree === undefined ? undefined : chatWorktreeBranch(b.worktree);
     const computerSettings: SessionSettings = computerBinding
@@ -1651,8 +1653,9 @@ app.post('/api/sessions', async (req, reply) => {
       state.data.geminiDefaults = defaults;
       state.data.defaults = { ...state.data.defaults, ...lastFolder, engine };
       state.save();
+      const res = createdChat(id, worktree);
       void pushSessionDiffs();
-      return createdChat(id, worktree);
+      return res;
     }
     const defaults = cleanSettings(b);
     const settings = { ...defaults, ...computerSettings };
