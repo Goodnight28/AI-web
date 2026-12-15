@@ -73,7 +73,7 @@ try {
     JSON.stringify(versionMeta, null, 2) + '\n',
   );
   for (const file of [
-    'bootstrap-vps.sh', 'update-vps.sh', 'setup-root.sh', 'claude-web', 'claude-web.service',
+    'bootstrap-vps.sh', 'update-vps.sh', 'mobile-access.sh', 'setup-root.sh', 'claude-web', 'claude-web.service',
     'claude-web-access', 'claude-web-allow-ip', 'claude-web-access.service',
     'claude-web-access.timer', 'claude-web-access.sudoers', 'authorize-computer.sh',
     'install-codex.sh', 'install-login-browser.sh', 'enable-login-browser-sandbox.sh',

@@ -1997,3 +1997,12 @@ dialog.menu.chat-context {
 .search-steps { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .search-steps button:first-child svg { transform: rotate(180deg); }
 ::highlight(chat-search) { background: #ffda73; color: #242012; }
+
+.mobile-devices.card { display: grid; gap: 12px; margin-bottom: 12px; padding: 18px; }
+.mobile-devices .settings-description, .mobile-devices .web-sessions { margin: 0; }
+.mobile-devices > button { justify-self: start; }
+.mobile-devices li { flex-wrap: wrap; }
+.mobile-devices summary { cursor: pointer; color: var(--text-2); font-size: 14px; }
+.mobile-devices details[open] summary { margin-bottom: 8px; }
+.mobile-qr { width: min(240px, 100%); align-self: center; border-radius: 10px; }
+.mobile-manual { text-align: center; font: 600 18px/1.5 monospace; letter-spacing: .08em; }

@@ -7,6 +7,7 @@ import { navigate, onSamePage, useRoute } from './lib/router';
 import { dismissToast, useToasts } from './lib/toast';
 import { IconAlert, IconCheck, IconInfo } from './components/icons';
 import { socket } from './lib/ws';
+import { MobileLogin } from './components/MobileLogin';
 import { Login } from './components/Login';
 import { DesktopLogin } from './components/DesktopLogin';
 import { Sidebar } from './components/Sidebar';
@@ -38,7 +39,7 @@ const FilesView = lazy(() =>
   }),
 );
 
-type AuthState = 'checking' | 'out' | 'in';
+type AuthState = 'checking' | 'out' | 'in' | 'unavailable';
 
 function Toasts() {
   const toasts = useToasts();
@@ -121,6 +122,7 @@ function UpdateBanner() {
 
 export function App() {
   const [auth, setAuth] = useState<AuthState>('checking');
+  const [mobile, setMobile] = useState(false);
   const [notConfigured, setNotConfigured] = useState(false);
   const [drawer, setDrawer] = useState(false);
   const route = useRoute();
@@ -139,14 +141,35 @@ export function App() {
       setAuth('out');
     });
     api
-      .get<{ authenticated: boolean; configured: boolean }>('/api/auth/status')
+      .get<{ authenticated: boolean; configured: boolean; mobile: boolean }>('/api/auth/status')
       .then((s) => {
+        setMobile(s.mobile);
         setNotConfigured(!s.configured);
         if (s.authenticated) void enter();
         else setAuth('out');
       })
-      .catch(() => setAuth('out'));
+      .catch(() => setAuth('unavailable'));
   }, [enter]);
+
+  // A suspended PWA can outlive its cookie. A failed WS upgrade alone cannot tell
+  // the reconnect loop whether the device needs to sign a fresh challenge.
+  useEffect(() => {
+    if (!mobile || auth !== 'in') return;
+    let active = true;
+    const resume = () => {
+      if (document.visibilityState !== 'visible') return;
+      void api.get<{ authenticated: boolean }>('/api/auth/status').then(s => {
+        if (active && !s.authenticated) { socket.stop(); setAuth('out'); }
+      }).catch(() => {});
+    };
+    document.addEventListener('visibilitychange', resume);
+    window.addEventListener('online', resume);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', resume);
+      window.removeEventListener('online', resume);
+    };
+  }, [auth, mobile]);
 
   useEffect(() => setDrawer(false), [route]);
   useEffect(() => onSamePage(() => setDrawer(false)), []);
@@ -157,6 +180,11 @@ export function App() {
   }, [route]);
 
   if (auth === 'checking') return <div className="boot"><span className="spinner" /></div>;
+  if (auth === 'unavailable') return <div className="login"><div className="login-card">
+    <strong>Нет связи с AI-web</strong>
+    <button className="btn btn-primary" onClick={() => location.reload()}>Повторить</button>
+  </div></div>;
+  if (auth === 'out' && mobile) return <MobileLogin onLogin={enter} />;
   if (auth === 'out') return <Login onLogin={() => void enter()} notConfigured={notConfigured} desktopApproval={desktopRequest !== null} />;
   if (desktopRequest !== null) return <DesktopLogin request={desktopRequest} />;
 
@@ -206,6 +234,7 @@ export function App() {
     case 'settings':
       main = (
         <SettingsPage
+          mobile={mobile}
           onMenu={openMenu}
           onLogout={() => {
             socket.stop();

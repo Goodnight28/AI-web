@@ -40,6 +40,8 @@ export interface Config {
   publicOrigins: string[];
   /** Root-owned list of allowed client IPs (one per line, CIDR allowed). */
   ipAllowlistFile: string;
+  /** Present only while the separate, root-managed PWA listener is enabled. */
+  mobileOriginFile: string;
   /** Only for local development: skip the app-level IP allowlist. */
   disableIpAllowlist: boolean;
   session: { absoluteHours: number; idleHours: number };
@@ -82,6 +84,7 @@ export const DEFAULT_CONFIG: Config = {
   port: 8787,
   publicOrigins: [],
   ipAllowlistFile: '/etc/claude-web/allowed-ips',
+  mobileOriginFile: '/etc/claude-web/mobile-origin',
   disableIpAllowlist: false,
   session: { absoluteHours: 168, idleHours: 24 },
   telegram: { botToken: '', chatId: '' },

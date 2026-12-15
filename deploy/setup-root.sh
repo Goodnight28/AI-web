@@ -76,6 +76,7 @@ install -d -m 755 /etc/claude-web
 } > /etc/claude-web/allowed-ips
 chmod 644 /etc/claude-web/allowed-ips
 install -m 755 "$HERE/claude-web-allow-ip" /usr/local/sbin/claude-web-allow-ip
+install -m 755 "$HERE/mobile-access.sh" /usr/local/sbin/claude-web-mobile
 
 # ---------- 1b. access toggles (claude-web-access) ----------
 install -m 755 "$HERE/claude-web-access" /usr/local/sbin/claude-web-access

@@ -11,17 +11,21 @@ class Socket {
   connected = false;
   private statusListeners = new Set<(c: boolean) => void>();
 
+  private resume = () => {
+    if (document.visibilityState === 'visible' && !this.connected && !this.stopped) this.connect();
+  };
+
   start() {
     if (!this.stopped) return;
     this.stopped = false;
     this.connect();
-    document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible' && !this.connected && !this.stopped) this.connect();
-    });
+    document.addEventListener('visibilitychange', this.resume);
   }
 
   stop() {
+    document.removeEventListener('visibilitychange', this.resume);
     this.stopped = true;
+    this.setConnected(false);
     if (this.timer) clearTimeout(this.timer);
     this.ws?.close();
     this.ws = null;
@@ -51,8 +55,9 @@ class Socket {
       for (const l of this.listeners) l(msg);
     };
     ws.onclose = (ev) => {
+      if (this.ws !== ws) return;
+      this.ws = null;
       this.setConnected(false);
-      if (this.ws === ws) this.ws = null;
       if (ev.code === 4001) {
         location.reload();
         return;

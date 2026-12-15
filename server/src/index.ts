@@ -35,6 +35,7 @@ import { registerGitHubAccount } from './github-account.ts';
 import { AgentBrowser, agentBrowserConfig, registerAgentBrowserControl, registerAgentBrowserRoutes } from './agent-browser.ts';
 import { GitChangesError, gitWorkspaceChanges, gitWorkspaceFileDiff, repository } from './git-changes.ts';
 import { chatWorktreeOptions, createChatWorktree, listGitBranches, type ChatWorktree } from './git-worktree.ts';
+import { MOBILE_COOKIE, MOBILE_PUBLIC, mobileRoutes } from './mobile-auth.ts';
 import { AuthService, COOKIE_NAME } from './auth.ts';
 import { searchLocal } from './history-worker.ts';
 import { HistorySearchCursors, legacyEntry, untilSearchAbort, type HistorySource } from './history-search.ts';
@@ -264,7 +265,11 @@ interface Client {
   sessionHash: string;
 }
 const clients = new Set<Client>();
-const termSockets = new Set<WebSocket>();
+const termSockets = new Map<WebSocket, string>();
+function closeEndedSockets() {
+  for (const c of clients) if (!auth.isAlive(c.sessionHash)) c.ws.close(4001, 'revoked');
+  for (const [ws, hash] of termSockets) if (!auth.isAlive(hash)) ws.close(4001, 'revoked');
+}
 
 function send(c: Client, msg: unknown) {
   if (c.ws.readyState === 1) c.ws.send(JSON.stringify(msg));
@@ -781,16 +786,22 @@ const app = Fastify({
   logger: { level: 'warn' },
 });
 
+const mobileOrigin = cachedFile(config.mobileOriginFile, text => {
+  const value = text.trim();
+  const url = new URL(value);
+  return url.protocol === 'https:' && url.port === '9443' && url.origin === value ? value : '';
+}, '');
+
 function allowedOrigins(): Set<string> {
   const port = config.port;
-  return new Set([...config.publicOrigins, `http://127.0.0.1:${port}`, `http://localhost:${port}`]);
+  return new Set([...config.publicOrigins, ...(mobileOrigin() ? [mobileOrigin()] : []), `http://127.0.0.1:${port}`, `http://localhost:${port}`]);
 }
 
 function parseCookies(header: string | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
+  const out: Record<string, string> = Object.create(null);
   for (const part of (header || '').split(';')) {
     const i = part.indexOf('=');
-    if (i > 0) out[part.slice(0, i).trim()] = decodeURIComponent(part.slice(i + 1).trim());
+    if (i > 0) out[part.slice(0, i).trim()] = part.slice(i + 1).trim();
   }
   return out;
 }
@@ -802,6 +813,8 @@ function fail(reply: FastifyReply, status: number, error: string) {
 declare module 'fastify' {
   interface FastifyRequest {
     webSession?: { hash: string; id: string };
+    mobile: boolean;
+    cookiesByName: Record<string, string>;
   }
 }
 
@@ -811,30 +824,31 @@ declare module 'fastify' {
 const PUBLIC_ROUTES = new Set<string | undefined>([undefined, '/', '/*', '/api/auth/login', '/api/auth/status', DESKTOP_DOWNLOAD_ROUTE, ...DESKTOP_PUBLIC_ROUTES]);
 
 app.addHook('onRequest', async (req, reply) => {
-  // 1. IP allowlist (the firewall and Caddy check it too).
-  if (!auth.ipPermitted(req.ip)) {
-    reply.code(403).header('connection', 'close').send('Forbidden');
-    return reply;
+  const route = req.routeOptions.url;
+  const mobile = mobileOrigin();
+  const host = req.headers.host;
+  // Caddy pins both Host and the marker on :9443. Never infer a mobile login from
+  // a forwarded IP, URL path, or client-supplied header on the ordinary listener.
+  req.mobile = Boolean(mobile && host === new URL(mobile).host);
+  if (req.mobile) {
+    if (req.raw.socket.remoteAddress !== '127.0.0.1' || req.headers['x-cw-mobile'] !== '1') return reply.code(403).send('Forbidden');
+    if (route?.startsWith('/api/devices') || route?.startsWith('/api/auth/desktop/') || route === '/api/auth/login' ||
+        route === DESKTOP_DOWNLOAD_ROUTE) return reply.code(404).send('Not found');
+  } else {
+    if (req.headers['x-cw-mobile'] || !auth.ipPermitted(req.ip)) return reply.code(403).header('connection', 'close').send('Forbidden');
+    if (![...allowedOrigins()].some(o => o !== mobile && new URL(o).host === host)) return reply.code(421).send('Misdirected request');
+    if (MOBILE_PUBLIC.has(route ?? '')) return reply.code(404).send('Not found');
   }
-  // 2. Host header — blocks DNS rebinding.
-  const origins = allowedOrigins();
-  const hostOk = [...origins].some((o) => new URL(o).host === req.headers.host);
-  if (!hostOk) {
-    reply.code(421).send('Misdirected request');
-    return reply;
+  const origin = req.headers.origin;
+  const mutation = req.method !== 'GET' && req.method !== 'HEAD';
+  if (mutation || req.headers.upgrade) {
+    const badOrigin = req.mobile ? origin !== mobile : origin && (origin === mobile || !allowedOrigins().has(origin));
+    if (badOrigin || (mutation && req.headers['x-cw'] !== '1')) return reply.code(403).send({ error: 'CSRF check failed' });
   }
-  // 3. CSRF: every mutating request needs same-origin + a custom header.
-  if (req.method !== 'GET' && req.method !== 'HEAD') {
-    const origin = req.headers.origin;
-    if ((origin && !origins.has(origin)) || req.headers['x-cw'] !== '1') {
-      reply.code(403).send({ error: 'CSRF check failed' });
-      return reply;
-    }
-  }
-  // 4. Session for everything that isn't explicitly public.
-  if (PUBLIC_ROUTES.has(req.routeOptions.url)) return;
-  const token = parseCookies(req.headers.cookie)[COOKIE_NAME];
-  const s = auth.validate(token, req.ip, String(req.headers['user-agent'] || ''));
+  req.cookiesByName = parseCookies(req.headers.cookie);
+  if (PUBLIC_ROUTES.has(route) || MOBILE_PUBLIC.has(route ?? '')) return;
+  const token = req.cookiesByName[req.mobile ? MOBILE_COOKIE : COOKIE_NAME];
+  const s = auth.validate(token, req.ip, String(req.headers['user-agent'] || ''), req.mobile);
   if (!s) {
     reply.code(401).send({ error: 'unauthorized' });
     return reply;
@@ -871,6 +885,7 @@ await app.register(fastifyWebsocket, { options: { maxPayload: 1024 * 1024 } });
 
 // ---------- auth ----------
 
+mobileRoutes(app, auth, mobileOrigin, closeEndedSockets);
 desktopAuthRoutes(app, auth);
 teamRoutes(app, team);
 telegramSettingsRoutes(app, auth, loadConfig, (role, binding) => {
@@ -878,9 +893,9 @@ telegramSettingsRoutes(app, auth, loadConfig, (role, binding) => {
 }, () => team.botId);
 
 app.get('/api/auth/status', async (req) => {
-  const token = parseCookies(req.headers.cookie)[COOKIE_NAME];
-  const s = auth.validate(token, req.ip, String(req.headers['user-agent'] || ''));
-  return { configured: auth.configured, authenticated: Boolean(s), locked: Boolean(auth.getLock()) };
+  const token = req.cookiesByName[req.mobile ? MOBILE_COOKIE : COOKIE_NAME];
+  const s = auth.validate(token, req.ip, String(req.headers['user-agent'] || ''), req.mobile);
+  return { mobile: req.mobile, configured: auth.configured, authenticated: Boolean(s), locked: Boolean(auth.getLock()) };
 });
 
 app.post('/api/auth/login', async (req, reply) => {
@@ -900,7 +915,8 @@ app.post('/api/auth/login', async (req, reply) => {
 
 app.post('/api/auth/logout', async (req, reply) => {
   auth.logout(req.webSession!.hash);
-  reply.header('set-cookie', `${COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`);
+  closeEndedSockets();
+  reply.header('set-cookie', `${req.mobile ? MOBILE_COOKIE : COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`);
   return { ok: true };
 });
 
@@ -910,12 +926,11 @@ app.post('/api/auth/revoke', async (req, reply) => {
   const b = (req.body || {}) as { id?: string; all?: boolean };
   if (b.all) {
     auth.revokeAll();
-    for (const c of clients) c.ws.close(4001, 'revoked');
-    for (const ws of termSockets) ws.close(4001, 'revoked');
-    reply.header('set-cookie', `${COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`);
+    reply.header('set-cookie', `${req.mobile ? MOBILE_COOKIE : COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0`);
   } else if (typeof b.id === 'string') {
     auth.revoke(b.id);
   }
+  closeEndedSockets();
   return { ok: true };
 });
 
@@ -2572,7 +2587,7 @@ app.register(async (f) => {
     }
     const q = req.query as Record<string, string>;
     const sessionHash = req.webSession!.hash;
-    termSockets.add(socket);
+    termSockets.set(socket, sessionHash);
     let cols = termSize(q.cols, 80, 1000);
     let rows = termSize(q.rows, 24, 500);
     /** input that arrives before the pty is up */

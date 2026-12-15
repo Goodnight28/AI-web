@@ -9,7 +9,7 @@ fail() { echo "FAIL $CUR: $*"; fails=$((fails + 1)); }
 
 test_syntax() {
   local f
-  for f in setup-root.sh claude-web-allow-ip claude-web-access; do
+  for f in setup-root.sh claude-web-allow-ip claude-web-access mobile-access.sh; do
     bash -n "$D/$f" || fail "$f"
   done
 }
@@ -37,12 +37,20 @@ caddy_with_site() {
     write_caddyfile "$mode"
   )
   CW_ACCESS_TEST_ROOT="$R" "$D/claude-web-access" render --no-reload || fail "render failed"
-  /usr/bin/caddy adapt --config "$R/etc/caddy/Caddyfile.new" --adapter caddyfile 2> "$T/adapt.err" > "$T/adapt.json" || fail "adapt: $(tail -2 "$T/adapt.err")"
+  (
+    source "$D/mobile-access.sh"
+    render_mobile 203.0.113.10
+  ) > "$R/etc/caddy/sites.d/ai-web-mobile.caddy"
+  caddy adapt --config "$R/etc/caddy/Caddyfile.new" --adapter caddyfile 2> "$T/adapt.err" > "$T/adapt.json" || fail "adapt: $(tail -2 "$T/adapt.err")"
   python3 - "$T/adapt.json" "$mode" <<'EOF' || fail "$mode: unexpected Caddy config"
 import json, sys
 d = json.load(open(sys.argv[1]))
 servers = {s["listen"][0]: s for s in d["apps"]["http"]["servers"].values()}
-assert sorted(servers) == [":443", ":80", ":8443"], sorted(servers)
+assert sorted(servers) == [":443", ":80", ":8443", ":9443"], sorted(servers)
+mobile = json.dumps(servers[":9443"]).lower()
+assert "x-cw-mobile" in mobile and "203.0.113.10:9443" in mobile and "127.0.0.1:8787" in mobile, mobile
+assert "x-cw-mobile" not in json.dumps(servers[":443"]).lower()
+assert "__Host-cw" in json.dumps(servers[":8443"])
 pols = d["apps"]["tls"]["automation"]["policies"]
 ip = [p for p in pols if p["subjects"] == ["203.0.113.10"]]
 assert len(ip) == 1, pols

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { MobileDevices } from './MobileDevices';
 import { ComputerSettings } from './ComputerSettings';
 import { desktopMode, nativeTheme } from '../lib/desktop';
 import { api } from '../lib/api';
@@ -72,8 +73,9 @@ export function applyTheme(t: 'dark' | 'light' | 'system') {
 function DevicesIcon() {
   return <svg width="30" height="30" viewBox="0 0 32 32" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true"><rect x="2" y="4" width="22" height="16" rx="2" /><path d="M8 26h10M13 20v6" /><rect x="22" y="13" width="8" height="16" rx="1.5" /></svg>;
 }
-export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogout: () => void }) {
+export function SettingsPage({ onMenu, onLogout, mobile = false }: { mobile?: boolean; onMenu: () => void; onLogout: () => void }) {
   const [sessions, setSessions] = useState<WebSession[]>([]);
+  const [deviceRevision, setDeviceRevision] = useState(0);
   const [sessionError, setSessionError] = useState('');
   const [theme, setTheme] = useState(getTheme());
   const [accounts, setAccounts] = useState<Record<Engine, Account | null>>({ claude: null, codex: null, gemini: null });
@@ -125,7 +127,7 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
   useEffect(() => { void loadSessions(); }, [loadSessions]);
   async function revoke(id: string) {
     setBusy(true);
-    try { await api.post('/api/auth/revoke', { id }); toast('Вход на устройстве завершён', 'ok'); await loadSessions(); }
+    try { await api.post('/api/auth/revoke', { id }); toast('Вход на устройстве завершён', 'ok'); setDeviceRevision(n => n + 1); await loadSessions(); }
     catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); }
   }
   async function revokeAll() {
@@ -210,12 +212,14 @@ export function SettingsPage({ onMenu, onLogout }: { onMenu: () => void; onLogou
       <TelegramSettings />
       <UpdateSettings />
       {!desktopMode().desktop && <section className="settings-section" aria-labelledby="settings-appearance"><h3 id="settings-appearance">Оформление</h3><div className="settings-themes" role="group" aria-label="Тема оформления">{(['system', 'light', 'dark'] as const).map((t) => <button key={t} className={`settings-theme ${theme === t ? 'selected' : ''}`} aria-pressed={theme === t} onClick={() => { setTheme(t); applyTheme(t); }}><span className={`settings-theme-preview preview-${t}`} aria-hidden="true"><span className="theme-window"><span className="theme-dots"><i /><i /><i /></span><span className="theme-sidebar"><i /><i /><i /></span><span className="theme-content"><i /><i /><i /></span></span></span><span className="settings-theme-label">{t === 'system' ? 'Системная' : t === 'light' ? <><IconSun size={14} /> Светлая</> : <><IconMoon size={14} /> Тёмная</>}</span>{theme === t && <span className="settings-theme-check" aria-hidden="true">✓</span>}</button>)}</div></section>}
-      <section className="settings-section" aria-labelledby="settings-devices"><h3 id="settings-devices">Устройства</h3><details className="settings-devices card"><summary><span className="settings-device-mark"><DevicesIcon /></span><span className="settings-device-heading"><strong>Активные устройства</strong><span>{sessionError ? 'Не удалось загрузить' : others ? `Это устройство и ещё ${others}` : 'Это устройство'}</span></span><IconChevron size={20} /></summary>
+      <section className="settings-section" aria-labelledby="settings-devices"><h3 id="settings-devices">Устройства</h3>
+        {!mobile && <MobileDevices key={deviceRevision} refresh={loadSessions} />}
+        <details className="settings-devices card"><summary><span className="settings-device-mark"><DevicesIcon /></span><span className="settings-device-heading"><strong>Активные устройства</strong><span>{sessionError ? 'Не удалось загрузить' : others ? `Это устройство и ещё ${others}` : 'Это устройство'}</span></span><IconChevron size={20} /></summary>
         {sessionError && <p className="settings-account-error">{sessionError}<button className="link-btn" onClick={() => void loadSessions()}>Повторить</button></p>}
         <ul className="web-sessions">{sessions.map((s) => <li key={s.id}><div><div className="ws-device">{s.device} {s.current && <span className="badge ok">это устройство</span>}</div><div className="muted small">{s.ip} · вход {fmtDateTime(s.createdAt)} · активность {relTime(s.lastSeenAt)}</div></div>{!s.current && <button className="btn btn-small" disabled={busy} onClick={() => void revoke(s.id)}>Завершить</button>}</li>)}</ul>
-        {confirmAll ? <div className="settings-actions"><span className="small">Завершить все входы, включая этот?</span><button className="btn btn-small btn-danger" disabled={busy} onClick={() => void revokeAll()}>Завершить все</button><button className="btn btn-small" onClick={() => setConfirmAll(false)}>Отмена</button></div> : <button className="link-btn" onClick={() => setConfirmAll(true)}>Завершить все входы…</button>}
+        {confirmAll ? <div className="settings-actions"><span className="small">Завершить все входы и отозвать доступ всех подключённых телефонов?</span><button className="btn btn-small btn-danger" disabled={busy} onClick={() => void revokeAll()}>Завершить все</button><button className="btn btn-small" onClick={() => setConfirmAll(false)}>Отмена</button></div> : <button className="link-btn" onClick={() => setConfirmAll(true)}>Завершить все входы…</button>}
       </details></section>
-      <button className="settings-logout" onClick={() => void logout()}><IconLogout size={20} /> Выйти из Claude Web</button>
+      <button className="settings-logout" onClick={() => void logout()}><IconLogout size={20} /> {mobile ? 'Выйти и отвязать устройство' : 'Выйти из AI-web'}</button>
     </div>
     {login && <LoginBrowser provider={login.provider} manual={login.manual} onClose={() => { setLogin(null); void refreshAccounts(); }} onSuccess={() => { setLogin(null); toast(`${ENGINE_NAMES[login.provider]} подключён`, 'ok'); void refreshAccounts(); void loadBootstrap().catch(() => {}); }} />}
   </div>;

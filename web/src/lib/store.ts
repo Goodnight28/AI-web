@@ -288,7 +288,7 @@ export async function saveSidebarOrder(change: { groups: string[] } | { cwd: str
 
 let started = false;
 export function startGlobalFeed() {
-  if (started) return;
+  if (started) return socket.start();
   started = true;
   socket.onStatus((connected) => {
     set({ connected });

@@ -19,7 +19,16 @@ export interface SessionSettings {
   engine?: Engine;
 }
 
+export interface MobileDevice {
+  id: string;
+  publicKey: string;
+  name: string;
+  createdAt: number;
+  lastSeenAt: number;
+}
+
 export interface WebSession {
+  deviceId?: string;
   id: string;
   createdAt: number;
   lastSeenAt: number;
@@ -118,6 +127,7 @@ export interface AppState {
   sessionFolders: Record<string, string>;
   /** keyed by sha256(cookie token) */
   webSessions: Record<string, WebSession>;
+  mobileDevices?: MobileDevice[];
   knownIps: string[];
   totpLastStep: number;
   defaults: SessionSettings & { cwd?: string };

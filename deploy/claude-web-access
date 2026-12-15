@@ -80,6 +80,7 @@ load_site() {
   [[ -n "$(kv "$f" NAME)" ]] || die "У сайта $id нет NAME"
   [[ $PORT =~ ^[0-9]{4,5}$ ]] && (( PORT >= 1024 && PORT <= 65535 && PORT != 8787 )) \
     || die "Недопустимый порт сайта $id: $PORT"
+  [[ $PORT != 9443 || ! -e $R/etc/claude-web/mobile-origin ]] || die "Порт 9443 используется для мобильного входа"
   ssh="$(ssh_port)"
   [[ $PORT != "${ssh:-22}" ]] || die "Порт сайта $id совпадает с портом SSH"
   [[ $UPSTREAM =~ ^127\.0\.0\.1:[0-9]{2,5}$ ]] || die "Недопустимый upstream сайта $id: $UPSTREAM"
@@ -236,7 +237,10 @@ https://$ip:$PORT {
 	abort @denied
 
 	header -Server
-	reverse_proxy $UPSTREAM
+	reverse_proxy $UPSTREAM {
+		# Cookies share a host across ports. Keep AI-web credentials out of preview apps.
+		header_up Cookie "(^|; *)__Host-cw(-mobile|-pair)?=[^;]*" ""
+	}
 	log {
 		output file /var/log/caddy/site-$id.log {
 			roll_size 20MiB
