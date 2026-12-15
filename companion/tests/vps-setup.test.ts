@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { currentStep, totpAt } from '../../server/src/crypto.ts';
-import { prepareIdentityFile, sshArguments, VpsSetup, vpsTarget } from '../src/vps-setup.ts';
+import { prepareIdentityFile, sshArguments, stageRelease, VpsSetup, vpsTarget } from '../src/vps-setup.ts';
 
 const target = { host: '45.67.89.10', port: 2222 };
 
@@ -35,7 +35,7 @@ test('only explicit public IPv4 targets and numeric SSH ports enter the installe
     '127.1', '127.0.0.1', '169.254.169.254', '172.16.0.2', '100.64.0.1', '192.168.1.1',
     '192.0.2.1', '198.51.100.1', '203.0.113.1', '224.1.2.3', '255.255.255.255', '1.2.3.4;echo'])
     assert.throws(() => vpsTarget({ host }), /IPv4/);
-  for (const port of [0, -1, 65536, 1.5, '22', null]) assert.throws(() => vpsTarget({ host: target.host, port }), /порт/);
+  for (const port of [0, -1, 80, 443, 8787, 9443, 65536, 1.5, '22', null]) assert.throws(() => vpsTarget({ host: target.host, port }), /порт/);
   assert.deepEqual(vpsTarget({ host: target.host }), { host: target.host, port: 22 });
 });
 
@@ -112,4 +112,37 @@ test('failed HTTPS verification never offers credentials or a ready server', asy
   assert.equal(wizard.state.phase, 'error');
   assert.equal(wizard.state.message, 'Ошибка HTTPS');
   assert.equal(wizard.state.totpSecret, undefined);
+});
+
+test('existing VPS enables mobile from the Mac bundle without bootstrap, account creation or saved secrets', async t => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'mobile-setup-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  assert.match(stageRelease(true), /deploy\/mobile-access.sh migrate/);
+  assert.doesNotMatch(stageRelease(true), /bootstrap-vps|\/home\/|setup-root/);
+  assert.match(stageRelease(false), /bootstrap-vps/);
+  let count = 0;
+  let resume!: () => void;
+  const wizard = new VpsSetup(dir, {
+    async install() { assert.fail(); }, async account() { assert.fail(); }, async configured() { assert.fail(); },
+    async mobile(t, signal, file) {
+      count++;
+      assert.deepEqual(t, target);
+      assert.equal(signal.aborted, false);
+      assert.equal(file, '/tmp/ssh-key');
+      await new Promise<void>(resolve => { resume = resolve; });
+    },
+  }, () => {});
+  const site = 'https://' + target.host;
+  await assert.rejects(wizard.mobile(site + ':9443', 22), /без порта/);
+  await assert.rejects(wizard.mobile('https://localhost', 22), /IPv4/);
+  const started = wizard.mobile(site, target.port, '/tmp/ssh-key');
+  assert.equal(wizard.busy, true);
+  assert.throws(() => wizard.install(target), /уже выполняется/);
+  await assert.rejects(wizard.mobile(site, target.port), /текущую настройку/);
+  resume();
+  await started;
+  assert.equal(count, 1);
+  assert.equal(wizard.busy, false);
+  assert.equal(wizard.state.phase, 'idle');
+  assert.deepEqual(await fs.readdir(dir), []);
 });

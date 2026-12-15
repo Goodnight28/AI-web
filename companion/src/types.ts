@@ -42,6 +42,7 @@ export interface Bridge {
   settingsPage(value: 'app' | 'accounts'): Promise<Snapshot>;
   site(url: string): Promise<Snapshot>;
   vpsPickKey(): Promise<string | null>;
+  vpsMobile(target: { site: string; port: number; identityFile?: string }): Promise<Snapshot>;
   vpsInstall(target: { host: string; port: number; identityFile?: string }): Promise<Snapshot>;
   vpsAccount(account: { username: string; password: string; code: string }): Promise<Snapshot>;
   chatReload(): Promise<Snapshot>;

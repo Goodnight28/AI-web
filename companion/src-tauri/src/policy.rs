@@ -10,6 +10,7 @@ pub const METHODS: &[&str] = &[
     "settings-page",
     "site",
     "vps-install",
+    "vps-mobile",
     "vps-pick-key",
     "vps-account",
     "chat-reload",

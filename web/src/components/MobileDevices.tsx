@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { api } from '../lib/api';
 import { fmtDateTime, relTime } from '../lib/format';
 import { toast } from '../lib/toast';
+import { desktopMode } from '../lib/desktop';
 import { Modal } from './Modal';
 
 interface Device { id: string; name: string; createdAt: number; lastSeenAt: number }
@@ -70,10 +71,11 @@ export function MobileDevices({ refresh }: { refresh: () => Promise<void> }) {
       <p className="settings-description">Открывайте чаты с домашнего экрана в любой сети. Подключайте только свои устройства.</p>
       <button className="btn btn-primary" disabled={busy} onClick={() => void act('start')}>Подключить телефон</button>
     </>}
-    {data && !data.origin && <details>
-      <summary>Как включить мобильный вход</summary>
-      <p className="modal-text">На VPS выполните от root <code>claude-web-mobile on</code>. Если команды нет, используйте <code>bash deploy/mobile-access.sh on</code> из папки обновлённого AI-web. Если у хостинга есть сетевой экран, разрешите входящий TCP 9443. Затем обновите страницу.</p>
-    </details>}
+    {data && !data.origin && <>
+      <p className="modal-text">В приложении AI-web на Mac откройте «Настройки → Настроить вход с телефона». На уже установленном сервере это нужно сделать один раз. Затем обновите страницу.</p>
+      {desktopMode().unified && <a className="btn btn-primary" href="aiweb://settings/app">Открыть настройки приложения</a>}
+      <button className="btn btn-small" onClick={() => void load()}>Проверить подключение</button>
+    </>}
     {error && <div className="login-error" role="alert">{error}</div>}
     {!!data?.devices.length && <ul className="web-sessions">{data.devices.map(d => <li key={d.id}>
       <div><strong>{d.name}</strong><div className="muted small">Подключено {fmtDateTime(d.createdAt)} · активность {relTime(d.lastSeenAt)}</div></div>

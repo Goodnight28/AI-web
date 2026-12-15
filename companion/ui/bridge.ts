@@ -38,6 +38,7 @@ window.computer = {
   settingsPage: (value) => request('settings-page', value),
   site: (value) => request('site', value),
   vpsPickKey: () => request('vps-pick-key'),
+  vpsMobile: (value) => request('vps-mobile', value),
   vpsInstall: (value) => request('vps-install', value),
   vpsAccount: (value) => request('vps-account', value),
   chatReload: () => request('chat-reload'),

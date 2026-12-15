@@ -21,6 +21,7 @@ read_connection
 export public_ip SSH_CONNECTION
 reject 'порт SSH' env SSH_CONNECTION="8.8.8.8 1 10.1.0.4 65536" bash -c 'source "$installer"; read_connection'
 reject 'Порт SSH совпадает' env SSH_CONNECTION="8.8.8.8 1 10.1.0.4 443" bash -c 'source "$installer"; read_connection'
+reject 'Порт SSH совпадает' env SSH_CONNECTION="8.8.8.8 1 10.1.0.4 9443" bash -c 'source "$installer"; read_connection'
 reject 'публичный IPv4' env public_ip=127.0.0.1 bash -c 'source "$installer"; read_connection'
 reject 'публичный IPv4' env public_ip=224.0.0.1 bash -c 'source "$installer"; read_connection'
 reject 'публичный IPv4' env SSH_CONNECTION="10.1.0.1 1 10.1.0.4 22" bash -c 'source "$installer"; read_connection'
@@ -59,6 +60,9 @@ sed -i.bak '/8080/d' "$test_dir/sockets"
 echo 'tcp LISTEN 0 128 127.0.0.1:8787 0.0.0.0:*' >> "$test_dir/sockets"
 reject '127.0.0.1:8787' bash -c 'source "$installer"; check_clean_network'
 sed -i.bak '/8787/d' "$test_dir/sockets"
+echo 'tcp LISTEN 0 128 127.0.0.1:9443 0.0.0.0:*' >> "$test_dir/sockets"
+reject '127.0.0.1:9443' bash -c 'source "$installer"; check_clean_network'
+sed -i.bak '/9443/d' "$test_dir/sockets"
 echo 'ufw allow 22/tcp' >> "$test_dir/ufw-added"
 reject 'правила UFW' bash -c 'source "$installer"; check_clean_network'
 sed -i.bak '/^ufw/d' "$test_dir/ufw-added"
@@ -91,3 +95,12 @@ check_caddy_config "$test_dir/Caddyfile"
 printf '%s\n' '# Managed by claude-web/deploy/setup-root.sh' 'custom modifications' > "$test_dir/Caddyfile"
 reject 'изменилась вне мастера' bash -c 'source "$installer"; check_caddy_config "$test_dir/Caddyfile"'
 echo 'PASS preserves Caddy edits on interrupted installations'
+
+source="$test_dir/payload"
+mkdir -p "$source/deploy"
+echo '[[ $1 == on ]] || exit 1; echo on >> "$test_dir/mobile.calls"' > "$source/deploy/mobile-access.sh"
+phase mobile configure_mobile
+phase mobile configure_mobile
+[[ $(cat "$test_dir/mobile.calls") == on ]]
+awk '/^  verify_server$/{s=NR} /^  failed_stage=mobile; phase mobile configure_mobile$/{m=NR} /^  touch .*ready/{r=NR} END{exit !(s && s<m && m<r)}' "$installer"
+echo 'PASS the default VPS install enables mobile once after service health and before readiness'

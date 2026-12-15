@@ -41,7 +41,7 @@ test('PWA pairing, mobile-only sessions, IP changes, replay and revocation on th
     CLAUDE_WEB_DATA_DIR: root, CLAUDE_CONFIG_DIR: root + '/claude', XDG_DATA_HOME: root + '/xdg', CODEX_HOME: root + '/codex' } });
   t.after(async () => {
     if (child.exitCode === null && child.signalCode === null) { child.kill('SIGKILL'); await once(child, 'exit'); }
-    await fs.rm(root, { force: true, recursive: true });
+    await fs.rm(root, { force: true, recursive: true, maxRetries: 5, retryDelay: 100 });
   });
   let log = '';
   child.stdout.on('data', chunk => { log += chunk; });

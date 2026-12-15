@@ -18,6 +18,7 @@ export interface VpsSetupState extends VpsTarget {
 interface AccountInput { username: string; password: string; code: string }
 interface Operations {
   install(target: VpsTarget, progress: (message: string) => void, signal: AbortSignal, identityFile?: string): Promise<void>;
+  mobile?(target: VpsTarget, signal: AbortSignal, identityFile?: string): Promise<void>;
   account(target: VpsTarget, data: AccountInput & { totpSecret: string }, signal: AbortSignal, identityFile?: string): Promise<void>;
   configured(target: VpsTarget, signal: AbortSignal): Promise<boolean>;
 }
@@ -32,6 +33,7 @@ export function vpsTarget(input: unknown): VpsTarget {
     || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100))) || (a === 203 && b === 0 && c === 113))
     throw new Error('Для установки нужен публичный IPv4-адрес VPS.');
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('SSH-порт должен быть от 1 до 65535.');
+  if ([80, 443, 8787, 9443].includes(port)) throw new Error('Порт SSH совпадает с одним из портов AI-web.');
   return { host, port };
 }
 
@@ -39,13 +41,16 @@ const stages: Record<string, string> = {
   preflight: 'Проверяем систему и существующие службы…',
   packages: 'Устанавливаем системные пакеты…', server: 'Устанавливаем AI-web…',
   providers: 'Подготавливаем AI-провайдеров…', network: 'Настраиваем HTTPS и сетевой доступ…',
-  health: 'Проверяем службу AI-web…',
+  health: 'Проверяем службу AI-web…', mobile: 'Настраиваем защищённый вход с телефона…',
 };
 
-const stageRelease = [
+// Both commands use only the trusted desktop bundle. Never run a file from
+// the web-service user's writable checkout as root on an existing VPS.
+export const stageRelease = (mobileOnly: boolean) => [
   'set -eu', 'umask 077', 'dir=$(mktemp -d /root/.ai-web-install.XXXXXXXX)',
   "trap 'rm -rf -- \"$dir\"' EXIT", 'cd "$dir"', 'cat > release.tar.gz',
-  'tar -xzf release.tar.gz', 'umask 022', 'bash deploy/bootstrap-vps.sh "$1" </dev/null',
+  'tar -xzf release.tar.gz', 'umask 022',
+  mobileOnly ? 'bash deploy/mobile-access.sh migrate "$1" </dev/null' : 'bash deploy/bootstrap-vps.sh "$1" </dev/null',
 ].join('\n');
 const shellQuote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'";
 
@@ -130,9 +135,9 @@ async function ssh(target: VpsTarget, env: NodeJS.ProcessEnv, command: string, i
   throw new Error('Не удалось создать учётную запись на VPS. Повторите настройку.');
 }
 
-function authStatus(host: string, signal: AbortSignal): Promise<boolean> {
+function authStatus(host: string, signal: AbortSignal, port = 443): Promise<{ configured: boolean; mobile?: boolean }> {
   return new Promise((resolve, reject) => {
-    const req = https.get({ hostname: host, path: '/api/auth/status', rejectUnauthorized: true, signal }, (res) => {
+    const req = https.get({ hostname: host, port, path: '/api/auth/status', rejectUnauthorized: true, signal }, (res) => {
       let body = '';
       res.setEncoding('utf8');
       res.on('error', reject);
@@ -145,7 +150,7 @@ function authStatus(host: string, signal: AbortSignal): Promise<boolean> {
           const value = JSON.parse(body);
           if (res.statusCode !== 200 || typeof value.configured !== 'boolean' || value.authenticated !== false || typeof value.locked !== 'boolean')
             throw new Error('Некорректный ответ AI-web.');
-          resolve(value.configured);
+          resolve({ configured: value.configured, mobile: value.mobile });
         } catch (error) { reject(error); }
       });
     });
@@ -153,15 +158,28 @@ function authStatus(host: string, signal: AbortSignal): Promise<boolean> {
   });
 }
 export function vpsOperations(env: () => NodeJS.ProcessEnv): Operations {
+  async function upload(target: VpsTarget, signal: AbortSignal, mobileOnly: boolean, identityFile?: string, progress?: (message: string) => void) {
+    const file = await fs.open(new URL('./assets/vps-release.tar.gz', import.meta.url)).catch(() => {
+      throw new Error('В приложении отсутствует пакет установки VPS. Установите полную сборку AI-web.');
+    });
+    try {
+      await ssh(target, env(), 'exec /bin/sh -c ' + shellQuote(stageRelease(mobileOnly)) + ' ai-web ' + target.host,
+        file.fd, signal, identityFile, progress);
+    } finally { await file.close(); }
+  }
+  async function checkMobile(target: VpsTarget, signal: AbortSignal) {
+    const status = await authStatus(target.host, AbortSignal.any([signal, AbortSignal.timeout(8000)]), 9443).catch(() => null);
+    if (status?.mobile !== true) throw new Error('Мобильный вход недоступен. Разрешите входящий TCP 9443 в панели хостинга и повторите проверку.');
+  }
   return {
-    async install(target, progress, signal, identityFile) {
-      const file = await fs.open(new URL('./assets/vps-release.tar.gz', import.meta.url)).catch(() => {
-        throw new Error('В приложении отсутствует пакет установки VPS. Установите полную сборку AI-web.');
-      });
-      try {
-        await ssh(target, env(), 'exec /bin/sh -c ' + shellQuote(stageRelease) + ' ai-web ' + target.host,
-          file.fd, signal, identityFile, progress);
-      } finally { await file.close(); }
+    install: (target, progress, signal, identityFile) => upload(target, signal, false, identityFile, progress),
+    async mobile(target, signal, identityFile) {
+      const current = await authStatus(target.host, AbortSignal.any([signal, AbortSignal.timeout(8000)])).catch(() => null);
+      if (!current) throw new Error('Проверьте доступ к AI-web с этого Mac.');
+      if (current.mobile !== false || !current.configured) throw new Error('Сначала обновите AI-web на VPS и завершите настройку учётной записи.');
+      if (await checkMobile(target, signal).then(() => true, () => false)) return;
+      await upload(target, signal, true, identityFile);
+      await checkMobile(target, signal);
     },
     async account(target, data, signal, identityFile) {
       await ssh(target, env(), 'exec runuser -u dev -- env -i -C /home/dev HOME=/home/dev USER=dev LANG=C.UTF-8 PATH=/home/dev/.local/bin:/usr/bin:/bin /home/dev/.local/bin/claude-web setup-first',
@@ -170,8 +188,12 @@ export function vpsOperations(env: () => NodeJS.ProcessEnv): Operations {
     async configured(target, signal) {
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(180_000)]);
       while (!deadline.aborted) {
-        try { return await authStatus(target.host, AbortSignal.any([deadline, AbortSignal.timeout(5000)])); }
-        catch { await delay(2500, undefined, { signal: deadline }).catch(() => {}); }
+        const status = await authStatus(target.host, AbortSignal.any([deadline, AbortSignal.timeout(5000)])).catch(() => null);
+        if (status) {
+          await checkMobile(target, deadline);
+          return status.configured;
+        }
+        await delay(2500, undefined, { signal: deadline }).catch(() => {});
       }
       throw new Error('AI-web пока недоступен по HTTPS с этого Mac. Проверьте доступ к портам 80 и 443 у хостинга, затем повторите настройку.');
     },
@@ -186,6 +208,19 @@ export class VpsSetup {
   private readonly changed: () => void;
   private readonly stop = new AbortController();
   private identityFile?: string;
+  private preparingMobile = false;
+  get busy() { return this.preparingMobile || this.state.phase === 'installing'; }
+
+  async mobile(site: string, port: number, identityFile?: string) {
+    if (this.busy || this.state.phase === 'account') throw new Error('Сначала завершите текущую настройку VPS.');
+    if (!site || !this.ops.mobile) throw new Error('Сохраните адрес действующего AI-web.');
+    const target = vpsTarget({ host: new URL(site).hostname, port });
+    if (site !== 'https://' + target.host) throw new Error('Нужен основной адрес AI-web без порта.');
+    this.preparingMobile = true;
+    try {
+      await this.ops.mobile(target, AbortSignal.any([this.stop.signal, AbortSignal.timeout(150_000)]), identityFile);
+    } finally { this.preparingMobile = false; }
+  }
   constructor(profile: string, ops: Operations, changed: () => void) {
     this.pendingFile = path.join(profile, 'vps-pending.json');
     this.ops = ops;
@@ -207,7 +242,7 @@ export class VpsSetup {
   close() { this.stop.abort(); }
 
   install(input: unknown, identityFile?: string) {
-    if (this.state.phase === 'installing') throw new Error('Настройка уже выполняется.');
+    if (this.busy) throw new Error('Настройка уже выполняется.');
     const target = vpsTarget(input);
     this.identityFile = identityFile;
     this.set({ ...target, phase: 'installing', message: 'Подключаемся к VPS и передаём пакет установки…' });

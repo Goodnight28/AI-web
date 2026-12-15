@@ -1458,6 +1458,10 @@ dialog summary { cursor: pointer; }
 .preferences-nav .button { border:0; background:transparent; color:var(--muted); box-shadow:none; }
 .preferences-nav .button.active { color:var(--ink); background:var(--hover); font-weight:600; }
 
+.mobile-setup { padding: 14px 16px; margin-top: 12px; }
+.mobile-setup summary { cursor: pointer; font-weight: 500; }
+.mobile-setup .setup-form { margin-top: 12px; }
+.mobile-setup p { overflow-wrap: anywhere; }
 .settings-vps { margin:12px 0 24px; }
 .setup-viewport {
   display:flex;

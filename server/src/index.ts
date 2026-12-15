@@ -1763,8 +1763,9 @@ app.post('/api/sessions', async (req, reply) => {
     if (err instanceof GitChangesError) return reply.code(err.status).send({ error: err.message, scope: 'worktree' });
     return sendError(reply, err);
   } finally {
-    await discard?.().catch(() => {});
+    // Persist the rollback before yielding to the failed HTTP response.
     if (computerBinding && !computers.binding(computerBinding).sessionId) computers.release(computerBinding);
+    await discard?.().catch(() => {});
   }
 });
 

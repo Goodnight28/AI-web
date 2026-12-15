@@ -10,7 +10,7 @@ read_connection() {
   read -r peer_ip peer_port local_ip ssh_port extra <<< "${SSH_CONNECTION:-}"
   [[ -n $ssh_port && -z $extra ]] || fail 'Для установки требуется прямое подключение по SSH.'
   [[ $ssh_port =~ ^[1-9][0-9]{0,4}$ ]] && (( ssh_port <= 65535 )) || fail 'Не удалось определить порт SSH.'
-  [[ $ssh_port != 80 && $ssh_port != 443 && $ssh_port != 8787 ]] || fail 'Порт SSH совпадает с одним из портов AI-web.'
+  [[ $ssh_port != 80 && $ssh_port != 443 && $ssh_port != 8787 && $ssh_port != 9443 ]] || fail 'Порт SSH совпадает с одним из портов AI-web.'
   python3 - "$public_ip" "$peer_ip" <<'PY' || fail 'Укажите публичный IPv4 сервера и подключитесь к нему напрямую по SSH.'
 import ipaddress, sys
 def public(address):
@@ -28,7 +28,7 @@ PY
 conflicting_listeners() {
   awk -v ssh="$ssh_port" '
     { addr=$5; port=addr; sub(/^.*:/, "", port); sub(/:[^:]+$/, "", addr) }
-    port == 80 || port == 443 || port == 8787 {print $5; next}
+    port == 80 || port == 443 || port == 8787 || port == 9443 {print $5; next}
     addr ~ /^(127\.|\[::1\]$)/ {next}
     $1 == "tcp" && port == ssh {next}
     $1 == "udp" && (port == 68 || port == 546) {next}
@@ -74,7 +74,7 @@ initialize() {
     return
   fi
   for location in "$state" /etc/claude-web /etc/caddy /home/dev /etc/sudoers.d/claude-web-access \
-      /usr/local/sbin/claude-web-access /usr/local/sbin/claude-web-allow-ip /etc/systemd/system/claude-web-access.{service,timer} \
+      /usr/local/sbin/claude-web-access /usr/local/sbin/claude-web-mobile /usr/local/sbin/claude-web-allow-ip /etc/systemd/system/claude-web-access.{service,timer} \
       /etc/apparmor.d/claude-web-login-browser; do
     [[ ! -e $location && ! -L $location ]] || fail "На VPS уже существует $location. Выберите готовый сервер или чистый VPS."
   done
@@ -211,7 +211,13 @@ with socket.create_connection(('127.0.0.1', 443), timeout=5) as conn:
     with ssl.create_default_context().wrap_socket(conn, server_hostname=sys.argv[1]):
         pass
 PY
-  touch "$state/ready"
+}
+
+# Never execute code from the app user's home as root. The Mac uploads a private
+# release under /root. The service must be healthy before enabling the public port.
+configure_mobile() {
+  bash "$source/deploy/mobile-access.sh" on ||
+    fail 'Не удалось настроить вход с телефона. Проверьте порт 9443 и повторите настройку.'
 }
 
 main() {
@@ -243,6 +249,8 @@ main() {
   failed_stage=network; phase network configure_network
   failed_stage=health; announce health
   verify_server
+  failed_stage=mobile; phase mobile configure_mobile
+  touch "$state/ready"
   trap - ERR
 }
 

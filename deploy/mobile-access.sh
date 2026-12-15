@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Opt-in PWA listener on a separate port. Run as root on a VPS managed by setup-root.sh.
+# PWA listener for the VPS wizard. Only the Mac installation bundle supplies migration code.
 set -euo pipefail
 
 render_mobile() {
@@ -16,7 +16,7 @@ https://$1:9443 {
 CADDY
 }
 
-fail() { echo "$*" >&2; exit 1; }
+fail() { echo "AIWEB_ERROR $*" >&2; exit 1; }
 validate() {
   runuser -u caddy -- env HOME=/var/lib/caddy caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 }
@@ -29,6 +29,23 @@ close_port() {
     [[ -n "$n" ]] || break
     ufw --force delete "$n"
   done
+}
+
+migrate_helpers() {
+  local dir=$1 site name refresh=0
+  for site in /etc/caddy/sites.d/site-*.caddy; do
+    [[ -e "$site" ]] || continue
+    name=${site##*/site-}
+    [[ -f /etc/claude-web/sites/${name%.caddy}.conf ]] &&
+      grep -q '^# Managed by claude-web-access ' "$site" ||
+      fail 'Обнаружена нестандартная конфигурация дополнительного сайта. Изменения не внесены.'
+    grep -qF '__Host-cw' "$site" || refresh=1
+  done
+  if (( refresh )); then
+    bash "$dir/claude-web-access" render || fail 'Не удалось защитить cookie на дополнительных сайтах.'
+  fi
+  install -m 755 "$dir/claude-web-access" /usr/local/sbin/claude-web-access
+  install -m 755 "$dir/mobile-access.sh" /usr/local/sbin/claude-web-mobile
 }
 
 main() {
@@ -49,6 +66,11 @@ main() {
       echo 'Мобильный вход отключён. Привязки сохранены.'
       return ;;
     on) ;;
+    migrate)
+      [[ -f /etc/claude-web/hosts && -f /etc/caddy/Caddyfile ]] ||
+        fail 'На этом VPS нет стандартной конфигурации AI-web с Caddy.'
+      grep -qxF "PUBLIC_IP=${2:?}" /etc/claude-web/hosts || fail 'IPv4 не совпадает с адресом установленного AI-web.'
+      ;;
     *) fail 'Использование: bash deploy/mobile-access.sh on|off' ;;
   esac
   grep -qxF 'import /etc/caddy/sites.d/*.caddy' /etc/caddy/Caddyfile || fail 'Нужна стандартная конфигурация Caddy из setup-root.sh'
@@ -62,16 +84,23 @@ main() {
   fi
   [[ ! -e $file && ! -e $flag ]] || fail 'Сначала отключите прежнюю настройку командой off'
   [[ -z $(ss -H -ltn 'sport = :9443') ]] || fail 'Порт 9443 уже занят'
-  local site
-  for site in /etc/caddy/sites.d/site-*.caddy; do
-    [[ -e "$site" ]] || continue
-    grep -qF '__Host-cw' "$site" || fail 'Обновите claude-web-access и пересоздайте конфигурацию сайтов командой claude-web-access render для защиты cookie.'
-  done
   if grep -qsE '^PORT=9443$' /etc/claude-web/sites/*.conf; then fail 'Порт 9443 зарезервирован для другого сайта'; fi
   local rules
   rules=$(ufw status)
   [[ $rules == 'Status: active'* ]] || fail 'UFW не активен'
   if grep -Eq '^9443([ /]|$)' <<< "$rules"; then fail 'В UFW уже есть правило для 9443'; fi
+  if [[ $1 == migrate ]]; then
+    # This mode is only invoked using the desktop bundle staged in a root-only directory.
+    local here
+    here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+    [[ $here == /root/.ai-web-install.*/deploy ]] || fail 'Запустите настройку из приложения AI-web на Mac.'
+    migrate_helpers "$here"
+  fi
+  local site
+  for site in /etc/caddy/sites.d/site-*.caddy; do
+    [[ -e "$site" ]] || continue
+    grep -qF '__Host-cw' "$site" || fail 'Обновите claude-web-access и пересоздайте конфигурацию сайтов командой claude-web-access render для защиты cookie.'
+  done
   # Do not expose the port until Caddy, the certificate and the backend agree on the listener.
   trap 'rm -f /etc/claude-web/mobile-origin /etc/caddy/sites.d/ai-web-mobile.caddy; close_port; systemctl reload caddy || true' EXIT
   render_mobile "$ip" > "$file"

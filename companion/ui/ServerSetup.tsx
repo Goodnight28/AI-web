@@ -32,6 +32,58 @@ export function SiteForm({ current, submit, label = 'Сохранить адре
   </form>;
 }
 
+function IdentityFile({ identityFile, setIdentityFile, pending, chooseKey }: {
+  identityFile: string; setIdentityFile: (value: string) => void; pending: boolean; chooseKey: () => Promise<void>;
+}) {
+  return <div className="setup-identity">
+    <div className="setup-key-actions">
+      <Button icon="folder" disabled={pending} onClick={() => void chooseKey()}>{identityFile ? 'Заменить SSH-ключ…' : 'Выбрать SSH-ключ…'}</Button>
+      {identityFile && <><span className="mono ellipsis" role="status">{identityFile.split('/').pop()}</span><Button icon="close" className="quiet icon-button" aria-label="Убрать выбранный SSH-ключ" disabled={pending} onClick={() => setIdentityFile('')} /></>}
+    </div>
+    <p className="helper">{identityFile ? 'Для входа root будет использован выбранный файл ключа.' : 'Если хостинг выдал файл SSH-ключа, выберите его здесь. По умолчанию SSH использует ключи этого Mac или запросит пароль root.'}</p>
+  </div>;
+}
+
+export function MobileSetup({ site, receive }: { site: string; receive: (snapshot: Snapshot) => void }) {
+  const [identityFile, setIdentityFile] = useState('');
+  const [port, setPort] = useState('22');
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState('');
+  const [ready, setReady] = useState(false);
+
+  async function perform(action: () => Promise<void>) {
+    setPending(true);
+    setError('');
+    try { await action(); }
+    catch (problem) { setError(errorText(problem)); }
+    finally { setPending(false); }
+  }
+
+  return <details className="group mobile-setup">
+    <summary>Настроить вход с телефона</summary>
+    {ready ? <>
+      <p role="status">Вход с телефона готов. В разделе «Устройства» нажмите «Подключить телефон».</p>
+      <Button className="primary" onClick={() => void perform(async () => receive(await window.computer.settingsPage('accounts')))}>Открыть настройки AI-web</Button>
+    </> : <form className="setup-form" onSubmit={event => {
+      event.preventDefault();
+      void perform(async () => {
+        receive(await window.computer.vpsMobile({ site, port: Number(port), ...(identityFile && { identityFile }) }));
+        setReady(true);
+        setIdentityFile('');
+      });
+    }}>
+      <p className="helper">Проверим мобильный вход на {site}. Если он ещё не настроен, приложение подключится по SSH как root, настроит Caddy и откроет TCP 9443. Чаты и аккаунты сохранятся.</p>
+      <label className="field">Порт SSH<input required type="number" min={1} max={65535} value={port} disabled={pending} onChange={event => setPort(event.target.value)} /></label>
+      <IdentityFile identityFile={identityFile} setIdentityFile={setIdentityFile} pending={pending} chooseKey={() => perform(async () => {
+        const file = await window.computer.vpsPickKey();
+        if (file) setIdentityFile(file);
+      })} />
+      <Button type="submit" className="primary" disabled={pending}>{pending ? 'Проверяем подключение…' : 'Проверить и настроить'}</Button>
+    </form>}
+    {error && <p className="form-error" role="alert">{error}</p>}
+  </details>;
+}
+
 type SetupView = 'choice' | 'existing' | 'address' | 'progress';
 
 export function ServerSetup({ state, openSite, receive, onClose }: {
@@ -117,14 +169,8 @@ export function ServerSetup({ state, openSite, receive, onClose }: {
             <label className="field">IPv4 сервера<input required type="text" inputMode="decimal" spellCheck={false} autoComplete="off" placeholder="203.0.113.10" value={host} onChange={(event) => setHost(event.target.value)} /></label>
             <label className="field">Порт SSH<input required type="number" min={1} max={65535} value={port} onChange={(event) => setPort(event.target.value)} /></label>
           </div>
-          <div className="setup-identity">
-            <div className="setup-key-actions">
-              <Button icon="folder" disabled={pending} onClick={() => void chooseKey()}>{identityFile ? 'Заменить SSH-ключ…' : 'Выбрать SSH-ключ…'}</Button>
-              {identityFile && <><span className="mono ellipsis" role="status">{identityFile.split('/').pop()}</span><Button icon="close" className="quiet icon-button" aria-label="Убрать выбранный SSH-ключ" disabled={pending} onClick={() => setIdentityFile('')} /></>}
-            </div>
-            <p className="helper">{identityFile ? 'Для входа root будет использован выбранный файл ключа.' : 'Если хостинг выдал файл SSH-ключа, выберите его здесь. По умолчанию SSH использует ключи этого Mac или запросит пароль root.'}</p>
-          </div>
-          <p className="helper">Приложение установит AI-web и настроит HTTPS и сетевой экран сервера.</p>
+          <IdentityFile identityFile={identityFile} setIdentityFile={setIdentityFile} pending={pending} chooseKey={chooseKey} />
+          <p className="helper">AI-web настроит HTTPS и откроет TCP 9443 для входа с телефона по QR-коду. Если хостинг фильтрует трафик, разрешите порт в его панели.</p>
           <div className="setup-actions"><Button type="submit" className="primary" disabled={pending}>Установить AI-web</Button><Button className="quiet" onClick={back} disabled={pending}>Назад</Button></div>
         </form></>;
       break;
@@ -158,7 +204,7 @@ export function ServerSetup({ state, openSite, receive, onClose }: {
     case 'ready':
       title = 'Ваш AI-web готов';
       icon = 'chat';
-      content = <><p>Войдите на <strong>https://{state.host}</strong>. Затем откройте «Настройки → Аккаунты» и подключите сервис для первого чата.</p>
+      content = <><p>Войдите на <strong>https://{state.host}</strong>. Затем откройте «Настройки → Аккаунты» и подключите сервис для первого чата. В разделе «Устройства» можно сразу подключить телефон по QR-коду.</p>
         <div className="setup-actions"><Button className="primary" disabled={pending} onClick={() => void perform(() => openSite('https://' + state.host))}>Открыть чаты</Button>
           {onClose && <Button className="quiet" disabled={pending} onClick={() => { setHost(''); setPort('22'); setIdentityFile(''); navigate('address'); }}>Другой VPS</Button>}</div></>;
       break;

@@ -420,7 +420,7 @@ async function main() {
     () => DEFAULT_SITE,
     directory(),
     publish,
-    () => vps.state.phase === 'installing' || (local?.busy() ?? false),
+    () => vps.busy || (local?.busy() ?? false),
     () => {
       void host('quit', {});
     },
@@ -489,11 +489,19 @@ async function main() {
     if (identity) selectedIdentityFile = identity;
     return identity;
   });
-  handle('computer:vps-install', (_event, target) => {
-    const identityFile = target?.identityFile;
+  function selectedVpsKey(identityFile?: string) {
     if (identityFile !== undefined && (typeof identityFile !== 'string' || selectedIdentityFile !== identityFile))
       throw new Error('Выберите SSH-ключ на этом Mac.');
-    void vps.install(target, identityFile);
+    return identityFile;
+  }
+  handle('computer:vps-mobile', async (_event, target) => {
+    if (target?.site !== config.webUrl) throw new Error('Адрес AI-web изменился. Откройте настройки заново.');
+    await vps.mobile(config.webUrl, target?.port, selectedVpsKey(target?.identityFile));
+    accounts?.reset();
+    return snapshot();
+  });
+  handle('computer:vps-install', (_event, target) => {
+    void vps.install(target, selectedVpsKey(target?.identityFile));
     return snapshot();
   });
   handle('computer:vps-account', (_event, account) => {
