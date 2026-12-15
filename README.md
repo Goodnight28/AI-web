@@ -42,3 +42,5 @@
 1. Выберите [чистый VPS с Ubuntu 24.04 LTS](docs/README.md#требования-к-vps) и публичным IPv4.
 2. [Скачайте AI-web для Mac](https://github.com/Goodnight28/AI-web/releases/latest) с Apple Silicon. Откройте приложение, выберите [«Установить на свой VPS»](docs/README.md#установка-с-mac) и следуйте подсказкам мастера.
 3. Откройте **«Настройки → Аккаунты»**, [подключите сервис](docs/README.md#первый-чат) и создайте первый чат.
+
+**[Подробная инструкция по установке AI-web на VPS →](docs/README.md)**
