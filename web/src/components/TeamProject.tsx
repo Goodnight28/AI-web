@@ -20,6 +20,7 @@ export function TeamProject({ onMenu, route }: { onMenu: () => void; route: Extr
   const [deleting, setDeleting] = useState(false);
   const [failure, setFailure] = useState('');
   const [busy, setBusy] = useState(false);
+  const [cloningId, setCloningId] = useState('');
   const [retry, setRetry] = useState(0);
   const missing = project && selected && !summary;
   const error = missing ? 'Чат удалён из команды.' : failure || networkError;
@@ -42,6 +43,16 @@ export function TeamProject({ onMenu, route }: { onMenu: () => void; route: Extr
       back();
     } catch (e) { setFailure((e as Error).message); }
     finally { setBusy(false); }
+  }
+  async function cloneRepo(id: string) {
+    if (!project) return;
+    setCloningId(id);
+    setFailure('');
+    try {
+      await api.post<TeamRepo>(projectPath, { action: 'cloneRepo', projectKey: project.projectKey, id });
+      refresh();
+    } catch (e) { setFailure((e as Error).message); }
+    finally { setCloningId(''); }
   }
   if (creating && project && (!from || (summary && chat))) {
     return <NewChat key={project.projectKey} onMenu={onMenu} team={{ key: project.projectKey, name: project.name, source: chat, repos: project.repos, repo: route.repo || chat?.repo || undefined }} />;
@@ -92,12 +103,32 @@ export function TeamProject({ onMenu, route }: { onMenu: () => void; route: Extr
           {(route.add || editing) && <TeamRepository key={editing?.id || 'add'} projectKey={project.projectKey} repo={editing}
             onCancel={() => route.add ? back() : setEditing(undefined)}
             onBound={repo => { setEditing(undefined); navigate('/team?repo=' + repo.id); }}/>}
-          {!project.repos.length && !route.add && <p>Добавьте репозиторий один раз. Каждый участник выберет свою папку с кодом.</p>}
+          {!project.repos.length && !route.add && <p>Добавьте репозиторий по ссылке Git или выберите локальную папку — у участников команды он склонируется автоматически.</p>}
           {!!project.repos.length && <div className="card team-repos">
             {project.repos.map(r => <div key={r.id} className="team-repo-row">
-              <div><strong><IconFolder size={15}/> {r.name}</strong><small>{r.cwd || 'Копия на этом сервере не выбрана'}</small></div>
-              <button className="link-btn" onClick={() => setEditing(r)} disabled={route.add}>{r.cwd ? 'Изменить папку' : 'Выбрать папку'}</button>
-              <button className="btn" onClick={() => navigate(newTeamChat(r.id))}><IconPlus size={14}/> Чат</button>
+              <div>
+                <strong><IconFolder size={15}/> {r.name}</strong>
+                {r.clone?.status === 'cloning'
+                  ? <small className="team-repo-status" role="status"><span className="spinner" /> Клонируется в папку команды…</small>
+                  : r.cwd
+                    ? <small>{r.cwd}</small>
+                    : r.clone?.status === 'error'
+                      ? <small className="team-repo-error" role="alert">{r.clone.error}</small>
+                      : r.remoteUrl
+                        ? <small>Ожидает клонирования · {r.remoteUrl}</small>
+                        : <small>Копия на этом сервере не выбрана</small>}
+              </div>
+              <div className="team-repo-actions">
+                {r.clone?.status === 'error' && <>
+                  <button className="link-btn" onClick={() => cloneRepo(r.id)} disabled={cloningId === r.id}>Повторить</button>
+                  {r.clone.needsGitHub && <button className="link-btn" onClick={() => navigate('/settings')}>Подключить GitHub</button>}
+                </>}
+                {!r.cwd && r.remoteUrl && !r.clone && (
+                  <button className="link-btn" onClick={() => cloneRepo(r.id)} disabled={cloningId === r.id}>Склонировать</button>
+                )}
+                <button className="link-btn" onClick={() => setEditing(r)} disabled={route.add}>{r.cwd ? 'Изменить папку' : 'Выбрать папку'}</button>
+                <button className="btn" onClick={() => navigate(newTeamChat(r.id))}><IconPlus size={14}/> Чат</button>
+              </div>
             </div>)}
           </div>}
           <div className="team-project-head"><strong>{filter ? 'Чаты · ' + filter.name : 'Чаты команды'}</strong>

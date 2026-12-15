@@ -2,10 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import type WebSocket from 'ws';
 import { control } from './failover.ts';
+import { ProjectError, repoNameFromUrl } from './project-types.ts';
+import { normalizeRemoteUrl } from './repos.ts';
 
 const LIMIT = 512 * 1024;
 const PART = 32 * 1024;
-export class ProjectError extends Error {}
+export { ProjectError };
 
 export function repoName(value: unknown) {
   const name = typeof value === 'string' ? value.trim() : '';
@@ -40,23 +42,60 @@ export class TeamProject {
     if (!this.db.prepare("SELECT 1 FROM pragma_table_info('chats') WHERE name = 'repo'").get()) {
       this.db.exec('ALTER TABLE chats ADD COLUMN repo TEXT');
     }
+    if (!this.db.prepare("SELECT 1 FROM pragma_table_info('repos') WHERE name = 'remote_url'").get()) {
+      this.db.exec('ALTER TABLE repos ADD COLUMN remote_url TEXT');
+    }
   }
 
   run(sender: number, owner: number, body: any) {
     if (body.action === 'list') {
       return {
-        repos: this.db.prepare('SELECT id, name FROM repos ORDER BY name').all(),
+        repos: this.db.prepare('SELECT id, name, remote_url AS remoteUrl FROM repos ORDER BY name').all(),
         chats: this.db.prepare('SELECT id, title, author, updated, count, repo FROM chats ORDER BY updated DESC').all(),
       };
     }
     if (body.action === 'addRepo') {
-      const name = repoName(body.name);
-      const found = this.db.prepare('SELECT id, name FROM repos WHERE name = ?').get(name);
-      if (found) return { repo: found };
+      const remoteUrl = normalizeRemoteUrl(body.remoteUrl);
+      const rawName = typeof body.name === 'string' && body.name.trim() ? body.name : (remoteUrl ? repoNameFromUrl(remoteUrl) : '');
+      const name = repoName(rawName);
+      const byName = this.db.prepare('SELECT id, name, remote_url AS remoteUrl FROM repos WHERE name = ?').get(name) as
+        { id: string; name: string; remoteUrl: string | null } | undefined;
+      const byUrl = !byName && remoteUrl
+        ? this.db.prepare('SELECT id, name, remote_url AS remoteUrl FROM repos WHERE lower(remote_url) = lower(?)').get(remoteUrl) as
+          { id: string; name: string; remoteUrl: string | null } | undefined
+        : undefined;
+      const found = byName ?? byUrl;
+      if (found) {
+        if (!found.remoteUrl && remoteUrl) {
+          this.db.prepare('UPDATE repos SET remote_url = ? WHERE id = ?').run(remoteUrl, found.id);
+          return { repo: { ...found, remoteUrl }, updated: true };
+        }
+        return { repo: found };
+      }
       if (Number(this.db.prepare('SELECT count(*) AS n FROM repos').get()!.n) >= 100) throw new ProjectError('В команде уже 100 репозиториев.');
-      const repo = { id: randomUUID(), name };
-      this.db.prepare('INSERT INTO repos VALUES (?, ?)').run(repo.id, name);
-      return { repo };
+      const repo = { id: randomUUID(), name, remoteUrl };
+      this.db.prepare('INSERT INTO repos(id, name, remote_url) VALUES (?, ?, ?)').run(repo.id, name, remoteUrl);
+      return { repo, updated: true };
+    }
+    if (body.action === 'setRepoUrl') {
+      const id = typeof body.id === 'string' ? body.id : '';
+      const existing = id
+        ? this.db.prepare('SELECT id, name, remote_url AS remoteUrl FROM repos WHERE id = ?').get(id) as
+          { id: string; name: string; remoteUrl: string | null } | undefined
+        : undefined;
+      if (!existing) throw new ProjectError('Репозиторий не найден в команде.');
+      const remoteUrl = normalizeRemoteUrl(body.remoteUrl);
+      if (!remoteUrl) throw new ProjectError('Укажите корректную ссылку на Git-репозиторий.');
+      if (existing.remoteUrl && existing.remoteUrl.toLowerCase() !== remoteUrl.toLowerCase() && sender !== owner) {
+        throw new ProjectError('Изменять уже заданную ссылку репозитория может только создатель команды.');
+      }
+      const conflict = this.db.prepare('SELECT id FROM repos WHERE lower(remote_url) = lower(?) AND id != ?').get(remoteUrl, id);
+      if (conflict) throw new ProjectError('Эта ссылка уже привязана к другому репозиторию команды.');
+      if (existing.remoteUrl !== remoteUrl) {
+        this.db.prepare('UPDATE repos SET remote_url = ? WHERE id = ?').run(remoteUrl, id);
+        return { repo: { ...existing, remoteUrl }, updated: true };
+      }
+      return { repo: existing };
     }
     const id = typeof body.id === 'string' ? body.id : '';
     const existing = id && this.db.prepare('SELECT * FROM chats WHERE id = ?').get(id);

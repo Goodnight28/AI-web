@@ -18,6 +18,7 @@ import { Switch } from './Switch';
 import type { GoalPatch } from '../lib/goal';
 import type { SharedChat, TeamRepo } from '../../../server/src/team/project-types';
 import { TeamRepository } from './TeamRepository';
+import { projectPath, useTeamSpace } from './TeamSpace';
 import { IconFolder, IconMenu, IconSparkle, IconTeam, IconLock } from './icons';
 import { useMacModels } from '../lib/mac';
 
@@ -44,6 +45,8 @@ export function NewChat({ onMenu, team }: {
   const [repoId, setRepoId] = useState(team?.repo ?? (team && !shared && team.repos.length === 1 ? team.repos[0].id : ''));
   const [editor, setEditor] = useState<'add' | 'bind'>();
   const [saved, setSaved] = useState<TeamRepo>();
+  const [cloningRepo, setCloningRepo] = useState(false);
+  const { refresh: refreshTeam } = useTeamSpace();
   const repos = team?.repos ?? [];
   const repo = repos.find(r => r.id === repoId) ?? (saved?.id === repoId ? saved : undefined);
 
@@ -193,7 +196,12 @@ export function NewChat({ onMenu, team }: {
       return false;
     }
     if (editor || (repoId && !repo?.cwd)) {
-      toast('Сначала сохраните папку репозитория на этом сервере', 'error');
+      toast(
+        repo?.clone?.status === 'cloning'
+          ? 'Дождитесь завершения клонирования репозитория'
+          : 'Сначала склонируйте или выберите папку репозитория на этом сервере',
+        'error',
+      );
       return false;
     }
     const dir = (repoId || macFiles) ? activeCwd : mac ? activeCwd.trim() : cwd.trim().replace(/^~(?=\/|$)/, boot?.home || '~');
@@ -281,8 +289,31 @@ export function NewChat({ onMenu, team }: {
                 {repoId && !repos.some(r => r.id === repoId) && <option value={repoId}>{repo?.name || 'Репозиторий недоступен'}</option>}
               </select>
               {repo && !editor && <div className="team-project-head">
-                <span>{repo.cwd || 'Укажите свою копию на этом сервере'}</span>
-                <button className="link-btn" onClick={() => setEditor('bind')}>{repo.cwd ? 'Изменить папку' : 'Выбрать папку'}</button>
+                {repo.clone?.status === 'cloning'
+                  ? <span className="team-repo-status" role="status"><span className="spinner" /> Клонируется репозиторий…</span>
+                  : repo.cwd
+                    ? <span>{repo.cwd}</span>
+                    : repo.clone?.status === 'error'
+                      ? <span className="team-repo-error" role="alert">{repo.clone.error}</span>
+                      : <span>{repo.remoteUrl ? 'Ожидает клонирования' : 'Укажите свою копию на этом сервере'}</span>}
+                <div className="team-repo-actions">
+                  {repo.remoteUrl && repo.clone?.status !== 'cloning' && !repo.cwd && (
+                    <button className="link-btn" disabled={cloningRepo} onClick={async () => {
+                      if (!team) return;
+                      setCloningRepo(true);
+                      try {
+                        const updated = await api.post<TeamRepo>(projectPath, { action: 'cloneRepo', projectKey: team.key, id: repo.id });
+                        setSaved(updated);
+                        refreshTeam();
+                      } catch (e) { toast((e as Error).message, 'error'); }
+                      finally { setCloningRepo(false); }
+                    }}>{repo.clone?.status === 'error' ? 'Повторить' : 'Склонировать'}</button>
+                  )}
+                  {repo.clone?.status === 'error' && repo.clone.needsGitHub && (
+                    <button className="link-btn" onClick={() => navigate('/settings')}>Подключить GitHub</button>
+                  )}
+                  <button className="link-btn" onClick={() => setEditor('bind')}>{repo.cwd ? 'Изменить папку' : 'Выбрать папку'}</button>
+                </div>
               </div>}
             </div>
             {editor && <TeamRepository projectKey={team.key} repo={editor === 'bind' ? repo : undefined}

@@ -53,8 +53,16 @@
 .card.team-repos { padding: 0 16px; }
 .team-repo-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding: 14px 0; }
 .team-repo-row + .team-repo-row { border-top: 1px solid var(--border); }
-.team-repo-row > div { flex: 1 1 180px; }
+.team-repo-row > div:first-child { flex: 1 1 200px; min-width: 0; }
 .team-repo-row small { display: block; margin-top: 4px; }
+.team-repo-actions { display: flex; gap: 10px 14px; align-items: center; flex-wrap: wrap; }
+.team-repo-status { display: inline-flex; align-items: center; gap: 6px; color: var(--text-2); }
+.team-repo-status .spinner { width: 13px; height: 13px; border-width: 2px; }
+.team-repo-error { color: var(--danger); }
+.team-repo-url { font-size: 13px; color: var(--text-2); font-family: var(--mono, monospace); word-break: break-all; }
+.team-repo-auto { display: flex; flex-direction: column; gap: 10px; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+.team-repo-mode button { flex: 1; justify-content: center; padding: 9px 8px; }
+.team-repo-mode button.on { color: var(--accent); background: var(--accent-soft); }
 .team-repo-form { display: flex; flex-direction: column; gap: 12px; font-size: 14px; min-width: 0; }
 .team-repo-form .settings-actions { margin-top: 0; }
 .team-repo-form input { min-width: 0; }
@@ -65,6 +73,7 @@
 .chat-scope .seg button.on { color: var(--accent); background: var(--accent-soft); }
 .chat-scope p { margin: 0; font-size: 13px; line-height: 1.5; color: var(--text-2); }
 @media (max-width: 520px) {
-  .team-repo-row > div { flex-basis: 100%; }
-  .team-repo-row .btn { margin-left: auto; }
+  .team-repo-row > div:first-child { flex-basis: 100%; }
+  .team-repo-actions { width: 100%; }
+  .team-repo-actions .btn { margin-left: auto; }
 }

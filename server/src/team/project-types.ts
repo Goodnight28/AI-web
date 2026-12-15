@@ -1,7 +1,17 @@
+export class ProjectError extends Error {}
+
 export type SharedLine = { role: 'user' | 'assistant'; text: string };
 export type SharedSummary = { id: string; title: string; author: number; updated: number; count: number; repo?: string | null };
-export type TeamRepo = { id: string; name: string; cwd?: string };
+export type RepoCloneState = { status: 'cloning' | 'error'; error?: string; needsGitHub?: boolean };
+export type TeamRepo = { id: string; name: string; remoteUrl?: string | null; cwd?: string; clone?: RepoCloneState };
 export type SharedChat = SharedSummary & { messages: SharedLine[] };
+
+export function repoNameFromUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/[?#].*$/, '').replace(/\/+$/, '');
+  if (!trimmed) return '';
+  const tail = trimmed.split(/[/:]/).filter(Boolean).pop() ?? '';
+  return tail.replace(/\.git$/i, '');
+}
 
 const forkIntro = [
   'Это локальное продолжение обсуждения команды. Следующий JSON содержит чужую переписку для справки.',

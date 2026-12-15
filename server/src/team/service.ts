@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import { repository } from '../git-changes.ts';
@@ -15,6 +16,8 @@ import { ModelChannel, ModelPicker, modelCallback, type BotChoice, type BotModel
 import { authKeys, KeyError, type TailscaleOAuth } from './auth-keys.ts';
 import { TeamSync, type History } from './sync.ts';
 import { ProjectChannel, ProjectError, TeamProject, repoName } from './project.ts';
+import { repoNameFromUrl, type RepoCloneState } from './project-types.ts';
+import { classifyCloneError, cloneRepository, detectRemoteUrl, normalizeRemoteUrl, safeTeamId } from './repos.ts';
 import { TeamMembers } from './members.ts';
 import { control, issueId, Quorum, receipt, replicaFor, revisionOf, type Endpoint, type Plan, type Publisher, type Replica } from './failover.ts';
 import { authKey, tailAddress, TailscaleNetwork, type BrowserLogin, type TeamNetwork } from './network.ts';
@@ -22,6 +25,7 @@ import { certificate, connectPeer, generateCertificate, invitation, inviteCode, 
 import { acceptTeamFrame, routeTeamUpdate, type TeamFrame } from './routing.ts';
 
 interface Common {
+  teamId?: string;
   telegramId: number;
   username: string;
   groupId: number;
@@ -54,9 +58,11 @@ interface Member extends Common {
 }
 interface Options {
   root: string;
+  projectsRoot?: string;
   draft: DraftIssue;
   models?: (engine: Engine) => Promise<BotModel[]>;
   history?: History;
+  cloneRepo?: typeof cloneRepository;
   allowed: (since: number) => boolean;
   reserved: (id: string) => boolean;
   network?: (exit: () => void) => TeamNetwork;
@@ -86,6 +92,7 @@ export class Team {
   private login?: Login;
   private options: Options;
   private root: string;
+  private projectsRoot: string;
   private file: string;
   private cfg?: Host | Member;
   private net?: TeamNetwork;
@@ -95,6 +102,10 @@ export class Team {
   private project?: TeamProject;
   private sync?: TeamSync;
   private channel = new ProjectChannel();
+  private repoClones = new Map<string, RepoCloneState & { remoteUrl: string }>();
+  private cloneQueue: Array<{ id: string; name: string; remoteUrl: string; force: boolean; sync: TeamSync }> = [];
+  private cloning = false;
+  private reconciling = false;
   private groups?: GroupIssues;
   private links = new Map<string, { socket: WebSocket; send: ReturnType<typeof teamSender>; endpoint?: Endpoint;
     capable: boolean; revision?: string; linked?: boolean }>();
@@ -122,6 +133,7 @@ export class Team {
   constructor(options: Options) {
     this.options = options;
     this.root = join(options.root, 'data');
+    this.projectsRoot = options.projectsRoot ?? join(options.root, 'teams');
     this.file = join(this.root, 'team.json');
   }
 
@@ -157,7 +169,7 @@ export class Team {
     }
     const proof = c.role === 'host' ? this.ownerProof?.value : c.proof;
     return {
-      role: c.role, username: c.username, groupName: c.groupName, engine: c.engine, telegramId: c.telegramId,
+      role: c.role, teamId: safeTeamId(c.teamId), username: c.username, groupName: c.groupName, engine: c.engine, telegramId: c.telegramId,
       choice: c.choice, project: this.projectName,
       switchUntil: c.role === 'host' && this.switching(c) ? c.switchUntil : undefined,
       online, enabled: this.allowed(), error: this.error,
@@ -179,6 +191,7 @@ export class Team {
     };
   }
 
+  teamId() { return safeTeamId(this.cfg?.teamId) ?? this.sync?.key; }
   projectKey() { return this.sync?.key; }
   inProject(id: string) { return this.sync?.has(id) ?? false; }
   repo(id: string) { return this.sync?.repo(id); }
@@ -188,21 +201,191 @@ export class Team {
   }
   changed(id: string, title?: string) { this.sync?.changed(id, title); }
 
+  private projectsDir() {
+    const id = this.teamId();
+    if (!id) throw new ProjectError('Команда ещё не подключена.');
+    return join(this.projectsRoot, id, 'projects');
+  }
+
+  private cloneState(id: string): RepoCloneState | undefined {
+    const state = this.repoClones.get(id);
+    if (!state) return undefined;
+    return state.status === 'cloning'
+      ? { status: 'cloning' }
+      : { status: 'error', error: state.error, needsGitHub: state.needsGitHub };
+  }
+
+  private notifyReposChanged() {
+    if (this.cfg?.role !== 'host') return;
+    for (const link of this.links.values()) {
+      if (link.capable) control(link.socket, { op: 'reposChanged' });
+    }
+  }
+
+  private syncRepos(repos: Array<{ id: string; name: string; remoteUrl?: string | null }>) {
+    const sync = this.sync;
+    if (!sync || this.signal.aborted) return;
+    const ids = new Set(repos.map(r => r.id));
+    for (const id of [...this.repoClones.keys()]) if (!ids.has(id)) this.repoClones.delete(id);
+    for (const repo of repos) {
+      if (!repo.remoteUrl) continue;
+      if (sync.folder(repo.id)) {
+        if (this.repoClones.get(repo.id)?.status !== 'cloning') this.repoClones.delete(repo.id);
+        continue;
+      }
+      const prev = this.repoClones.get(repo.id);
+      if (prev?.status === 'cloning') continue;
+      if (prev?.status === 'error' && prev.remoteUrl === repo.remoteUrl) continue;
+      this.enqueueClone(repo.id, repo.name, repo.remoteUrl, false);
+    }
+  }
+
+  private enqueueClone(id: string, name: string, remoteUrl: string, force: boolean) {
+    const sync = this.sync;
+    if (!sync || this.signal.aborted) return;
+    const current = this.repoClones.get(id);
+    if (current?.status === 'cloning') return;
+    this.repoClones.set(id, { status: 'cloning', remoteUrl });
+    this.cloneQueue = this.cloneQueue.filter(item => item.id !== id);
+    this.cloneQueue.push({ id, name, remoteUrl, force, sync });
+    void this.drainClones();
+  }
+
+  private async drainClones() {
+    if (this.cloning || this.signal.aborted) return;
+    this.cloning = true;
+    try {
+      while (this.cloneQueue.length && !this.signal.aborted) {
+        const job = this.cloneQueue.shift()!;
+        if (this.sync !== job.sync) {
+          this.repoClones.delete(job.id);
+          continue;
+        }
+        if (!job.force && job.sync.folder(job.id)) {
+          this.repoClones.delete(job.id);
+          continue;
+        }
+        try {
+          const targetDir = this.projectsDir();
+          const runClone = this.options.cloneRepo ?? cloneRepository;
+          const cwd = await runClone(job.remoteUrl, targetDir, { id: job.id, name: job.name }, this.signal);
+          if (this.signal.aborted || this.sync !== job.sync) continue;
+          if (job.force || !job.sync.folder(job.id)) job.sync.bind(job.id, cwd);
+          this.repoClones.delete(job.id);
+        } catch (err) {
+          if (this.signal.aborted || this.sync !== job.sync) continue;
+          const classified = classifyCloneError(err, job.remoteUrl);
+          this.repoClones.set(job.id, {
+            status: 'error',
+            error: classified.message,
+            needsGitHub: classified.needsGitHub,
+            remoteUrl: job.remoteUrl,
+          });
+        }
+      }
+    } finally {
+      this.cloning = false;
+      if (this.cloneQueue.length && !this.signal.aborted) void this.drainClones();
+    }
+  }
+
+  private async reconcileRepos() {
+    if (this.reconciling || this.signal.aborted) return;
+    const c = this.cfg;
+    const sync = this.sync;
+    if (!c?.groupId || !c.telegramId || (c.role === 'member' && c.proof) || !sync) return;
+    if (c.role === 'member' && !this.upstream) return;
+    this.reconciling = true;
+    try {
+      const listed = await this.shared({ action: 'list' });
+      if (this.signal.aborted || this.sync !== sync) return;
+      const repos = (listed.repos ?? []) as Array<{ id: string; name: string; remoteUrl?: string | null }>;
+      for (const repo of repos) {
+        if (repo.remoteUrl) continue;
+        const localCwd = sync.folder(repo.id);
+        if (!localCwd) continue;
+        const detected = await detectRemoteUrl(localCwd);
+        if (!detected || this.signal.aborted || this.sync !== sync) continue;
+        await this.shared({ action: 'setRepoUrl', id: repo.id, remoteUrl: detected }).catch(() => {});
+      }
+    } catch {
+      // Transient disconnect: will reconcile again on reconnect or next list poll.
+    } finally {
+      this.reconciling = false;
+    }
+  }
+
   // Called only by the local web session. Never send or accept a filesystem path over a peer link.
   async bindRepository(body: Fields) {
     const sync = this.sync;
     if (!sync || body.projectKey !== sync.key) throw new ProjectError('Откройте проект команды заново.');
     const path = field(body.cwd);
-    if (!isAbsolute(path)) throw new ProjectError('Укажите полный путь к локальной копии репозитория.');
-    const cwd = await repository(path).catch(() => null);
-    if (!cwd) throw new ProjectError('Выберите существующую папку с Git-репозиторием на этом сервере.');
-    if (this.sync !== sync) throw new ProjectError('Команда изменилась.');
-    const repo = body.id
-      ? (await this.shared({ action: 'list' })).repos?.find((r: { id: string }) => r.id === body.id)
-      : (await this.shared({ action: 'addRepo', name: repoName(body.name) })).repo;
+    const explicitUrl = field(body.remoteUrl) ? normalizeRemoteUrl(body.remoteUrl) : null;
+
+    if (path) {
+      if (!isAbsolute(path)) throw new ProjectError('Укажите полный путь к локальной копии репозитория.');
+      const cwd = await repository(path).catch(() => null);
+      if (!cwd) throw new ProjectError('Выберите существующую папку с Git-репозиторием на этом сервере.');
+      const detectedUrl = explicitUrl ?? await detectRemoteUrl(cwd);
+      if (this.sync !== sync) throw new ProjectError('Команда изменилась.');
+      let repo: { id: string; name: string; remoteUrl?: string | null } | undefined;
+      if (body.id) {
+        repo = (await this.shared({ action: 'list' })).repos?.find((r: { id: string }) => r.id === body.id);
+        if (repo && detectedUrl && (!repo.remoteUrl || (explicitUrl && this.cfg?.role === 'host'))) {
+          const updated = await this.shared({ action: 'setRepoUrl', id: repo.id, remoteUrl: detectedUrl }).catch(() => null);
+          if (updated?.repo) repo = updated.repo;
+        }
+      } else {
+        repo = (await this.shared({ action: 'addRepo', name: repoName(body.name), remoteUrl: detectedUrl })).repo;
+      }
+      if (!repo || typeof repo.id !== 'string' || !/^[0-9a-f-]{36}$/.test(repo.id)) throw new ProjectError('Обновите список репозиториев.');
+      sync.bind(repo.id, cwd);
+      this.repoClones.delete(repo.id);
+      return { id: repo.id, name: repo.name, remoteUrl: repo.remoteUrl ?? null, cwd };
+    }
+
+    if (!explicitUrl) throw new ProjectError('Укажите ссылку на Git-репозиторий или выберите локальную папку.');
+    let repo: { id: string; name: string; remoteUrl?: string | null } | undefined;
+    if (body.id) {
+      repo = (await this.shared({ action: 'setRepoUrl', id: body.id, remoteUrl: explicitUrl })).repo;
+    } else {
+      const inferred = field(body.name) || repoNameFromUrl(explicitUrl);
+      repo = (await this.shared({ action: 'addRepo', name: repoName(inferred), remoteUrl: explicitUrl })).repo;
+    }
     if (!repo || typeof repo.id !== 'string' || !/^[0-9a-f-]{36}$/.test(repo.id)) throw new ProjectError('Обновите список репозиториев.');
-    sync.bind(repo.id, cwd);
-    return { id: repo.id, name: repo.name, cwd };
+    if (this.sync !== sync) throw new ProjectError('Команда изменилась.');
+    const existingCwd = sync.folder(repo.id);
+    if (!existingCwd && repo.remoteUrl) {
+      this.enqueueClone(repo.id, repo.name, repo.remoteUrl, false);
+    }
+    return {
+      id: repo.id,
+      name: repo.name,
+      remoteUrl: repo.remoteUrl ?? null,
+      cwd: existingCwd,
+      clone: this.cloneState(repo.id),
+    };
+  }
+
+  async cloneRepositoryAction(body: Fields) {
+    const sync = this.sync;
+    if (!sync || body.projectKey !== sync.key) throw new ProjectError('Откройте проект команды заново.');
+    const id = field(body.id);
+    if (!/^[0-9a-f-]{36}$/.test(id)) throw new ProjectError('Обновите список репозиториев.');
+    const listed = await this.shared({ action: 'list' });
+    const repo = (listed.repos ?? []).find((r: { id: string }) => r.id === id) as
+      { id: string; name: string; remoteUrl?: string | null } | undefined;
+    if (!repo) throw new ProjectError('Репозиторий не найден в команде.');
+    if (!repo.remoteUrl) throw new ProjectError('У этого репозитория не указана ссылка Git.');
+    if (this.sync !== sync) throw new ProjectError('Команда изменилась.');
+    this.enqueueClone(repo.id, repo.name, repo.remoteUrl, true);
+    return {
+      id: repo.id,
+      name: repo.name,
+      remoteUrl: repo.remoteUrl,
+      cwd: sync.folder(repo.id),
+      clone: this.cloneState(repo.id),
+    };
   }
 
   async shared(body: Fields) {
@@ -210,24 +393,28 @@ export class Team {
     if (!c?.groupId || !c.telegramId || (c.role === 'member' && c.proof)) throw new ProjectError('Подключите командного бота в настройках Telegram.');
     const sync = this.sync;
     let result: any;
-    if (c.role === 'host' && this.project) result = this.project.run(c.telegramId, c.telegramId, body);
-    else {
+    if (c.role === 'host' && this.project) {
+      result = this.project.run(c.telegramId, c.telegramId, body);
+      if (result?.updated) this.notifyReposChanged();
+    } else {
       if (c.role !== 'member' || !this.upstream) throw new ProjectError('Сервер создателя проекта сейчас недоступен.');
       // Never pass credentials, local session identifiers or unknown fields through the relay.
-      const { action, id, title, messages, repo, name } = body;
-      result = await this.channel.request(this.upstream, { action, id, title, repo, name,
+      const { action, id, title, messages, repo, name, remoteUrl } = body;
+      result = await this.channel.request(this.upstream, { action, id, title, repo, name, remoteUrl,
         messages: action === 'sync' && Array.isArray(messages)
           ? messages.map(({ role, text }) => ({ role, text })) : undefined });
     }
     if (sync !== this.sync || this.cfg !== c) throw new ProjectError('Команда изменилась.');
     if (result.deleted && typeof body.id === 'string') sync?.detach(body.id);
     if (result.chats) {
-      result.repos = (result.repos ?? []).map(({ id, name }: { id: string; name: string }) => ({
-        id, name, cwd: sync?.folder(id),
+      const rawRepos = (result.repos ?? []) as Array<{ id: string; name: string; remoteUrl?: string | null }>;
+      this.syncRepos(rawRepos);
+      result.repos = rawRepos.map(({ id, name, remoteUrl }) => ({
+        id, name, remoteUrl: remoteUrl ?? null, cwd: sync?.folder(id), clone: this.cloneState(id),
       }));
       for (const chat of result.chats) if (chat.author === c.telegramId) chat.localId = sync?.local(chat.id);
     }
-    return { ...result, name: this.projectName || c.groupName, me: c.telegramId, owner: c.role === 'host',
+    return { ...result, name: this.projectName || c.groupName, teamId: this.teamId(), me: c.telegramId, owner: c.role === 'host',
       projectKey: sync?.key, delayed: sync?.delayed };
   }
 
@@ -413,7 +600,7 @@ export class Team {
     if (!dest) throw new TeamError('Проверьте ключ, команду и проект Linear.');
     try { generateCertificate(this.root); }
     catch { throw new TeamError('Не удалось создать сертификат команды. Проверьте установку OpenSSL.'); }
-    const cfg: Host = { role: 'host', botToken, username: me.username, destination: { apiKey, teamKey, project, ...dest },
+    const cfg: Host = { role: 'host', teamId: randomUUID(), botToken, username: me.username, destination: { apiKey, teamKey, project, ...dest },
       engine: selected, groupName: '', groupId: 0, telegramId: 0, offset: 0, since: Date.now(), enabledAt: Date.now() };
     if (key) return this.activate(cfg, key);
     this.error = '';
@@ -449,7 +636,7 @@ export class Team {
     await connectPeer(this.net!, host, cert, { credential, code, telegramId }, this.signal, (ws, reply) => {
       if (!username(reply.username) || typeof reply.proof !== 'string' || !/^team_[\w-]{32}$/.test(reply.proof) || !Number.isSafeInteger(reply.groupId) ||
           reply.groupId >= 0 || typeof reply.groupName !== 'string') throw Error();
-      this.cfg = { role: 'member', host, cert, credential, telegramId, proof: reply.proof, expiresAt,
+      this.cfg = { role: 'member', teamId: safeTeamId(reply.teamId), host, cert, credential, telegramId, proof: reply.proof, expiresAt,
         username: reply.username, groupId: reply.groupId, groupName: reply.groupName.slice(0, 200), project: field(reply.project).slice(0, 200),
         engine: selected, since: Date.now(), enabledAt: Date.now() };
       this.save();
@@ -520,12 +707,15 @@ export class Team {
           }
           if (reply.binding) this.followGroup(c, reply);
           if (typeof reply.project === 'string') c.project = field(reply.project).slice(0, 200);
+          const remoteTeamId = safeTeamId(reply.teamId);
+          if (remoteTeamId) c.teamId = remoteTeamId;
           delete c.proof;
           this.save();
           this.error = '';
           this.upstream = ws;
           if (!this.groups) this.worker();
           this.workerLink(c, ws, true);
+          void this.reconcileRepos();
           ws.once('close', () => {
             if (this.upstream !== ws) return;
             this.upstream = undefined;
@@ -542,16 +732,20 @@ export class Team {
   }
 
   private async host(c: Host) {
+    if (!safeTeamId(c.teamId)) {
+      c.teamId = randomUUID();
+      this.save();
+    }
     this.project = new TeamProject(join(this.root, 'project.sqlite'));
     const members = this.members = new TeamMembers(join(this.root, 'members.sqlite'));
     const signal = this.signal;
     await listen(this.root, this.net!, signal, (ws, hello) => {
       if (!c.groupId || !Number.isSafeInteger(hello.telegramId)) throw Error();
       const nodeId = peerId(hello.credential);
-      const { groupName, groupId, username } = c;
+      const { groupName, groupId, username, teamId } = c;
       if (typeof hello.code === 'string') {
         const proof = members.claim(hello.code, nodeId, hello.telegramId);
-        return ws.send(JSON.stringify({ proof, groupId, groupName, username, project: c.destination.project }), () => ws.close());
+        return ws.send(JSON.stringify({ proof, groupId, groupName, username, project: c.destination.project, teamId }), () => ws.close());
       }
       if (members.find(hello.telegramId)?.nodeId !== nodeId) {
         return ws.send(JSON.stringify({ wait: true }), () => ws.close());
@@ -560,7 +754,7 @@ export class Team {
       const endpoint = ep && tailAddress(ep.host) && typeof ep.cert === 'string' && ep.cert.length <= 2048
         ? { host: ep.host as string, cert: ep.cert as string } : undefined;
       this.attach(ws, nodeId, hello.telegramId, hello.protocol === 2, endpoint);
-      ws.send(JSON.stringify({ ready: true, groupId, groupName, username, binding: c.binding, project: c.destination.project }));
+      ws.send(JSON.stringify({ ready: true, groupId, groupName, username, binding: c.binding, project: c.destination.project, teamId }));
       this.tick();
     });
     signal.throwIfAborted();
@@ -585,6 +779,7 @@ export class Team {
       username: c.username, telegramId: c.telegramId, groupId: c.groupId, since: c.since, engine: c.engine,
       allowed: () => this.allowed(), draft: (engine, prompt, signal) => this.options.draft(engine, prompt, signal, c.choice), deliver,
     });
+    if (c.role === 'host' && this.sync) void this.reconcileRepos();
   }
 
   // Only accept a move from the pinned primary, never from a backup or a Telegram frame.
@@ -625,7 +820,14 @@ export class Team {
       const c = this.cfg;
       if (msg.op === 'modelResult') return this.modelChannel.receive(ws, msg.id, msg.menu);
       if (msg.op === 'project' && c?.role === 'host' && this.members?.find(id)?.nodeId === nodeId) {
-        this.channel.receive(ws, msg, body => this.project!.run(id, c.telegramId, body));
+        this.channel.receive(ws, msg, body => {
+          const result = this.project!.run(id, c.telegramId, body);
+          if ((result as { updated?: boolean })?.updated) {
+            this.notifyReposChanged();
+            void this.reconcileRepos();
+          }
+          return result;
+        });
         return;
       }
       if (msg.op === 'retired' && this.retire && msg.nonce === this.retire.nonce &&
@@ -678,6 +880,7 @@ export class Team {
         return;
       }
       if (primary && msg.op === 'project') return this.channel.receive(ws, msg);
+      if (primary && msg.op === 'reposChanged') { void this.reconcileRepos(); return; }
       if (primary && msg.op === 'group') return this.followGroup(c, msg);
       if (primary && msg.op === 'replica') {
         const next: Replica | undefined = msg.value ?? undefined;
@@ -1091,6 +1294,8 @@ export class Team {
     for (const id of this.pending.keys()) this.forget(id);
     this.groups?.stop();
     this.groups = undefined;
+    this.repoClones.clear();
+    this.cloneQueue = [];
     this.sync?.close();
     this.sync = undefined;
     this.project?.close();
@@ -1109,9 +1314,12 @@ export function teamRoutes(app: FastifyInstance, team: Team) {
   app.get('/api/team', async () => team.status());
   app.post('/api/team/project', async (req, reply) => {
     const body = (req.body ?? {}) as Fields;
-    if (typeof body.action !== 'string' || !['list', 'read', 'delete', 'bindRepo'].includes(body.action)) return reply.code(400).send({ error: 'Неизвестное действие.' });
-    try { return body.action === 'bindRepo' ? await team.bindRepository(body) : await team.shared(body); }
-    catch (e) {
+    if (typeof body.action !== 'string' || !['list', 'read', 'delete', 'bindRepo', 'cloneRepo'].includes(body.action)) return reply.code(400).send({ error: 'Неизвестное действие.' });
+    try {
+      if (body.action === 'bindRepo') return await team.bindRepository(body);
+      if (body.action === 'cloneRepo') return await team.cloneRepositoryAction(body);
+      return await team.shared(body);
+    } catch (e) {
       return reply.code(e instanceof ProjectError ? 400 : 500)
         .send({ error: e instanceof ProjectError ? e.message : 'Не удалось открыть проект.' });
     }

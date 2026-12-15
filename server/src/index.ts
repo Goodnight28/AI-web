@@ -202,7 +202,7 @@ const chatbot = new ChatBot({
 
 const botFolder = path.join(DATA_DIR, 'telegram-linear');
 const team = new Team({
-  root: path.join(DATA_DIR, 'team'), draft: draftIssue,
+  root: path.join(DATA_DIR, 'team'), projectsRoot: path.join(DATA_DIR, 'teams'), draft: draftIssue,
   models: engine => withinMs(botModels(engine), 12_000, 'Список моделей недоступен'),
   history: async id => (await sessionIndex(id))?.window({ tail: 2000 }),
   allowed: since => !auth.getLock() && auth.revokedBefore() < since,

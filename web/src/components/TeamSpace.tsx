@@ -8,6 +8,7 @@ import { IconFolder, IconPlus, IconTeam } from './icons';
 export const projectPath = '/api/team/project';
 export interface Project {
   name: string;
+  teamId?: string;
   owner: boolean;
   me: number;
   projectKey: string;
