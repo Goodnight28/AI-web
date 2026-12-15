@@ -44,6 +44,7 @@ export function ChatPageHeader({ id, onMenu, tab, label, children }: {
 }
 
 interface Props {
+  teamArchived: boolean;
   onFork: () => void;
   id: string;
   onMenu: () => void;
@@ -53,7 +54,7 @@ interface Props {
   runner: RunnerState | null;
 }
 
-export function ChatHeader({ id, onFork, onMenu, session, onArchive, onRename, runner }: Props) {
+export function ChatHeader({ id, teamArchived, onFork, onMenu, session, onArchive, onRename, runner }: Props) {
   const home = useStore((s) => s.bootstrap?.home);
   const names = useStore((s) => s.projectNames);
   const [editing, setEditing] = useState(false);
@@ -71,6 +72,7 @@ export function ChatHeader({ id, onFork, onMenu, session, onArchive, onRename, r
     return () => document.removeEventListener('mousedown', close);
   }, [menu]);
 
+  const archived = session?.teamChat ? teamArchived : session?.archived;
   const mac = session?.target === 'mac';
   const computer = session?.computer;
   const remote = mac || usesComputerFiles(computer);
@@ -135,7 +137,7 @@ export function ChatHeader({ id, onFork, onMenu, session, onArchive, onRename, r
                 <IconTerminal size={11} /> терминал
               </span>
             )}
-            {session?.archived && <span className="badge">архив</span>}
+            {archived && <span className="badge">архив</span>}
           </div>
         </div>
         <div className="header-stats" title={session ? `Вход: ${compact(session.tokens.input)} · Выход: ${compact(session.tokens.output)} · Кеш чтение: ${compact(session.tokens.cacheRead)} · Кеш запись: ${compact(session.tokens.cacheWrite)}` : ''}>
@@ -169,11 +171,11 @@ export function ChatHeader({ id, onFork, onMenu, session, onArchive, onRename, r
                 role="menuitem"
                 onClick={() => {
                   setMenu(false);
-                  onArchive(!session?.archived);
+                  onArchive(!archived);
                 }}
               >
-                {session?.archived ? <IconUnarchive size={14} /> : <IconArchive size={14} />}
-                {session?.archived ? 'Вернуть из архива' : 'В архив'}
+                {archived ? <IconUnarchive size={14} /> : <IconArchive size={14} />}
+                {archived ? 'Вернуть из архива' : session?.teamChat ? 'В архив команды' : 'В архив'}
               </button>
               {engine === 'claude' && !mac && !computer && (
                 <button

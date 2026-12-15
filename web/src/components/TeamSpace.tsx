@@ -53,9 +53,10 @@ export function ChatStatusDot({ status }: { status: ChatIndicator }) {
 }
 
 const TeamSpace = createContext<{
+  archiveChat: (id: string, archived: boolean) => Promise<void>;
   archive: boolean; setArchive: (value: boolean) => void;
   active: boolean; project?: Project; teamBaseline: number; setup: boolean; error: string; refresh: () => void;
-}>({ archive: false, setArchive: () => {}, active: false, teamBaseline: 0, setup: false, error: '', refresh: () => {} });
+}>({ archiveChat: async () => {}, archive: false, setArchive: () => {}, active: false, teamBaseline: 0, setup: false, error: '', refresh: () => {} });
 export const useTeamSpace = () => useContext(TeamSpace);
 
 export function TeamSpaceProvider({ children }: { children: ReactNode }) {
@@ -105,7 +106,24 @@ export function TeamSpaceProvider({ children }: { children: ReactNode }) {
     void list();
     return () => { disposed = true; clearTimeout(timer); };
   }, [active, version]);
-  return <TeamSpace.Provider value={{ archive, setArchive, active, project, teamBaseline, setup, error, refresh }}>{children}</TeamSpace.Provider>;
+  async function archiveChat(id: string, archived: boolean) {
+    try {
+      const result = await api.post<{ archived?: boolean }>(projectPath, { action: archived ? 'archive' : 'unarchive', id });
+      if (result.archived !== archived) throw new Error('Сервер не подтвердил изменение архива');
+      setProject(prev => prev && prev.projectKey === project?.projectKey ? {
+        ...prev, chats: prev.chats.map(c => c.id === id ? { ...c, archived: Number(archived) } : c),
+      } : prev);
+      refresh();
+      toast(archived ? 'Чат в архиве команды' : 'Чат восстановлен', 'ok');
+    } catch (e) {
+      const message = (e as Error).message;
+      toast(message === 'Неизвестное действие.' || (message === 'Нет доступа к изменению чата.' &&
+        project?.chats.find(c => c.id === id)?.archived === undefined)
+        ? 'Сервер команды ещё не поддерживает архив. Повторите после обновления сервера.'
+        : 'Не удалось изменить архив команды. ' + message, 'error', 8000);
+    }
+  }
+  return <TeamSpace.Provider value={{ archiveChat, archive, setArchive, active, project, teamBaseline, setup, error, refresh }}>{children}</TeamSpace.Provider>;
 }
 
 export function TeamArchiveTabs() {
@@ -117,17 +135,17 @@ export function TeamArchiveTabs() {
 }
 
 export function TeamChatRow({ chat, children }: { chat: Project['chats'][number]; children: ReactNode }) {
-  const { project, refresh } = useTeamSpace();
+  const { project, refresh, archiveChat } = useTeamSpace();
   const context = useChatMenu();
   const route = useRoute();
-  async function change(action: 'archive' | 'unarchive' | 'delete') {
-    if (action === 'delete' && !window.confirm('Удалить «' + chat.title + '» из команды навсегда? У автора сохранится локальная история. Форки останутся.')) return;
+  async function remove() {
+    if (!window.confirm('Удалить «' + chat.title + '» из команды навсегда? У автора сохранится локальная история. Форки останутся.')) return;
     try {
-      await api.post(projectPath, { action, id: chat.id });
+      await api.post(projectPath, { action: 'delete', id: chat.id });
       refresh();
-      if (action === 'delete' && ((route.name === 'team' && (route.chat === chat.id || route.from === chat.id)) ||
-          (route.name === 'session' && route.id === chat.localId))) navigate('/team');
-      toast(action === 'delete' ? 'Чат удалён из команды' : action === 'archive' ? 'Чат в архиве команды' : 'Чат восстановлен', 'ok');
+      if ((route.name === 'team' && (route.chat === chat.id || route.from === chat.id)) ||
+          (route.name === 'session' && route.id === chat.localId)) navigate('/team');
+      toast('Чат удалён из команды', 'ok');
     } catch (e) { toast((e as Error).message, 'error'); }
   }
   return <div className="team-chat-row" onContextMenu={context.open}>
@@ -137,11 +155,11 @@ export function TeamChatRow({ chat, children }: { chat: Project['chats'][number]
       <button onClick={() => navigate('/team?chat=' + chat.id)}><IconTeam size={15}/> Открыть общую историю</button>
       <button onClick={() => navigate('/team/new?from=' + chat.id)}><IconCopy size={15}/> Создать форк</button>
       {(project?.owner || project?.me === chat.author) && <>
-        <button onClick={() => change(chat.archived ? 'unarchive' : 'archive')}>
+        <button onClick={() => archiveChat(chat.id, !chat.archived)}>
           {chat.archived ? <IconUnarchive size={15}/> : <IconArchive size={15}/>}
           {chat.archived ? 'Вернуть из архива' : 'В архив команды'}
         </button>
-        <button className="danger" onClick={() => change('delete')}><IconTrash size={15}/> Удалить из команды</button>
+        <button className="danger" onClick={remove}><IconTrash size={15}/> Удалить из команды</button>
       </>}
     </>)}
   </div>;

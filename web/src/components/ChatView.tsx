@@ -363,9 +363,9 @@ function useStickToBottom() {
 
 export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   const session = useStore((s) => s.sessions.get(id));
-  const { project } = useTeamSpace();
+  const { project, archiveChat } = useTeamSpace();
+  const shared = project?.chats.find(c => c.localId === id);
   function fork() {
-    const shared = project?.chats.find(c => c.localId === id);
     navigate(shared ? '/team/new?from=' + shared.id : '/new?from=' + id);
   }
   const boot = useStore((s) => s.bootstrap);
@@ -865,6 +865,13 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   }, [commandKey, commands?.length, cwd, engine, mac]);
 
   async function archive(archived: boolean) {
+    if (session?.teamChat) {
+      if (!shared) {
+        toast('Чат ещё не появился в списке команды. Проверьте синхронизацию.', 'error');
+        return;
+      }
+      return archiveChat(shared.id, archived);
+    }
     await api.post(`/api/sessions/${id}/archive`, { archived });
     patchSession(id, { archived });
     toast(archived ? 'Чат в архиве' : 'Чат возвращён из архива', 'ok');
@@ -1132,7 +1139,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   if (loadError && !data.items.length && !shownPending.length) {
     return (
       <div className="chat">
-        <ChatHeader id={id} onFork={fork} onMenu={onMenu} session={session} onArchive={archive} onRename={rename} runner={runner} />
+        <ChatHeader id={id} teamArchived={!!shared?.archived} onFork={fork} onMenu={onMenu} session={session} onArchive={archive} onRename={rename} runner={runner} />
         <div className="empty-chat">
           {loadError}
           {mac && <> <button className="link-btn" onClick={() => {
@@ -1148,7 +1155,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     <div className={`chat-layout${preview.active ? ' has-file-preview' : ''}`}>
       <ComputerFilePreview sessionId={id} />
     <div className="chat">
-      <ChatHeader id={id} onFork={fork} onMenu={onMenu} session={session} onArchive={archive} onRename={rename} runner={runner} />
+      <ChatHeader id={id} teamArchived={!!shared?.archived} onFork={fork} onMenu={onMenu} session={session} onArchive={archive} onRename={rename} runner={runner} />
       <ChatComputers id={id} />
       <EngineContext.Provider value={engine}>
       <div className="chat-body" data-loading={!positioned || undefined} ref={setBody} onClickCapture={preserveDisclosure}>

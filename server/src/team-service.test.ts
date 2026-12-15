@@ -213,6 +213,20 @@ test('one receiver and two participants use separate AI-web instances, private T
   await until(() => !!a.status().online && !!b.status().online);
   assert.equal((await a.shared({ action: 'list' })).name, 'My Project');
   assert.equal(owner.projectName, a.projectName);
+  const sharedId = crypto.randomUUID();
+  await a.shared({ action: 'sync', id: sharedId, title: 'Archive test', messages: [{ role: 'user', text: 'Hello' }] });
+  const projectRequest = async (action: string) => {
+    const response = await api.inject({ method: 'POST', url: '/api/team/project', payload: { action, id: sharedId } });
+    assert.equal(response.statusCode, 200, response.body);
+    return response.json();
+  };
+  assert.equal((await projectRequest('archive')).archived, true);
+  assert.equal((await a.shared({ action: 'list' })).chats[0].archived, 1);
+  assert.equal((await projectRequest('unarchive')).archived, false);
+  assert.equal((await projectRequest('list')).chats[0].archived, 0);
+  await a.shared({ action: 'archive', id: sharedId });
+  assert.equal((await projectRequest('list')).chats[0].archived, 1);
+  await projectRequest('delete');
   const click = (id: number, data: string) => queue.push({ update_id: ++seq, callback_query: {
     id: String(seq), data, from: { id }, message: { message_id: 50, chat: { id, type: 'private' } },
   } });
