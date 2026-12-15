@@ -7,7 +7,19 @@ export interface LiveInfo {
   entrypoint?: string;
 }
 
-export type ListItem = SessionSummary & { engine: Engine; archived: boolean; live: LiveInfo | null };
+export interface TeamChatRepo {
+  id: string;
+  name: string;
+}
+
+export type ListItem = SessionSummary & {
+  engine: Engine;
+  archived: boolean;
+  live: LiveInfo | null;
+  teamChat?: boolean;
+  teamName?: string;
+  teamRepo?: TeamChatRepo;
+};
 
 /** Чат известен Codex-каталогу -> 'codex'; явная запись в состоянии главнее. */
 export function engineFor(engines: Record<string, Engine>, id: string, inCodexCatalog: boolean): Engine {

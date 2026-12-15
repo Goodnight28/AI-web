@@ -32,7 +32,10 @@ test('local session links retry across restart, never share private chats and ca
   await sync.flush();
   assert.equal(reads, 0);
   const repo = String(project.run(1, 2, { action: 'addRepo', name: 'UI' }).repo!.id);
+  assert.equal(project.repoName(repo), 'UI');
+  assert.equal(project.repoName(randomUUID()), undefined);
   sync.bind(repo, '/private-folder');
+  sync.rememberRepos([{ id: repo, name: 'UI' }]);
   sync.track('local', 'Chat', repo);
   await sync.flush();
   assert.equal(sync.delayed, 1);
@@ -41,6 +44,7 @@ test('local session links retry across restart, never share private chats and ca
   sync = start();
   assert.equal(sync.key, key);
   assert.equal(sync.folder(repo), '/private-folder');
+  assert.equal(sync.repoName(repo), 'UI');
   assert.equal(sync.repo('local'), repo);
   await sync.flush();
   const list = () => project.run(2, 2, { action: 'list' }).chats!;

@@ -12,6 +12,8 @@ export type Engine = 'claude' | 'codex' | 'gemini';
 
 export interface SessionItem {
   teamChat?: boolean;
+  teamName?: string;
+  teamRepo?: { id: string; name: string };
   id: string;
   /** absent means 'claude' */
   engine?: Engine;

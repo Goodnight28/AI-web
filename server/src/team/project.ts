@@ -150,6 +150,11 @@ export class TeamProject {
     return { id };
   }
 
+  repoName(id: string): string | undefined {
+    const row = this.db.prepare('SELECT name FROM repos WHERE id = ?').get(id) as { name?: string } | undefined;
+    return typeof row?.name === 'string' && row.name ? row.name : undefined;
+  }
+
   close() { this.db.close(); }
 }
 

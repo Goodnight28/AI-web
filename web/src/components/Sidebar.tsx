@@ -31,7 +31,7 @@ import {
   IconX,
 } from './icons';
 import { AccessMenu } from './AccessMenu';
-import { ChatStatusDot, TeamSidebar, useTeamSpace } from './TeamSpace';
+import { ChatStatusDot, TeamSidebar, newTeamChat, useTeamSpace } from './TeamSpace';
 import { localChatIndicator, type ChatIndicator } from '../lib/chatStatus';
 import { ChatMoveDialog } from './ChatMoveDialog';
 import { RateLimitMini } from './RateLimits';
@@ -46,8 +46,10 @@ const PROJECT_CHAT_LIMIT = 4;
 /** `index`: position among the groups shown, or among the chats shown in the group, for dragging. */
 type ListRow =
   | { type: 'group'; cwd: string; name: string; count: number; collapsed: boolean; custom: boolean; index: number; mac?: boolean }
-  | { type: 'more'; cwd: string; expanded: boolean }
-  | { type: 'session'; s: SessionItem; index: number; markArchived: boolean };
+  | { type: 'team-group'; key: string; name: string; count: number; collapsed: boolean; index: number }
+  | { type: 'team-repo'; key: string; repoId: string; name: string; count: number; collapsed: boolean }
+  | { type: 'more'; cwd: string; expanded: boolean; nested?: boolean }
+  | { type: 'session'; s: SessionItem; index: number; markArchived: boolean; nested?: boolean };
 
 interface HistoryMatch {
   sessionId: string;
@@ -257,6 +259,7 @@ const SessionRow = memo(function SessionRow({
   indicator,
   held,
   markArchived,
+  nested,
   selected,
   onSelect,
 }: {
@@ -267,6 +270,7 @@ const SessionRow = memo(function SessionRow({
   held: boolean;
   /** search results mix both tabs */
   markArchived: boolean;
+  nested?: boolean;
   selected?: boolean;
   onSelect?: (id: string) => void;
 }) {
@@ -306,7 +310,7 @@ const SessionRow = memo(function SessionRow({
 
   return (
     <div
-      className={`session-swipe${open ? ' open' : ''}${swipe.swiping ? ' swiping' : ''}${held ? ' drag-source' : ''}`}
+      className={`session-swipe${open ? ' open' : ''}${swipe.swiping ? ' swiping' : ''}${held ? ' drag-source' : ''}${nested ? ' nested' : ''}`}
       data-drag-kind="chat"
       data-drag-key={s.id}
       data-drag-group={group}
@@ -356,7 +360,7 @@ const SessionRow = memo(function SessionRow({
       >
         {onSelect && <span className="session-check" aria-hidden="true">{selected && <IconCheck size={12} />}</span>}
         <div className="session-title">
-          {s.teamChat && <span title="Чат команды" role="img" aria-label="Чат команды"><IconTeam size={14}/></span>}
+          {s.teamChat && !nested && <span title="Чат команды" role="img" aria-label="Чат команды"><IconTeam size={14}/></span>}
           {s.live && <IconTerminal size={13} className="live-icon" aria-label="Открыт в терминале" />}
           <span className={`session-engine ${chatEngine(s)}`} role="img" aria-label={ENGINE_NAMES[chatEngine(s)]} title={`Чат ${ENGINE_NAMES[chatEngine(s)]}`}>
             {s.engine === 'gemini' ? <IconSparkle size={14} /> : s.engine === 'codex' ? <IconOpenAI size={14} /> : <IconClaude size={14} />}
@@ -519,6 +523,86 @@ function GroupRow({ row, home, held, onToggle }: { row: Extract<ListRow, { type:
           </button>
         </span>
       )}
+    </div>
+  );
+}
+
+function TeamGroupRow({ row, held, onToggle }: { row: Extract<ListRow, { type: 'team-group' }>; held: boolean; onToggle: (key: string) => void }) {
+  const reorder = useMemo((): DragItem => ({ kind: 'group', key: row.key }), [row.key]);
+  const hold = useHoldToDrag(reorder, true);
+
+  return (
+    <div
+      className={`group-row team-group-row${row.collapsed ? ' collapsed' : ''}${held ? ' drag-source' : ''}`}
+      role="button"
+      tabIndex={0}
+      aria-expanded={!row.collapsed}
+      data-drag-kind="group"
+      data-drag-key={row.key}
+      data-drag-index={row.index}
+      onClick={() => !hold.consumeClick() && onToggle(row.key)}
+      onKeyDown={(e) => {
+        if (e.currentTarget !== e.target || (e.key !== 'Enter' && e.key !== ' ')) return;
+        e.preventDefault();
+        onToggle(row.key);
+      }}
+      onPointerDown={(e) => dragByMouse(e, reorder)}
+      title={`Команда · ${row.name}`}
+      {...hold.handlers}
+    >
+      <IconChevron size={11} className="group-chev" />
+      <IconTeam size={14} className="group-icon" />
+      <span className="group-name ellipsis">{row.name}</span>
+      <span className="group-count">{row.count}</span>
+      <span className="row-actions">
+        <button
+          className="icon-btn tiny"
+          title="Новый чат команды"
+          aria-label="Новый чат команды"
+          onClick={(e) => {
+            e.stopPropagation();
+            navigate('/team/new');
+          }}
+        >
+          <IconPlus size={13} />
+        </button>
+      </span>
+    </div>
+  );
+}
+
+function TeamRepoRow({ row, onToggle }: { row: Extract<ListRow, { type: 'team-repo' }>; onToggle: (key: string) => void }) {
+  return (
+    <div
+      className={`group-row team-repo-row${row.collapsed ? ' collapsed' : ''}`}
+      role="button"
+      tabIndex={0}
+      aria-expanded={!row.collapsed}
+      onClick={() => onToggle(row.key)}
+      onKeyDown={(e) => {
+        if (e.currentTarget !== e.target || (e.key !== 'Enter' && e.key !== ' ')) return;
+        e.preventDefault();
+        onToggle(row.key);
+      }}
+      title={row.name}
+    >
+      <IconChevron size={11} className="group-chev" />
+      <IconFolder size={13} className="group-icon" />
+      <span className="group-name ellipsis">{row.name}</span>
+      <span className="group-count">{row.count}</span>
+      <span className="row-actions">
+        <button
+          className="icon-btn tiny"
+          title={row.repoId ? `Новый чат · ${row.name}` : 'Новый чат команды'}
+          aria-label={row.repoId ? `Новый чат · ${row.name}` : 'Новый чат команды'}
+          onClick={(e) => {
+            e.stopPropagation();
+            navigate(newTeamChat(row.repoId || null));
+          }}
+        >
+          <IconPlus size={13} />
+        </button>
+      </span>
     </div>
   );
 }
@@ -737,6 +821,7 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
   }, []);
 
   // Chats grouped by working directory, groups and chats in the order the user dragged them into.
+  // Team chats live under one collapsible team section, nested by repository.
   const rows = useMemo((): ListRow[] => {
     const q = query.trim().toLowerCase();
     const shown = (s: SessionItem) => {
@@ -750,12 +835,36 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
         (s.lastPrompt || '').toLowerCase().includes(q) ||
         (s.cwd || '').toLowerCase().includes(q) ||
         name.toLowerCase().includes(q) ||
+        (s.teamName || '').toLowerCase().includes(q) ||
+        (s.teamRepo?.name || '').toLowerCase().includes(q) ||
         s.id.startsWith(q)
       );
     };
     const out: ListRow[] = [];
     let index = 0;
     for (const g of arrangeSessions(sessions.values(), order)) {
+      if (g.kind === 'team') {
+        const repos = g.repos
+          .map((repo) => ({ ...repo, list: repo.list.filter(shown) }))
+          .filter((repo) => repo.list.length > 0);
+        const total = repos.reduce((sum, repo) => sum + repo.list.length, 0);
+        if (!total) continue;
+        const teamCollapsed = draggedGroup !== null || (!q && collapsed.has(g.key));
+        out.push({ type: 'team-group', key: g.key, name: g.name, count: total, collapsed: teamCollapsed, index: index++ });
+        if (!teamCollapsed) {
+          for (const repo of repos) {
+            const repoCollapsed = !q && collapsed.has(repo.key);
+            out.push({ type: 'team-repo', key: repo.key, repoId: repo.repoId, name: repo.name, count: repo.list.length, collapsed: repoCollapsed });
+            if (!repoCollapsed) {
+              const expanded = expandedGroups.has(repo.key);
+              const visible = q || expanded ? repo.list : repo.list.slice(0, PROJECT_CHAT_LIMIT);
+              visible.forEach((s, i) => out.push({ type: 'session', s, index: i, markArchived: Boolean(q) && s.archived, nested: true }));
+              if (!q && repo.list.length > PROJECT_CHAT_LIMIT) out.push({ type: 'more', cwd: repo.key, expanded, nested: true });
+            }
+          }
+        }
+        continue;
+      }
       const list = g.list.filter(shown);
       if (!list.length) continue;
       const cwd = g.cwd;
@@ -779,10 +888,13 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
     // The full order, both tabs: the move is made next to a neighbour the user saw, which keeps hidden rows in place.
     const all = arrangeSessions(getState().sessions.values(), getState().sidebarOrder);
     if (item.kind === 'group') {
-      void saveSidebarOrder({ groups: moveKey(all.map((g) => g.cwd), item.key, target) });
+      const keys = all.map((g) => (g.kind === 'team' ? g.key : g.cwd));
+      void saveSidebarOrder({ groups: moveKey(keys, item.key, target) });
     } else {
-      const g = all.find((x) => x.cwd === item.group);
-      if (g) void saveSidebarOrder({ cwd: g.cwd, chats: moveKey(g.list.map((s) => s.id), item.key, target) });
+      const list = all
+        .flatMap((g) => (g.kind === 'team' ? g.repos.map((r) => ({ key: r.key, list: r.list })) : [{ key: g.cwd, list: g.list }]))
+        .find((x) => x.key === item.group)?.list;
+      if (list) void saveSidebarOrder({ cwd: item.group, chats: moveKey(list.map((s) => s.id), item.key, target) });
     }
   }, []);
 
@@ -799,7 +911,7 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
 
   /** Puts a group header at `top` (viewport px, kept inside the list), as the list folds or unfolds under a held group. */
   const keepUnder = (cwd: string, top: number) => {
-    const i = rows.findIndex((r) => r.type === 'group' && r.cwd === cwd);
+    const i = rows.findIndex((r) => (r.type === 'group' && r.cwd === cwd) || (r.type === 'team-group' && r.key === cwd));
     const box = scroller.current?.getBoundingClientRect();
     if (i >= 0 && box) virtuoso.current?.scrollToIndex({ index: i, align: 'start', offset: box.top - Math.max(box.top, Math.min(box.bottom - 40, top)) });
   };
@@ -1012,10 +1124,14 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
               }
               return r.type === 'group' ? (
                 <GroupRow row={r} home={home} held={held?.moving === true && held.item.kind === 'group' && held.item.key === r.cwd} onToggle={toggle} />
+              ) : r.type === 'team-group' ? (
+                <TeamGroupRow row={r} held={held?.moving === true && held.item.kind === 'group' && held.item.key === r.key} onToggle={toggle} />
+              ) : r.type === 'team-repo' ? (
+                <TeamRepoRow row={r} onToggle={toggle} />
               ) : r.type === 'more' ? (
                 <button
                   type="button"
-                  className="group-more"
+                  className={`group-more${r.nested ? ' nested' : ''}`}
                   aria-expanded={r.expanded}
                   onClick={() => setExpandedGroups((prev) => {
                     const next = new Set(prev);
@@ -1033,6 +1149,7 @@ export function Sidebar({ onClose }: { onClose: () => void }) {
                   indicator={localChatIndicator(activity[r.s.id], computerPending[r.s.id]?.length ?? 0, chatSeen[r.s.id] ?? 0, r.s.id === activeId)}
                   held={held?.moving === true && held.item.key === r.s.id}
                   markArchived={r.markArchived}
+                  nested={r.nested}
                   selected={selecting && selected.has(r.s.id)}
                   onSelect={selecting ? toggleChat : undefined}
                 />
