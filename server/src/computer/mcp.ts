@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { parse as parseToml } from 'smol-toml';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import { StreamableHTTPClientTransport, StreamableHTTPError } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import type { ComputerBinding, ComputerMcp, ComputerTool, ToolResult } from './protocol.ts';
@@ -33,6 +33,11 @@ function expand(value: string, environment: NodeJS.ProcessEnv) {
     if (result === undefined) throw new Error('Не задана переменная ' + name);
     return result;
   }).replace(/^~(?=\/|$)/, os.homedir());
+}
+/** The request never reached a live session: the desktop app restarted or the MCP process is gone, so a new connection may send it again. */
+function staleConnection(error: unknown) {
+  if (error instanceof StreamableHTTPError) return error.code === 404 || /session/i.test(error.message);
+  return error instanceof Error && (error.message === 'Not connected' || (error.cause as { code?: string } | undefined)?.code === 'ECONNREFUSED');
 }
 
 export async function discoverMcps(projects: string[]): Promise<LocalMcpConfig[]> {
@@ -80,16 +85,36 @@ export class LocalMcps {
     this.builtins = builtins;
   }
 
-  private client(config: LocalMcpConfig, binding: ComputerBinding): Promise<Client> {
+  private key(config: LocalMcpConfig, binding: ComputerBinding) {
     const shared = groupMcps(this.configs()).find((group) => group.members.some((item) => item.id === config.id))?.config ?? config;
-    const key = binding.id + ':' + shared.id;
+    return binding.id + ':' + shared.id;
+  }
+
+  private client(config: LocalMcpConfig, binding: ComputerBinding): Promise<Client> {
+    const key = this.key(config, binding);
     let promise = this.clients.get(key);
     if (!promise) {
-      promise = this.connect(config, binding);
-      this.clients.set(key, promise);
-      void promise.catch(() => { if (this.clients.get(key) === promise) this.clients.delete(key); });
+      const created = this.connect(config, binding);
+      const forget = () => { if (this.clients.get(key) === created) this.clients.delete(key); };
+      // An exited process or closed transport is not reused: the next request connects again.
+      void created.then((client) => { client.onclose = forget; }, forget);
+      this.clients.set(key, promise = created);
     }
     return promise;
+  }
+
+  /** Runs a request, replacing a connection that went stale since the previous one. */
+  private async request<T>(config: LocalMcpConfig, binding: ComputerBinding, work: (client: Client) => Promise<T>): Promise<T> {
+    const promise = this.client(config, binding);
+    const client = await promise;
+    try { return await work(client); }
+    catch (error) {
+      if (!staleConnection(error)) throw error;
+      const key = this.key(config, binding);
+      if (this.clients.get(key) === promise) this.clients.delete(key);
+      void client.close().catch(() => {});
+      return await work(await this.client(config, binding));
+    }
   }
 
   private async connect(config: LocalMcpConfig, binding: ComputerBinding): Promise<Client> {
@@ -118,14 +143,17 @@ export class LocalMcps {
   async check(config: LocalMcpConfig, binding: ComputerBinding): Promise<ComputerMcp> {
     const result: ComputerMcp = { id: config.id, name: config.name, source: config.source, enabled: config.enabled, tools: [] };
     try {
-      const client = await this.client(config, binding);
-      let cursor: string | undefined;
-      do {
-        const page = await client.listTools(cursor ? { cursor } : {}, { timeout: 15_000 });
-        result.tools.push(...page.tools as ComputerTool[]);
-        cursor = page.nextCursor;
-        if (result.tools.length > 2000) throw new Error('Слишком большой каталог MCP');
-      } while (cursor);
+      result.tools = await this.request(config, binding, async (client) => {
+        const tools: ComputerTool[] = [];
+        let cursor: string | undefined;
+        do {
+          const page = await client.listTools(cursor ? { cursor } : {}, { timeout: 15_000 });
+          tools.push(...page.tools as ComputerTool[]);
+          cursor = page.nextCursor;
+          if (tools.length > 2000) throw new Error('Слишком большой каталог MCP');
+        } while (cursor);
+        return tools;
+      });
     } catch (error) { result.error = error instanceof Error ? error.message : 'MCP не ответил'; }
     return result;
   }
@@ -138,8 +166,7 @@ export class LocalMcps {
     const previous = this.queues.get(sharedId) ?? Promise.resolve();
     const work = previous.catch(() => {}).then(async () => {
       if (!this.configs().some((item) => item.id === serverId && item.enabled)) throw new Error('MCP отключён');
-      const client = await this.client(config, binding);
-      return await client.callTool({ name: tool, arguments: args }, undefined, { timeout: 300_000 }) as ToolResult;
+      return await this.request(config, binding, (client) => client.callTool({ name: tool, arguments: args }, undefined, { timeout: 300_000 })) as ToolResult;
     });
     this.queues.set(sharedId, work);
     void work.finally(() => { if (this.queues.get(sharedId) === work) this.queues.delete(sharedId); }).catch(() => {});
