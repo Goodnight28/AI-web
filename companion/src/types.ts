@@ -50,6 +50,7 @@ export interface Bridge {
   update(action: 'check' | 'download' | 'install' | 'dismiss-whats-new'): Promise<Snapshot>;
   autoUpdates(enabled: boolean): Promise<Snapshot>;
   addRoot(): Promise<Snapshot>; openRoot(id: string): Promise<void>; discover(): Promise<Snapshot>;
+  mcpReconnect(id: string): Promise<Snapshot>;
   connect(): Promise<Snapshot>; disconnect(): Promise<Snapshot>;
   onState(callback: (state: Snapshot) => void): () => void;
   onNavigate(callback: (section: Section) => void): () => void;

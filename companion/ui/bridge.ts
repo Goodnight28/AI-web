@@ -48,6 +48,7 @@ window.computer = {
   addRoot: () => request('add-root'),
   openRoot: (value) => request('open-root', value),
   discover: () => request('discover'),
+  mcpReconnect: (value) => request('mcp-reconnect', value),
   connect: () => request('connect'),
   disconnect: () => request('disconnect'),
   onState: (callback) => subscribe<Snapshot>('computer:state', callback),
