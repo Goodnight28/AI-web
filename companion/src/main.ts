@@ -706,6 +706,16 @@ async function main() {
     await refreshManifest();
     return snapshot();
   });
+  handle('computer:mcp-reconnect', async (_event, id) => {
+    const group = groupMcps(config.mcps).find(
+      (item) => item.config.id === id && item.config.enabled,
+    );
+    if (!group) throw new Error('MCP выключен или удалён');
+    // Restarts this MCP for every chat; the next call connects again.
+    await mcps.closeServer(group.config.id);
+    await refreshManifest();
+    return snapshot();
+  });
   handle('computer:connect', async () => {
     disconnect();
     await refreshManifest();
