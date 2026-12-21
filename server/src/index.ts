@@ -49,18 +49,18 @@ import { CodexHost } from './codex/host.ts';
 import { registerProviderInstallRoutes } from './provider-install.ts';
 import { ComputerManager } from './computer/manager.ts';
 import { registerComputerControl, registerComputerRoutes } from './computer/routes.ts';
-import { CodexAutoUpdater } from './codex/auto-update.ts';
+import { CodexAutoUpdater, readCodexCliVersion } from './codex/auto-update.ts';
 import { codexConfigArgs, codexThreadConfig, projectSkillRoot, syncCodexEnv } from './codex/env-sync.ts';
 import { CodexAccount } from './codex/account.ts';
 import { CodexTitles } from './codex/titles.ts';
 import { ClaudeTitles, GeminiTitles } from './chat-titles.ts';
 import { buildListItems, diffItems, engineFor, type ListItem } from './sessionlist.ts';
-import type { ChatRunner, Engine } from './engine.ts';
+import type { ChatRunner, Engine, UserContent } from './engine.ts';
 import type { AppServer } from './codex/appserver.ts';
 import { ChatBot, type SendResult } from './chatbot.ts';
 import { DATA_DIR, CLAUDE_DIR, CLAUDE_JSON, CODEX_HOME_DIR, CODEX_MAC_SOCKET, CONTROL_SOCKET, DEFAULT_CONFIG, WEB_DIST, cachedFile, ensureDirs, loadConfig, saveConfig, saveTelegramBinding, type Config } from './config.ts';
 import { ServerUpdater } from './updater.ts';
-import { RunnerManager, probe, probeUsage, type DraftTurn, type PermissionDecision } from './runner.ts';
+import { RunnerManager, probe, probeUsage, type DraftTurn, type InflightMessage, type PermissionDecision, type RunnerState } from './runner.ts';
 import { state, type BusySendMode, type EffortLevel, type PermissionMode, type ScheduledTask, type SessionSettings, type SidebarOrder } from './state.ts';
 import { Telegram, escapeHtml } from './telegram.ts';
 import { snapshot as chatSnapshot } from './team/sync.ts';
@@ -73,7 +73,7 @@ import { claudeDefaults, rateLimits, recordPlanUsage, recordRateLimitStatus } fr
 import { registerUsageRoutes } from './usage-routes.ts';
 import { disks, historySince, onSample, saveHistory, systemNow, topProcesses } from './system.ts';
 import { disposition, registerFileRoutes } from './files.ts';
-import { AttachmentError, parseChatUploads, readChatUpload, saveChatUploads } from './chat-attachments.ts';
+import { AttachmentError, parseChatUploads, readChatUpload, saveChatUploads, splitChatFiles } from './chat-attachments.ts';
 import { enableMobileAccess, listAccess, registerAccessRoutes, type AccessToggle } from './access.ts';
 import { Scheduler, registerScheduleRoutes, validZone } from './schedules.ts';
 import type { CodexLimits, CodexModelInfo } from './codex/account.ts';
@@ -310,6 +310,10 @@ function emit(sessionId: string, event: Record<string, unknown>, drafting = fals
     const status = (event.state as any)?.status;
     if (status === 'running' || status === 'starting') repliedAt.delete(sessionId);
     if (status === 'closed' || status === 'error') computers.cancel(sessionId);
+    if (status !== 'closed') persistRunnerQueue(sessionId);
+    if (status === 'idle' && codexHost.hasPendingReload()) {
+      setImmediate(() => { if (codexHost.hasPendingReload()) codexHost.reloadWhenUnused(); }).unref();
+    }
     scheduleActivity();
   }
   if (event.type === 'turn_end') {
@@ -605,8 +609,7 @@ async function subscribe(c: Client, sessionId: string, total: number, epoch: num
     feed = f;
   }
   feed.clients.add(c);
-  const runner = runners.get(sessionId);
-  send(c, { type: 'runner', sessionId, state: runner ? runner.snapshot() : null });
+  send(c, { type: 'runner', sessionId, state: runnerSnapshotOrSaved(sessionId) });
   send(c, { type: 'computer_pending', sessionId, pending: computers.pending(sessionId) });
   await feedCheck(feed);
   const idx = feed.idx;
@@ -941,7 +944,7 @@ app.post('/api/auth/revoke', async (req, reply) => {
 
 function projectSuggestions(): string[] {
   const set = new Set<string>();
-  for (const s of [...catalog.list(), ...codexCatalog.list()]) {
+  for (const s of [...catalog.list(), ...codexCatalog.list(), ...geminiHistory.list()]) {
     const cwd = chatFolder(s.id, s.cwd);
     if (cwd) set.add(cwd);
   }
@@ -1162,7 +1165,8 @@ async function codexReady(reply: FastifyReply): Promise<boolean> {
 // Зависший app-server не должен держать запрос минуту: через 5 с — 504
 app.get('/api/codex/account', async (_req, reply) => {
   const status = async () => {
-    if (codexHost.installed()) {
+    const installed = codexHost.installed();
+    if (installed) {
       try {
         await codexHost.ensure();
       } catch (err) {
@@ -1170,12 +1174,41 @@ app.get('/api/codex/account', async (_req, reply) => {
       }
       codexAccount.sync();
     }
-    return codexAccount.status();
+    const [acc, version] = await Promise.all([
+      codexAccount.status(),
+      installed ? readCodexCliVersion(config.codexPath) : Promise.resolve(undefined),
+    ]);
+    const activeVersion = codexHost.activeVersion();
+    const reloadPending = codexHost.hasPendingReload() || Boolean(version && activeVersion && version !== activeVersion);
+    return {
+      ...acc,
+      ...(version ? { version } : {}),
+      ...(activeVersion ? { activeVersion } : {}),
+      ...(reloadPending ? { reloadPending: true } : {}),
+      ...(codexAutoUpdater.canManage() ? { canUpdate: true } : {}),
+    };
   };
   try {
     return await withinMs(status(), 5000, 'Codex не отвечает');
   } catch (err) {
     return fail(reply, err instanceof ChatError ? err.status : 500, (err as Error).message);
+  }
+});
+
+app.post('/api/codex/update', async (_req, reply) => {
+  try {
+    const result = await codexAutoUpdater.updateNow();
+    if (result.updated || codexHost.hasPendingReload()) codexHost.reloadWhenUnused();
+    if (!codexHost.hasPendingReload() && codexHost.installed()) {
+      await codexAccount.publishOverview(() => codexHost.ensure());
+    }
+    return {
+      ...result,
+      activeVersion: codexHost.activeVersion(),
+      reloadPending: codexHost.hasPendingReload(),
+    };
+  } catch (err) {
+    return fail(reply, codexAutoUpdater.canManage() ? 502 : 409, (err as Error).message);
   }
 });
 
@@ -1399,9 +1432,9 @@ app.get('/api/sessions/:id', async (req, reply) => {
   if (!id) return;
   await refreshCatalogs();
   const s = listItems().find((x) => x.id === id) || null;
-  const runner = runners.get(id);
+  const runner = runnerSnapshotOrSaved(id);
   if (!s && !runner) return fail(reply, 404, 'not found');
-  return { session: s, runner: runner ? runner.snapshot() : null, settings: state.data.sessionSettings[id] || {} };
+  return { session: s, runner, settings: state.data.sessionSettings[id] || {} };
 });
 
 app.get('/api/sessions/:id/fork', async (req, reply) => {
@@ -1528,14 +1561,95 @@ const depsForChat = (id: string) => isMacChat(id) ? macDeps : codexDeps;
 const ensureCodexForChat = (id: string) => isMacChat(id) ? ensureMac() : codexHost.ensure();
 const sendError = (reply: FastifyReply, err: unknown) => fail(reply, err instanceof ChatError || err instanceof GoalError || err instanceof AttachmentError ? err.status : 409, (err as Error).message);
 
+const GEMINI_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'extra', 'max', 'ultra'];
+const MAX_SAVED_QUEUE_BYTES = 512_000;
+
+function describeSavedQueueItem(entry: { uuid: string; content: UserContent; at: number }): InflightMessage {
+  const blocks = typeof entry.content === 'string' ? [{ type: 'text' as const, text: entry.content }] : entry.content;
+  const textJoined = blocks.filter((b): b is { type: 'text'; text: string } => b?.type === 'text').map((b) => b.text).join('\n');
+  return {
+    uuid: entry.uuid,
+    ...splitChatFiles(textJoined),
+    images: blocks.filter((b) => b?.type === 'image').length,
+    at: entry.at,
+  };
+}
+
+function persistRunnerQueue(sessionId: string) {
+  const runner = runners.get(sessionId);
+  if (!runner) return;
+  const entries = runner.queuedEntries?.() ?? [];
+  if (entries.length) {
+    try {
+      if (JSON.stringify(entries).length <= MAX_SAVED_QUEUE_BYTES) {
+        (state.data.savedQueues ??= {})[sessionId] = entries;
+        state.save();
+      }
+    } catch {
+      /* ignore unserializable queue */
+    }
+  } else if (state.data.savedQueues?.[sessionId]) {
+    delete state.data.savedQueues[sessionId];
+    state.save();
+  }
+}
+
+function saveAllRunnerQueues() {
+  for (const runner of runners.all()) {
+    const entries = runner.queuedEntries?.() ?? [];
+    if (entries.length) {
+      try {
+        if (JSON.stringify(entries).length <= MAX_SAVED_QUEUE_BYTES) {
+          (state.data.savedQueues ??= {})[runner.sessionId] = entries;
+        }
+      } catch {
+        /* ignore */
+      }
+    } else if (state.data.savedQueues?.[runner.sessionId]) {
+      delete state.data.savedQueues[runner.sessionId];
+    }
+  }
+}
+
+function hydrateRunnerQueue(sessionId: string, runner: ChatRunner) {
+  const saved = state.data.savedQueues?.[sessionId];
+  if (saved?.length && !runner.hasQueue) {
+    runner.restoreQueue?.(saved);
+  }
+}
+
+function runnerSnapshotOrSaved(id: string): RunnerState | null {
+  const active = runners.get(id);
+  if (active) return active.snapshot();
+  const saved = state.data.savedQueues?.[id];
+  if (!saved?.length) return null;
+  const cwd = chatFolder(id, geminiHistory.find(id)?.cwd || catalog.get(id)?.cwd || codexCatalog.get(id)?.cwd) || '';
+  return {
+    sessionId: id,
+    cwd,
+    status: 'idle',
+    stream: null,
+    settings: { ...(state.data.sessionSettings[id] || {}), engine: engineOf(id) },
+    pending: [],
+    inflight: [],
+    queued: saved.map(describeSavedQueueItem),
+    compacting: false,
+  };
+}
+
 function geminiSettings(body: unknown): SessionSettings {
-  const { model, effort, permissionMode } = cleanSettings(body);
+  const b = (body || {}) as Record<string, unknown>;
+  const model = typeof b.model === 'string' && /^[\w.\-[\] ()/]{1,80}$/.test(b.model.trim()) ? b.model.trim() : undefined;
+  const effort = typeof b.effort === 'string' && GEMINI_EFFORTS.includes(b.effort) ? (b.effort as EffortLevel) : undefined;
+  const permissionMode = MODES.includes(b.permissionMode as PermissionMode) ? (b.permissionMode as PermissionMode) : undefined;
   if (permissionMode && !GEMINI_MODES.some((mode) => mode === permissionMode)) throw new ChatError(400, 'Режим подтверждения недоступен в Gemini');
   return Object.fromEntries(Object.entries({ model, effort, permissionMode }).filter(([, value]) => value !== undefined));
 }
 
 function startGemini(id: string, cwd: string, settings: SessionSettings) {
-  return runners.start({ engine: 'gemini', sessionId: id, cwd, settings }) as GeminiRunner;
+  const runner = runners.start({ engine: 'gemini', sessionId: id, cwd, settings }) as GeminiRunner;
+  hydrateRunnerQueue(id, runner);
+  return runner;
 }
 
 async function resumeGemini(id: string) {
@@ -1805,9 +1919,10 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
       if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
       runner = runners.get(id);
     }
-    // A process we start now has nothing to wait for.
+    // A process we start now has nothing to wait for unless it holds a persisted paused queue.
     const requestedQueue = typeof b.queue === 'boolean' ? b.queue : busySendMode() === 'queue';
-    const queue = requestedQueue && Boolean(runner);
+    const hasSavedQueue = Boolean(state.data.savedQueues?.[id]?.length);
+    const queue = requestedQueue && (Boolean(runner) || hasSavedQueue);
     if (typeof content === 'string' && content.trim() === '/compact' && !queue && (runner?.busy || runner?.state.compacting)) return fail(reply, 409, 'Дождитесь завершения ответа');
     let savedTurnId: string | undefined;
     if (capacityRetry && !runner?.state.lastResult) {
@@ -1817,13 +1932,48 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
       runner = runners.get(id);
     }
     const engine = runner?.engine ?? await resolveEngine(id);
-    if (engine === 'gemini' && b.fork) return fail(reply, 400, 'Копирование чатов Gemini недоступно');
     // A fork must never fall through to send() on an already running source.
     if (b.fork) {
       if (b.forkSettings && team.inProject(id)) return fail(reply, 409, 'Откройте форк из списка команды');
       runner = undefined;
     }
     if (!runner && engine === 'gemini') {
+      if (b.fork) {
+        const sourceChat = geminiHistory.find(id);
+        if (!sourceChat) return fail(reply, 404, 'Чат Gemini не найден');
+        if (!fs.existsSync(config.geminiPath)) return fail(reply, 503, 'Antigravity CLI не установлен на сервере');
+        if (!runners.hasRoom()) return fail(reply, 409, runners.fullMessage());
+        const settings = state.data.sessionSettings[id] || {};
+        const cloned = settings.computerBinding ? await computers.clone(settings.computerBinding) : undefined;
+        forkBinding = cloned?.binding.id;
+        const forkSettings: SessionSettings = {
+          ...settings,
+          ...(b.forkSettings ? geminiSettings(b.forkSettings) : {}),
+          ...(forkBinding ? { computerBinding: forkBinding } : {}),
+        };
+        const newId = randomUUID();
+        const forkDir = cloned?.cwd ?? chatFolder(id, sourceChat.cwd);
+        geminiHistory.fork(id, newId, forkDir);
+        state.data.sessionSettings[newId] = forkSettings;
+        try {
+          if (forkBinding) computers.attach(forkBinding, newId);
+          const forked = startGemini(newId, forkDir, forkSettings);
+          forked.setForkSource(sourceChat.nativeId);
+          await forked.open();
+          forked.send(content, uuid);
+        } catch (error) {
+          runners.get(newId)?.close();
+          if (forkBinding) computers.detach(forkBinding);
+          geminiHistory.discard(newId);
+          throw new ChatError(409, geminiError(error));
+        }
+        forkBinding = undefined;
+        discard = undefined;
+        state.save();
+        if (team.inProject(id)) team.track(team.projectKey()!, newId, 'Продолжение чата', team.repo(id), 'gemini');
+        void pushSessionDiffs();
+        return { id: newId, forked: true };
+      }
       runner = await resumeGemini(id);
       if (!runner) return fail(reply, 404, 'Чат Gemini не найден');
     } else if (!runner && engine === 'codex') {
@@ -1855,6 +2005,7 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
       archiveCleanup.forget(id);
       if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
       runner = runners.get(id) ?? runners.start({ engine: 'codex', sessionId: id, cwd, resume: id, settings, target: macTarget(id) });
+      hydrateRunnerQueue(id, runner);
     } else if (!runner) {
       await catalog.refresh();
       if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
@@ -1881,6 +2032,7 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
         return { id: newId, forked: true };
       }
       runner = runners.start({ sessionId: id, cwd, resume: id, settings });
+      hydrateRunnerQueue(id, runner);
     }
     if (capacityRetry) {
       if (!(runner instanceof CodexRunner) || !runner.continueAfterCapacity(b.turnId, savedTurnId)) return fail(reply, 409, 'Этот ход уже завершён или продолжен');
@@ -1902,13 +2054,66 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
   return { id };
 });
 
-// Messages waiting for the turn to end: send one right away, or drop it.
+// Messages waiting for the turn to end: send one right away, drop one, or clear all.
+app.post('/api/sessions/:id/queue/clear', async (req, reply) => {
+  const id = sessionId(req, reply);
+  if (!id) return;
+  const runner = runners.get(id);
+  const hadSaved = Boolean(state.data.savedQueues?.[id]?.length);
+  if (hadSaved) {
+    delete state.data.savedQueues![id];
+    state.save();
+  }
+  const cleared = runner?.clearQueue?.() ?? false;
+  if (!cleared && hadSaved) {
+    for (const c of clients) if (c.subs.has(id)) send(c, { type: 'runner', sessionId: id, state: runnerSnapshotOrSaved(id) });
+  }
+  if (!cleared && !hadSaved) return fail(reply, 404, 'Очередь уже пуста');
+  return { ok: true };
+});
+
 app.post('/api/sessions/:id/queue/:uuid/:action', async (req, reply) => {
   const id = sessionId(req, reply);
   if (!id) return;
   const { uuid, action } = req.params as any;
   if (!UUID_RE.test(uuid) || (action !== 'now' && action !== 'cancel')) return fail(reply, 400, 'bad request');
-  const runner = runners.get(id);
+  let runner = runners.get(id);
+  if (!runner && state.data.savedQueues?.[id]?.some((item) => item.uuid === uuid)) {
+    if (action === 'cancel') {
+      const rest = state.data.savedQueues[id].filter((item) => item.uuid !== uuid);
+      if (rest.length) state.data.savedQueues[id] = rest;
+      else delete state.data.savedQueues[id];
+      state.save();
+      for (const c of clients) if (c.subs.has(id)) send(c, { type: 'runner', sessionId: id, state: runnerSnapshotOrSaved(id) });
+      return { ok: true };
+    }
+    try {
+      const engine = await resolveEngine(id);
+      if (engine === 'gemini') {
+        runner = await resumeGemini(id);
+      } else if (engine === 'codex') {
+        const settings = state.data.sessionSettings[id] || {};
+        const server = await ensureCodexForChat(id);
+        const original = (isMacChat(id) ? undefined : codexCatalog.get(id)?.cwd) ?? (await codexThreadCwd(server, id));
+        if (original) {
+          const cwd = chatFolder(id, original);
+          if (isMacChat(id)) await macFolder(server, cwd);
+          runner = runners.get(id) ?? runners.start({ engine: 'codex', sessionId: id, cwd, resume: id, settings, target: macTarget(id) });
+          hydrateRunnerQueue(id, runner);
+        }
+      } else {
+        await catalog.refresh();
+        const session = catalog.get(id);
+        const cwd = session ? chatFolder(id, session.cwd) : undefined;
+        if (cwd) {
+          runner = runners.start({ sessionId: id, cwd, resume: id, settings: state.data.sessionSettings[id] || {} });
+          hydrateRunnerQueue(id, runner);
+        }
+      }
+    } catch (err) {
+      return sendError(reply, err);
+    }
+  }
   const done = action === 'now' ? runner?.sendQueued(uuid) : runner?.cancelQueued(uuid);
   if (!done) return fail(reply, 404, 'Сообщения уже нет в очереди');
   return { ok: true };
@@ -1942,9 +2147,13 @@ app.post('/api/sessions/:id/settings', async (req, reply) => {
         if (next.effort) await runner.setEffort(next.effort);
         if (next.permissionMode) await runner.setPermissionMode(next.permissionMode);
       }
-      const settings = { ...state.data.sessionSettings[id], ...next };
+      const settings: SessionSettings = { ...state.data.sessionSettings[id], ...next };
+      if (runner && next.model && !next.effort) {
+        if (runner.state.settings.effort) settings.effort = runner.state.settings.effort;
+        else delete settings.effort;
+      }
       state.data.sessionSettings[id] = settings;
-      state.data.geminiDefaults = { ...state.data.geminiDefaults, ...next };
+      state.data.geminiDefaults = { ...state.data.geminiDefaults, ...settings };
       state.save();
       return { settings };
     } catch (error) { return sendError(reply, error); }
@@ -2240,6 +2449,27 @@ async function createFromBot(cwd: string, text: string, images: ImageIn[], engin
     const settings = parseCodexSettings({ permissionMode: CODEX_MODES.includes(permissionMode!) ? permissionMode : 'default' }, models);
     return openCodexChat(codexDeps, { cwd, settings, content });
   }
+  if (engine === 'gemini') {
+    if (!fs.existsSync(config.geminiPath)) throw new Error('Antigravity CLI не установлен на сервере');
+    if (!runners.hasRoom()) throw new Error(runners.fullMessage());
+    const defaults = state.data.geminiDefaults || {};
+    const permissionMode = defaults.permissionMode && GEMINI_MODES.some((m) => m === defaults.permissionMode) ? defaults.permissionMode : 'bypassPermissions';
+    const settings: SessionSettings = { ...defaults, permissionMode, engine: 'gemini' };
+    const id = randomUUID();
+    geminiHistory.create(id, cwd);
+    state.data.sessionSettings[id] = settings;
+    try {
+      const runner = startGemini(id, cwd, settings);
+      await runner.open();
+      runner.send(content);
+    } catch (error) {
+      runners.get(id)?.close();
+      geminiHistory.discard(id);
+      throw new Error(geminiError(error));
+    }
+    state.save();
+    return id;
+  }
   const { cwd: _lastCwd, engine: _lastEngine, ...settings } = state.data.defaults;
   const id = randomUUID();
   state.data.sessionSettings[id] = settings;
@@ -2254,7 +2484,7 @@ function recentFolders(): { cwd: string; label: string }[] {
   const names = projectNames();
   const seen = new Set<string>();
   const out: { cwd: string; label: string }[] = [];
-  for (const s of [...catalog.list(), ...codexCatalog.list()].sort((a, b) => b.createdAt - a.createdAt)) {
+  for (const s of [...catalog.list(), ...codexCatalog.list(), ...geminiHistory.list()].sort((a, b) => b.createdAt - a.createdAt)) {
     const cwd = chatFolder(s.id, s.cwd);
     if (!cwd || seen.has(cwd) || !fs.existsSync(cwd)) continue;
     seen.add(cwd);
@@ -2280,7 +2510,7 @@ app.post('/api/projects/name', async (req, reply) => {
 function sidebarOrder(): SidebarOrder {
   if (!state.data.sidebarOrder) {
     const newest = new Map<string, number>();
-    for (const s of catalog.list()) {
+    for (const s of [...catalog.list(), ...codexCatalog.list(), ...geminiHistory.list()]) {
       const cwd = chatFolder(s.id, s.cwd) || '';
       newest.set(cwd, Math.max(newest.get(cwd) || 0, s.createdAt));
     }
@@ -2725,6 +2955,7 @@ function shutdown() {
   codexTitles.stop();
   claudeTitles.stop();
   geminiTitles.stop();
+  saveAllRunnerQueues();
   runners.closeAll();
   codexCatalog.stop();
   codexAccount.stop();

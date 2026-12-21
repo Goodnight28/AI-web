@@ -90,6 +90,7 @@ export function Composer({
   onSend,
   onStop,
   running,
+  hasQueue = false,
   commands,
   onNeedCommands,
   draftKey,
@@ -113,6 +114,7 @@ export function Composer({
   onSend: (text: string, files: File[], queue?: boolean, quotesOverride?: DraftQuote[]) => Promise<boolean>;
   onStop?: () => void;
   running: boolean;
+  hasQueue?: boolean;
   commands: SlashCommand[];
   onNeedCommands?: () => void;
   draftKey?: string;
@@ -151,7 +153,7 @@ export function Composer({
   const [sel, setSel] = useState(0);
   const [sending, setSending] = useState(false);
   const [sendMenu, setSendMenu] = useState(false);
-  const press = useRef<{ timer?: number; fired: boolean; x: number; y: number }>({ fired: false, x: 0, y: 0 });
+  const press = useRef<{ timer?: number; suppressUntil: number; x: number; y: number }>({ suppressUntil: 0, x: 0, y: 0 });
   const [dismissedFor, setDismissedFor] = useState<string | null>(null);
   const ta = useRef<HTMLTextAreaElement | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
@@ -207,7 +209,7 @@ export function Composer({
     if (goalDraft) {
       ta.current?.setSelectionRange(inputText.length, inputText.length);
       setSendMenu(false);
-      press.current.fired = false;
+      press.current.suppressUntil = 0;
       window.clearTimeout(press.current.timer);
     }
   }, [goalDraft?.key]);
@@ -307,7 +309,7 @@ export function Composer({
     }
     setSending(true);
     try {
-      const ok = await onSend(t, attachments.map((item) => item.file), queue && running, quotesOverride);
+      const ok = await onSend(t, attachments.map((item) => item.file), Boolean(queue && (running || hasQueue)), quotesOverride);
       if (ok) {
         setText('');
         previews.current.forEach((url) => URL.revokeObjectURL(url));
@@ -355,17 +357,26 @@ export function Composer({
   }
 
   // Touch screens have no shortcut: a long press on send opens the choice. A tap sends at once.
-  // Touch events, not pointer events: iOS cancels a pointer when the hold turns into a system gesture.
-  function holdStart(e: React.TouchEvent) {
+  // Touch events on mobile (iOS cancels pointer on hold) and mouse hold on desktop both work.
+  function startHoldTimer(x: number, y: number) {
     if (goalDraft) return;
-    press.current.fired = false;
     window.clearTimeout(press.current.timer);
-    press.current.x = e.touches[0]?.clientX ?? 0;
-    press.current.y = e.touches[0]?.clientY ?? 0;
+    press.current.x = x;
+    press.current.y = y;
     press.current.timer = window.setTimeout(() => {
-      press.current.fired = true;
+      press.current.suppressUntil = Date.now() + 600;
       setSendMenu(true);
     }, LONG_PRESS_MS);
+  }
+
+  function holdStart(e: React.TouchEvent) {
+    startHoldTimer(e.touches[0]?.clientX ?? 0, e.touches[0]?.clientY ?? 0);
+  }
+
+  function holdMouseDown(e: React.MouseEvent) {
+    // Keep focus on the textarea so mobile/desktop keyboards and selections never collapse before click.
+    e.preventDefault();
+    if (e.button === 0) startHoldTimer(e.clientX, e.clientY);
   }
 
   function holdMove(e: React.TouchEvent) {
@@ -377,8 +388,13 @@ export function Composer({
     window.clearTimeout(press.current.timer);
   }
 
-  function chooseSend(queue: boolean) {
+  function closeSendMenu() {
+    press.current.suppressUntil = 0;
     setSendMenu(false);
+  }
+
+  function chooseSend(queue: boolean) {
+    closeSendMenu();
     void submit(queue);
   }
 
@@ -593,30 +609,43 @@ export function Composer({
               </button>
             ))}
           {voice !== 'recording' && running && onStop && (
-            <button className="send-btn stop" onClick={onStop} title="Остановить (Esc)" aria-label="Остановить">
+            <button
+              type="button"
+              className="send-btn stop"
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={onStop}
+              title="Остановить (Esc)"
+              aria-label="Остановить"
+            >
               <IconStopLarge size={24} />
             </button>
           )}
           {voice !== 'recording' && (hasContent || (!running && !voiceAvailable)) && (
             <span className="send-wrap">
               <button
+                type="button"
                 className="send-btn"
+                onMouseDown={holdMouseDown}
+                onMouseUp={holdEnd}
+                onMouseLeave={holdEnd}
                 onClick={() => {
-                  if (press.current.fired) press.current.fired = false;
-                  else void submit();
+                  if (sendMenu || Date.now() < press.current.suppressUntil) {
+                    press.current.suppressUntil = 0;
+                    return;
+                  }
+                  void submit();
                 }}
                 onTouchStart={holdStart}
                 onTouchMove={holdMove}
                 onTouchEnd={holdEnd}
                 onTouchCancel={holdEnd}
                 onContextMenu={(e) => {
-                  // Android reports a long press this way
+                  // Android reports a long press this way; desktop right-click also opens the menu
                   e.preventDefault();
                   if (goalDraft) return;
-                  if (!press.current.fired) {
-                    press.current.fired = true;
-                    setSendMenu(true);
-                  }
+                  window.clearTimeout(press.current.timer);
+                  press.current.suppressUntil = Date.now() + 400;
+                  setSendMenu(true);
                 }}
                 disabled={sending || (goalDraft ? goal?.saving || voice !== 'idle' : attachmentsTooLarge) || !hasContent}
                 aria-label={goalDraft ? goalDraft.editing ? 'Сохранить цель' : 'Запустить цель' : running ? (defaultQueue ? 'В очередь' : 'Отправить сразу') : 'Отправить'}
@@ -632,24 +661,80 @@ export function Composer({
                     // the touch that opened it ends on the button, so it never reaches the scrim
                     onTouchEnd={(e) => {
                       e.preventDefault();
-                      setSendMenu(false);
+                      closeSendMenu();
                     }}
-                    onPointerDown={(e) => e.pointerType === 'mouse' && setSendMenu(false)}
+                    onPointerDown={(e) => e.pointerType === 'mouse' && closeSendMenu()}
                   />
                   <div className="send-menu" role="menu">
                     {running ? (
                       <>
-                        <button role="menuitem" onClick={() => chooseSend(false)}>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onTouchEnd={(e) => {
+                            e.preventDefault();
+                            chooseSend(false);
+                          }}
+                          onClick={() => chooseSend(false)}
+                        >
                           Сразу скорректировать{!defaultQueue ? ' · по умолчанию' : ''}
                           <span>{steerHint}</span>
                         </button>
-                        <button role="menuitem" onClick={() => chooseSend(true)}>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onTouchEnd={(e) => {
+                            e.preventDefault();
+                            chooseSend(true);
+                          }}
+                          onClick={() => chooseSend(true)}
+                        >
                           В очередь{defaultQueue ? ' · по умолчанию' : ''}
                           <span>уйдёт после завершения ответа</span>
                         </button>
                       </>
+                    ) : hasQueue ? (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onTouchEnd={(e) => {
+                            e.preventDefault();
+                            chooseSend(false);
+                          }}
+                          onClick={() => chooseSend(false)}
+                        >
+                          Отправить сейчас
+                          <span>отправит это сообщение и снимет очередь с паузы</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onMouseDown={(e) => e.preventDefault()}
+                          onTouchEnd={(e) => {
+                            e.preventDefault();
+                            chooseSend(true);
+                          }}
+                          onClick={() => chooseSend(true)}
+                        >
+                          В конец очереди
+                          <span>добавит в приостановленную очередь без запуска</span>
+                        </button>
+                      </>
                     ) : (
-                      <button role="menuitem" onClick={() => chooseSend(false)}>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onTouchEnd={(e) => {
+                          e.preventDefault();
+                          chooseSend(false);
+                        }}
+                        onClick={() => chooseSend(false)}
+                      >
                         Отправить
                         <span>{agentName} сейчас свободен — очередь не нужна</span>
                       </button>

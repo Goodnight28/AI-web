@@ -1,11 +1,15 @@
 import fs from 'node:fs';
 import type { Config } from '../config.ts';
 import { AppServer } from './appserver.ts';
+import { readManagedCodexVersion } from './auto-update.ts';
 import { declineFor } from './runner.ts';
 
 /** Раннер Codex-чата, как его видит владелец app-server: ему достаются запросы сервера по его треду. */
 export interface HostedRunner {
   onServerRequest(method: string, params: any): Promise<unknown>;
+  /** True when the chat is completely idle and can be closed cleanly to adopt an updated Codex CLI. */
+  canReload?: () => boolean;
+  close?: () => void;
 }
 
 const BACKOFF_MS = [1000, 2000, 5000, 10_000, 30_000];
@@ -30,9 +34,11 @@ interface HostOptions {
  */
 export class CodexHost {
   private srv: AppServer | null = null;
+  private activeCliVersion?: string;
   private startedAt = 0;
   private starting: Promise<AppServer> | null = null;
   private reloadPending = false;
+  private reloadingRunners = false;
   private runners = new Map<string, HostedRunner>();
   private stopped = false;
   private attempt = 0;
@@ -51,6 +57,15 @@ export class CodexHost {
     return this.srv?.running ? this.srv : null;
   }
 
+  /** Версия управляемого CLI, с которой был запущен текущий работающий `app-server`. */
+  activeVersion(): string | undefined {
+    return this.srv?.running ? this.activeCliVersion : undefined;
+  }
+
+  hasPendingReload(): boolean {
+    return this.reloadPending;
+  }
+
   installed(): boolean {
     const config = this.opts.getConfig();
     return this.opts.socketPath ? Boolean(config.codexMac) : fs.existsSync(config.codexPath);
@@ -61,10 +76,19 @@ export class CodexHost {
     return this.launch();
   }
 
-  /** Adopt an updated CLI after all hosted chats have closed; active chats keep their process. */
+  /** Adopt an updated CLI after all active chats finish; idle runners close immediately so a 30-min idle timer cannot block updates. */
   reloadWhenUnused(): void {
     if (this.stopped || (!this.srv && !this.starting)) return;
     this.reloadPending = true;
+    if (this.reloadingRunners) return;
+    this.reloadingRunners = true;
+    try {
+      for (const r of [...this.runners.values()]) {
+        if (r.canReload?.()) r.close?.();
+      }
+    } finally {
+      this.reloadingRunners = false;
+    }
     if (!this.runners.size && !this.starting) void this.launch().catch((e) => {
       console.error('[codex] обновление процесса:', e instanceof Error ? e.message : e);
     });
@@ -112,6 +136,7 @@ export class CodexHost {
       fs.mkdirSync(this.opts.codexHome, { recursive: true, mode: 0o700 });
       fs.chmodSync(this.opts.codexHome, 0o700);
     }
+    const spawnedVersion = socket ? undefined : readManagedCodexVersion(cfg.codexPath);
     const srv = new AppServer({
       codexPath: cfg.codexPath,
       codexHome: this.opts.codexHome,
@@ -133,6 +158,7 @@ export class CodexHost {
       throw new Error('Codex остановлен');
     }
     this.srv = srv;
+    this.activeCliVersion = spawnedVersion;
     this.startedAt = Date.now();
     this.applySkillRoots(srv);
     for (const h of [...this.restartHandlers]) {
@@ -144,6 +170,7 @@ export class CodexHost {
   private onExit(srv: AppServer): void {
     if (this.srv !== srv) return;
     this.srv = null;
+    this.activeCliVersion = undefined;
     if (Date.now() - this.startedAt >= (this.opts.stableMs ?? STABLE_MS)) this.attempt = 0;
     for (const h of [...this.stopHandlers]) {
       try { h(); } catch (e) { console.error('[codex] обработчик остановки:', e); }
@@ -235,6 +262,7 @@ export class CodexHost {
     this.clearTimer();
     const srv = this.srv;
     this.srv = null;
+    this.activeCliVersion = undefined;
     srv?.stop();
   }
 }

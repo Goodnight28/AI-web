@@ -1368,7 +1368,8 @@ a.rl-service:hover, .rl-service.on { background: var(--surface-2); }
 
 /* ---------- queued messages, send-mode choice ---------- */
 .queue-panel { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); padding: 6px 8px 4px; margin-bottom: 8px; font-size: 13px; }
-.queue-head { color: var(--muted); font-size: 12px; padding: 0 2px 2px; }
+.queue-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--muted); font-size: 12px; padding: 0 2px 2px; }
+.queue-clear { font-size: 12px; }
 .queue-item { display: flex; align-items: center; gap: 8px; min-height: 28px; }
 .queue-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .queue-item .link-btn { flex-shrink: 0; }

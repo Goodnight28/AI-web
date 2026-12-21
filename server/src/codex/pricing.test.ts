@@ -6,15 +6,20 @@ const close = (a: number, b: number) => assert.ok(Math.abs(a - b) < 1e-10, `${a}
 
 test('API rates distinguish current Codex models and dated snapshots', () => {
   const u = { input_tokens: 1_000_000, cached_input_tokens: 500_000, output_tokens: 10_000 };
+  close(estimateCodexCost('gpt-6.3-astra', u), 9); // 500k*8*2 + 500k*0.4*2 + 10k*40*1.5 = 8 + 0.4 + 0.6 = 9
+  close(estimateCodexCost('gpt-6.2-astra', u), 9);
+  close(estimateCodexCost('gpt-6.2-sol', u), 2.25);
   close(estimateCodexCost('gpt-6.1-sol', u), 2.25); // long input: 2x input/cache, 1.5x output
   close(estimateCodexCost('gpt-6-sol', u), 2.35);
   close(estimateCodexCost('gpt-6-astra', u), 11.75);
+  close(estimateCodexCost('gpt-6.0-astra', u), 11.75);
   close(estimateCodexCost('gpt-6-luna', u), 0.1175);
   close(estimateCodexCost('gpt-5.6-sol', u), 4.7);
   close(estimateCodexCost('gpt-5.6-terra', u), 2.38);
   close(estimateCodexCost('gpt-5.6-luna', u), 0.238);
   close(estimateCodexCost('gpt-5.3-codex', u), 1.1025); // 400k models have no long-prompt tier
   close(estimateCodexCost('gpt-6.1-sol-2026-10-01', u), estimateCodexCost('gpt-6.1-sol', u));
+  close(estimateCodexCost('gpt-6.3-astra-2026-12-01', u), estimateCodexCost('gpt-6.3-astra', u));
   assert.equal(estimateCodexCost('gpt-unknown', u), 0);
   assert.equal(estimateCodexCost('gpt-6-astra-unknown', u), 0);
 });

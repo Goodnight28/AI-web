@@ -3,7 +3,7 @@ import { useStore } from '../lib/store';
 import { api } from '../lib/api';
 import { findModel, pickModel } from '../lib/engine';
 import { compactDisabledReason, contextLevel } from '../lib/context';
-import { compact, contextWindow, EFFORT_LABELS, engineData, MODE_LABELS, modelLabel } from '../lib/format';
+import { codexModelLabel, compact, contextWindow, EFFORT_LABELS, engineData, MODE_LABELS, modelLabel } from '../lib/format';
 import type { EffortLevel, Engine, ModelInfo, PermissionMode } from '../lib/types';
 import { IconBack, IconBolt, IconBoltOutline, IconCheck, IconChevron, IconCompact, IconShield, IconSnowflake } from './icons';
 
@@ -83,6 +83,7 @@ const FAST_REASONS: Record<string, string> = {
 function modelName(models: ModelInfo[], value?: string, engine: Engine = 'claude') {
   const m = findModel(models, value);
   if (!m) return modelLabel(value) || value || 'Модель';
+  if (engine === 'codex') return codexModelLabel(m.value, m.displayName) || m.value;
   if (engine !== 'claude') return m.displayName || m.value;
   if (m.value === 'default') return modelLabel(m.resolvedModel) || 'По умолчанию';
   return modelLabel(m.resolvedModel) || m.displayName;
@@ -219,7 +220,7 @@ export function ModelEffortPicker({
                   />
                   <div className="effort-scale">
                     <span>{EFFORT_LABELS[levels[0]] || levels[0]}</span>
-                    <span>{engine === 'codex' ? 'Максимальное' : EFFORT_LABELS[levels[levels.length - 1]] || levels[levels.length - 1]}</span>
+                    <span>{EFFORT_LABELS[levels[levels.length - 1]] || levels[levels.length - 1]}</span>
                   </div>
                 </div>
               ) : (
@@ -246,13 +247,20 @@ export function ModelEffortPicker({
                     <button
                       key={m.value}
                       className={`popover-option${on ? ' on' : ''}`}
+                      title={m.value}
                       onClick={() => {
                         onModel(m.value);
                         setView('effort');
                       }}
                     >
                       <span className="option-main">
-                        <span className="option-label">{engine === 'claude' && m.value === 'default' ? `По умолчанию · ${modelLabel(m.resolvedModel)}` : m.displayName}</span>
+                        <span className="option-label">
+                          {engine === 'claude' && m.value === 'default'
+                            ? `По умолчанию · ${modelLabel(m.resolvedModel)}`
+                            : engine === 'codex'
+                              ? codexModelLabel(m.value, m.displayName)
+                              : m.displayName}
+                        </span>
                         {m.description && <span className="option-desc">{m.description}</span>}
                       </span>
                       {on && <IconCheck size={15} />}
@@ -278,9 +286,13 @@ export function ModePicker({ value, onChange, engine = 'claude', loading = false
   const { open, setOpen, ref, popRef } = usePopover();
   if (loading || !boot || (engine === 'codex' && boot.codex?.pending) || !modes.length) return <PickerSkeleton mode />;
   const label = MODE_LABELS[value]?.label || value;
-  const hint = (mode: PermissionMode) => engine === 'gemini' && mode === 'auto'
-    ? 'Правки и команды в песочнице — автоматически. Рискованные команды требуют подтверждения.'
-    : MODE_LABELS[mode]?.hint;
+  const hint = (mode: PermissionMode) => {
+    if (engine === 'gemini') {
+      if (mode === 'bypassPermissions') return 'Turbo · все правки, команды и сеть без подтверждений';
+      if (mode === 'auto') return 'Правки и команды в песочнице — автоматически. Рискованные команды требуют подтверждения.';
+    }
+    return MODE_LABELS[mode]?.hint;
+  };
   return (
     <div className="picker mode-picker" ref={ref}>
       <button className={`pill mode-pill mode-${value}${open ? ' on' : ''}`} onClick={() => setOpen(!open)} aria-expanded={open} title={hint(value) || 'Режим подтверждений'}>

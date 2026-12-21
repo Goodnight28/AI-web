@@ -100,6 +100,8 @@ function optionValues(options: SessionConfigOption[], category: string): { id: s
 function pickFastGeminiModel(values: string[]): string | undefined {
   return (
     values.find((v) => /flash[_-]?lite/i.test(v)) ??
+    values.find((v) => /\bhelium\b/i.test(v)) ??
+    values.find((v) => /\bhydrogen\b/i.test(v)) ??
     values.find((v) => /lite/i.test(v)) ??
     values.find((v) => /flash/i.test(v))
   );

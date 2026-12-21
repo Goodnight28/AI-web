@@ -21,6 +21,9 @@ export interface ChatRunner {
   enqueue(content: UserContent, uuid?: string): void;
   sendQueued(uuid: string): boolean;
   cancelQueued(uuid: string): boolean;
+  clearQueue?(): boolean;
+  restoreQueue?(items: Array<{ content: UserContent; uuid: string; at?: number }>): void;
+  queuedEntries?(): Array<{ content: UserContent; uuid: string; at: number }>;
   interrupt(): Promise<void>;
   respond(requestId: string, d: PermissionDecision): Promise<boolean>;
   setModel(m: string): Promise<void>;

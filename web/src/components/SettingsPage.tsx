@@ -16,7 +16,15 @@ import { TelegramSettings } from './TelegramSettings';
 import { UpdateSettings } from './UpdateSettings';
 import { ProviderInstallButton } from './ProviderInstallButton';
 interface WebSession { id: string; ip: string; device: string; createdAt: number; lastSeenAt: number; current: boolean }
-interface Account { installed: boolean; loggedIn: boolean; plan?: string }
+interface Account {
+  installed: boolean;
+  loggedIn: boolean;
+  plan?: string;
+  version?: string;
+  activeVersion?: string;
+  reloadPending?: boolean;
+  canUpdate?: boolean;
+}
 const providers = ['claude', 'codex', 'gemini'] as const;
 const busySendAltKey = typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform) ? '⌘Enter' : 'Ctrl+Enter';
 const busySendOptions: { value: BusySendMode; title: string; hint: string }[] = [
@@ -35,9 +43,14 @@ const busySendOptions: { value: BusySendMode; title: string; hint: string }[] = 
 function accountStatus(provider: Engine, account: Account | null, error?: string) {
   if (!account) return error ? 'Не удалось проверить вход' : 'Проверяем подключение…';
   if (!account.installed) return provider === 'gemini' ? 'Antigravity CLI не установлен' : 'Не установлен';
-  if (!account.loggedIn) return 'Не подключён';
-  const plan = account.plan;
-  return plan ? `Подключён · ${plan.charAt(0).toUpperCase()}${plan.slice(1)}` : 'Подключён';
+  const cli = account.version
+    ? account.reloadPending && account.activeVersion && account.activeVersion !== account.version
+      ? `CLI v${account.activeVersion} → v${account.version}`
+      : `CLI v${account.version}`
+    : '';
+  if (!account.loggedIn) return cli ? `Не подключён · ${cli}` : 'Не подключён';
+  const plan = account.plan ? `${account.plan.charAt(0).toUpperCase()}${account.plan.slice(1)}` : '';
+  return ['Подключён', plan, cli].filter(Boolean).join(' · ');
 }
 
 export function getTheme(): 'dark' | 'light' | 'system' {
@@ -85,6 +98,7 @@ export function SettingsPage({ onMenu, onLogout, mobile = false }: { mobile?: bo
   const [confirmOut, setConfirmOut] = useState<Engine | null>(null);
   const [confirmAll, setConfirmAll] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [updatingCodex, setUpdatingCodex] = useState(false);
   const codexLoggedIn = useStore((s) => s.bootstrap?.codex?.loggedIn);
   const gemini = useStore((s) => s.bootstrap?.gemini);
   const busySendMode = useStore((s) => s.busySendMode);
@@ -143,6 +157,28 @@ export function SettingsPage({ onMenu, onLogout, mobile = false }: { mobile?: bo
     try { await api.post(`/api/${provider}/logout`); setConfirmOut(null); await refreshAccounts(); void loadBootstrap().catch(() => {}); }
     catch (e) { toast((e as Error).message, 'error'); } finally { setBusy(false); }
   }
+  async function updateCodexCli() {
+    setUpdatingCodex(true);
+    try {
+      const r = await api.post<{ version?: string; updated: boolean; reloadPending?: boolean }>('/api/codex/update');
+      await refreshAccounts();
+      void loadBootstrap().catch(() => {});
+      if (r.updated) {
+        toast(
+          r.reloadPending
+            ? `Codex CLI обновлён до v${r.version} — применится после завершения активного ответа`
+            : `Codex CLI обновлён до v${r.version}`,
+          'ok',
+        );
+      } else {
+        toast(r.version ? `Установлена актуальная версия Codex CLI (v${r.version})` : 'Codex CLI актуален', 'ok');
+      }
+    } catch (e) {
+      toast((e as Error).message, 'error');
+    } finally {
+      setUpdatingCodex(false);
+    }
+  }
   const others = sessions.filter((s) => !s.current).length;
   return <div className={'page' + (desktopMode().settings ? ' desktop-settings-page' : '')}>
     <header className="chat-header"><div className="chat-header-main"><button className="icon-btn only-mobile" onClick={onMenu} aria-label="Меню"><IconMenu /></button><h2 className="chat-title">Настройки</h2></div></header>
@@ -170,6 +206,7 @@ export function SettingsPage({ onMenu, onLogout, mobile = false }: { mobile?: bo
             {account && !account.loggedIn && account.installed && <button className="btn btn-primary settings-account-login" disabled={busy} onClick={() => setLogin({ provider })}>{provider === 'gemini' ? 'Войти через Google' : `Войти в ${name}`}</button>}
             {provider !== 'claude' && account && !account.installed && <ProviderInstallButton provider={provider} onInstalled={onInstalled} />}
             {provider === 'claude' && account?.installed && <button className="link-btn" disabled={busy} onClick={() => setLogin({ provider, manual: true })}>Войти по коду в своём браузере</button>}
+            {provider === 'codex' && account?.installed && account.canUpdate && <button className="link-btn" disabled={busy || updatingCodex} onClick={() => void updateCodexCli()}>{updatingCodex ? 'Проверяем обновление Codex CLI…' : 'Проверить обновление CLI'}</button>}
             {provider === 'gemini' && account?.installed && <GeminiCodeLogin onSuccess={refreshAccounts} />}
             {error && <div className="settings-account-error"><span>{error}</span><button className="link-btn" onClick={() => void refreshAccounts()}>Повторить</button></div>}
             {confirmOut === provider && <div className="settings-account-confirm"><span>Выйти из {name}?</span><button className="btn btn-small btn-danger" disabled={busy} onClick={() => void disconnect(provider)}>Выйти</button><button className="btn btn-small" onClick={() => setConfirmOut(null)}>Отмена</button></div>}

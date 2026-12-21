@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { AppServer } from './appserver.ts';
-import { CodexAccount, fastTierOf, modelInfoOf, modelContextWindows, type CodexAccountEvent } from './account.ts';
+import { CodexAccount, fastTierOf, formatCodexModelName, modelInfoOf, modelContextWindows, type CodexAccountEvent } from './account.ts';
 
 const FAKE = path.join(import.meta.dirname, 'fake-appserver.ts');
 
@@ -723,5 +723,24 @@ test('replacing app-server invalidates the cached models and publishes its new c
   const event = previous.events.findLast((e) => e.kind === 'codex');
   assert.equal(event?.kind, 'codex');
   assert.equal(event?.kind === 'codex' && event.models[0]?.value, 'gpt-6.3-astra');
+  assert.equal(event?.kind === 'codex' && event.models[0]?.displayName, 'GPT-6.3 Astra');
   assert.equal(next.count('model/list'), 1);
+});
+
+test('formatCodexModelName normalizes GPT-6/5 model versions and preserves non-GPT names', () => {
+  assert.equal(formatCodexModelName('gpt-6-astra', 'Astra'), 'GPT-6.0 Astra');
+  assert.equal(formatCodexModelName('gpt-6-astra', 'GPT-6-Astra'), 'GPT-6.0 Astra');
+  assert.equal(formatCodexModelName('gpt-6.1-sol', 'GPT-6.1-Sol'), 'GPT-6.1 Sol');
+  assert.equal(formatCodexModelName('gpt-6.2-sol', 'GPT-6.2-Sol'), 'GPT-6.2 Sol');
+  assert.equal(formatCodexModelName('gpt-6.2-astra', 'GPT-6.2-Astra'), 'GPT-6.2 Astra');
+  assert.equal(formatCodexModelName('gpt-6.3-astra', 'GPT-6.3-Astra'), 'GPT-6.3 Astra');
+  assert.equal(formatCodexModelName('gpt-6.3-astra-2026-12-01', 'Astra'), 'GPT-6.3 Astra');
+  assert.equal(formatCodexModelName('gpt-6.1-terra', 'GPT-6.1 Terra'), 'GPT-6.1 Terra');
+  assert.equal(formatCodexModelName('gpt-6-luna', 'GPT-6-Luna'), 'GPT-6.0 Luna');
+  assert.equal(formatCodexModelName('gpt-5.6-sol', 'GPT-5.6-Sol'), 'GPT-5.6 Sol');
+  assert.equal(formatCodexModelName('gpt-5.5', 'GPT-5.5'), 'GPT-5.5');
+  assert.equal(formatCodexModelName('gpt-5.3-codex', 'GPT-5.3-Codex'), 'GPT-5.3 Codex');
+  assert.equal(formatCodexModelName('gpt-5.1-codex-mini'), 'GPT-5.1 Codex Mini');
+  assert.equal(formatCodexModelName('astra-6.4', 'Astra'), 'Astra 6.4');
+  assert.equal(formatCodexModelName('custom-model', 'Custom Model'), 'Custom Model');
 });

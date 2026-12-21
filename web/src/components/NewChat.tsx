@@ -129,7 +129,7 @@ export function NewChat({ onMenu, team, fork }: {
   const macFiles = usesComputerFiles(computer);
   const activeCwd = repoId ? repo?.cwd || '' : macFiles ? defaultTarget(computer)?.cwd ?? '' : mac ? macCwd ?? boot?.codexMac?.cwd ?? '' : cwd;
   const resolvedServerCwd = repoId ? activeCwd : cwd.trim().replace(/^~(?=\/|$)/, boot?.home || '~');
-  const canFork = source && !source.teamChat && engine === sourceEngine && engine !== 'gemini' &&
+  const canFork = source && !source.teamChat && engine === sourceEngine &&
     !source.target && !source.computer && !computer && !mac && !separateBranch && source.cwd === cwd.trim();
   const native = canFork && !textOnly;
   const resolved = models.find((m) => m.value === model)?.resolvedModel || model;
@@ -396,9 +396,9 @@ export function NewChat({ onMenu, team, fork }: {
       return true;
     } catch (err) {
       const status = err instanceof ApiError ? err.status : 0;
-      // Codex 409/503: the server says what is wrong with it (not set up, not signed in, not answering).
-      const engineError = engine === 'codex' && err instanceof ApiError && err.data?.scope !== 'worktree' && (status === 409 || status === 503);
-      toast(engineError ? `Codex: ${(err as Error).message}` : (err as Error).message, 'error', 6000);
+      // Codex/Gemini 409/503: the server says what is wrong with it (not set up, not signed in, not answering).
+      const engineError = (engine === 'codex' || engine === 'gemini') && err instanceof ApiError && err.data?.scope !== 'worktree' && (status === 409 || status === 503);
+      toast(engineError ? `${ENGINE_NAMES[engine]}: ${(err as Error).message}` : (err as Error).message, 'error', 6000);
       return false;
     }
   }

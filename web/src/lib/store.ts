@@ -164,6 +164,10 @@ export function rememberCodexSettings(settings: SessionSettings) {
   if (state.bootstrap) set({ bootstrap: { ...state.bootstrap, codexLastUsed: { ...settings } } });
 }
 
+export function rememberGeminiSettings(settings: SessionSettings) {
+  if (state.bootstrap) set({ bootstrap: { ...state.bootstrap, geminiLastUsed: { ...settings } } });
+}
+
 /** Remember a successful creation immediately: navigating to /new need not wait for another bootstrap. */
 export function rememberNewChat(engine: Engine, cwd: string, settings: SessionSettings) {
   const boot = state.bootstrap;

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CodexAutoUpdater } from './auto-update.ts';
+import { CodexAutoUpdater, readCodexCliVersion, readManagedCodexVersion } from './auto-update.ts';
 
 function setup(t: TestContext, install: (dir: string) => Promise<void>, custom = false) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'codex-auto-update-'));
@@ -67,4 +67,19 @@ test('failed updates preserve the existing install and retry later', async (t) =
   assert.equal(fs.readFileSync(path.join(r.dir, 'codex/VERSION'), 'utf8'), '0.164.0');
   await r.updater.check();
   assert.equal(r.updates(), 1);
+});
+
+test('updateNow reports version transitions and surfaces install errors', async (t) => {
+  t.mock.method(console, 'error', () => {});
+  let fail = true;
+  const r = setup(t, async (dir) => {
+    if (fail) throw new Error('network error');
+    fs.writeFileSync(path.join(dir, 'codex/VERSION'), '0.179.0');
+  });
+  assert.equal(readManagedCodexVersion(path.join(r.dir, 'codex/bin/codex')), '0.164.0');
+  assert.equal(await readCodexCliVersion(path.join(r.dir, 'codex/bin/codex')), '0.164.0');
+  await assert.rejects(r.updater.updateNow(), /Не удалось обновить Codex CLI/);
+  fail = false;
+  assert.deepEqual(await r.updater.updateNow(), { previousVersion: '0.164.0', version: '0.179.0', updated: true });
+  assert.deepEqual(await r.updater.updateNow(), { previousVersion: '0.179.0', version: '0.179.0', updated: false });
 });

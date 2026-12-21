@@ -14,7 +14,8 @@ export interface ModelMenu { text: string; rows?: Button[][] }
 const engines = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini' };
 const levels: Record<string, string> = {
   none: 'Без усилия', minimal: 'Минимальное', low: 'Низкое', medium: 'Среднее',
-  high: 'Высокое', xhigh: 'Очень высокое', max: 'Максимальное', ultra: 'Максимальное',
+  high: 'Высокое', xhigh: 'Очень высокое', extra: 'Очень высокое',
+  max: 'Максимальное', ultra: 'Ультра', persistent: 'Непрерывное',
 };
 const expired = { text: 'Меню устарело. Откройте /model заново.' };
 const unavailable = { text: 'Сервер участника недоступен. Проверьте подключение и версию AI-web.' };

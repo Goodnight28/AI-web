@@ -100,7 +100,10 @@ export class CodexTitles {
     const chat = this.catalog.get(id);
     if (!chat) return false;
     if (chat.titleSource !== 'prompt' && chat.titleSource !== 'none') return true;
-    const luna = (await this.models()).find((m) => m.value === 'gpt-6-luna' && m.supportedEffortLevels.includes('high'));
+    const models = await this.models();
+    const luna =
+      models.find((m) => /^gpt-(?:[6-9]|\d{2,})(?:\.\d+)?-luna$/i.test(m.value) && m.supportedEffortLevels.includes('high')) ??
+      models.find((m) => m.value === 'gpt-6-luna' && m.supportedEffortLevels.includes('high'));
     if (!luna || this.closed || this.server() !== server) return false;
     const { thread } = await server.request<{ thread: { id: string } }>('thread/start', {
       model: luna.value, ephemeral: true, cwd: os.tmpdir(), approvalPolicy: 'never', sandbox: 'read-only',
