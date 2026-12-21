@@ -3,10 +3,16 @@
  * This is a dollar equivalent, independent of ChatGPT subscription billing.
  */
 const PRICES: Record<string, [input: number, output: number, cached: number, longContext?: boolean]> = {
+  'gpt-6.3-astra': [8, 40, 0.4, true],
+  'gpt-6.2-astra': [8, 40, 0.4, true],
+  'gpt-6.2-sol': [2, 10, 0.1, true],
   'gpt-6.1-sol': [2, 10, 0.1, true],
   'gpt-6.1-terra': [1, 5, 0.05, true],
+  'gpt-6.0-astra': [10, 50, 1, true],
   'gpt-6-astra': [10, 50, 1, true],
+  'gpt-6.0-sol': [2, 10, 0.2, true],
   'gpt-6-sol': [2, 10, 0.2, true],
+  'gpt-6.0-luna': [0.1, 0.5, 0.01, true],
   'gpt-6-luna': [0.1, 0.5, 0.01, true],
   'gpt-5.6-sol': [4, 20, 0.4, true],
   'gpt-5.6': [4, 20, 0.4, true],

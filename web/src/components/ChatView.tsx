@@ -4,7 +4,8 @@ import { Virtuoso, type VirtuosoHandle } from 'react-virtuoso';
 import { api, ApiError } from '../lib/api';
 import { encodeAttachments } from '../lib/attachments';
 import { socket } from '../lib/ws';
-import { patchSession, rememberCodexSettings, toLocalTime, toServerTime, useStore } from '../lib/store';
+import { patchSession, rememberCodexSettings, rememberGeminiSettings, toLocalTime, toServerTime, useStore } from '../lib/store';
+import { readDraft, writeDraft } from '../lib/drafts';
 import { navigate } from '../lib/router';
 import { handoff, toast } from '../lib/toast';
 import { copyWithToast } from '../lib/markdown';
@@ -14,13 +15,14 @@ import { EngineContext, effortLevelsFor } from '../lib/engine';
 import { chatEngine, ENGINE_NAMES, engineData, uuid as makeUuid } from '../lib/format';
 import { useFileLinks } from '../lib/files';
 import { usesComputerFiles } from '../lib/computers';
-import { composeQuotedMessage, MAX_QUOTES, mergeDraftQuote, useDraftQuotes, type DraftQuote } from '../lib/quotes';
+import { composeQuotedMessage, MAX_QUOTES, mergeDraftQuote, splitMessageQuotes, useDraftQuotes, type DraftQuote } from '../lib/quotes';
 import { useChatFilePreview } from '../lib/useFilePreview';
 import { useChatTerminal } from '../lib/useChatTerminal';
 import type {
   ChatFile,
   ClientItem,
   Engine,
+  InflightMessage,
   PermissionMode,
   RunnerState,
   SessionSettings,
@@ -618,13 +620,20 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
           });
           break;
         }
-        case 'runner':
+        case 'runner': {
           wsRunnerSeen = true;
           setRunner(msg.state);
           setStream((previous) => retainStream(previous, msg.state?.stream ?? null, dataRef.current.items));
-          // Idle means everything sent has been handled; drop what never matched a transcript entry.
-          if (!isBusy(msg.state)) setPending((prev) => (prev.some((p) => p.acked) ? prev.filter((p) => !p.acked) : prev));
+          const queuedIds = new Set((msg.state?.queued || []).map((q: InflightMessage) => q.uuid));
+          // Idle means everything sent has been handled; also drop steers moved back into QueuePanel.
+          setPending((prev) => {
+            if (!prev.length) return prev;
+            const dropAcked = !isBusy(msg.state);
+            const next = prev.filter((p) => !queuedIds.has(p.uuid) && !(dropAcked && p.acked));
+            return next.length === prev.length ? prev : next;
+          });
           break;
+        }
         case 'stream':
           setStream((prev) => applyStream(prev, msg.events));
           break;
@@ -770,14 +779,15 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
   }, [rows, firstIndex, stick, scroller, loadOlderNearTop]);
 
   // Sent but not in the transcript yet: ours, plus what the server still holds
-  // (so it survives switching chats and reloads).
+  // (so it survives switching chats and reloads). Messages moved to `queued` belong to QueuePanel.
   const shownPending = useMemo(() => {
+    const queuedIds = new Set((runner?.queued || []).map((q) => q.uuid));
     const own = new Set(pending.map((p) => p.uuid));
     const fromServer: PendingMsg[] = (runner?.inflight || [])
-      .filter((m) => !own.has(m.uuid))
+      .filter((m) => !own.has(m.uuid) && !queuedIds.has(m.uuid))
       .map((m) => ({ uuid: m.uuid, text: m.text, images: [], imageCount: m.images, files: m.files, at: m.at, acked: true }));
-    return fromServer.concat(pending).filter((p) => !isPersisted(p, data.items));
-  }, [pending, runner?.inflight, data.items]);
+    return fromServer.concat(pending).filter((p) => !queuedIds.has(p.uuid) && !isPersisted(p, data.items));
+  }, [pending, runner?.inflight, runner?.queued, data.items]);
 
   // What a (re)started process will actually use: explicit choice, else Claude Code's own defaults.
   const engine = chatEngine(session ?? runner);
@@ -841,10 +851,11 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     try {
       const r = await api.post<{ settings?: SessionSettings }>(`/api/sessions/${id}/settings`, patch);
       if (patch.model) toast('Модель выбрана для следующего сообщения', 'ok');
-      // Codex: the server drops an effort / fast mode the new model does not have — show what is in force
-      if (engine === 'codex' && r.settings) {
+      // Codex & Gemini: the server normalizes effort / fast mode for the chosen model — show & remember what is in force
+      if ((engine === 'codex' || engine === 'gemini') && r.settings) {
         setSettings(r.settings);
-        if (!mac) rememberCodexSettings(r.settings);
+        if (engine === 'codex' && !mac) rememberCodexSettings(r.settings);
+        if (engine === 'gemini') rememberGeminiSettings(r.settings);
       }
     } catch (err) {
       // the server refused (400: not valid for this engine/model): show what is really in force
@@ -998,6 +1009,41 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
     if (action === 'now') stick.current = true;
     try {
       await api.post(`/api/sessions/${id}/queue/${uuid}/${action}`);
+      if (action === 'cancel') setPending((prev) => prev.filter((p) => p.uuid !== uuid));
+    } catch (err) {
+      toast((err as Error).message, 'error', 6000);
+    }
+  }
+
+  async function editQueued(item: InflightMessage) {
+    try {
+      await api.post(`/api/sessions/${id}/queue/${item.uuid}/cancel`);
+      setPending((prev) => prev.filter((p) => p.uuid !== item.uuid));
+      const { entries, body: msgBody } = item.text ? splitMessageQuotes(item.text) : { entries: [], body: '' };
+      for (const entry of entries) addQuote(entry.quote, entry.comment);
+      const restText = entries.length ? msgBody : item.text;
+      if (restText) {
+        const cur = readDraft(draftKey);
+        writeDraft(draftKey, cur.trim() ? `${cur.trimEnd()}\n${restText}` : restText);
+      }
+      requestAnimationFrame(() => {
+        const el = composerInputRef.current;
+        if (el) {
+          el.focus();
+          const end = el.value.length;
+          el.setSelectionRange(end, end);
+        }
+      });
+    } catch (err) {
+      toast((err as Error).message, 'error', 6000);
+    }
+  }
+
+  async function clearQueue() {
+    const ids = new Set((runner?.queued || []).map((q) => q.uuid));
+    try {
+      await api.post(`/api/sessions/${id}/queue/clear`);
+      if (ids.size) setPending((prev) => prev.filter((p) => !ids.has(p.uuid)));
     } catch (err) {
       toast((err as Error).message, 'error', 6000);
     }
@@ -1274,6 +1320,7 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         onSend={(text, files, queue, quotesOverride) => send(text, files, queue, quotesOverride)}
         onStop={running ? interrupt : undefined}
         running={running}
+        hasQueue={Boolean(runner?.queued?.length)}
         goal={engine === 'codex' ? goal : undefined}
         quotes={quotes}
         onChangeQuoteComment={updateQuoteComment}
@@ -1346,7 +1393,9 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
               items={runner?.queued || []}
               running={running}
               onNow={(uuid) => queueAction(uuid, 'now')}
+              onEdit={editQueued}
               onCancel={(uuid) => queueAction(uuid, 'cancel')}
+              onClear={clearQueue}
             />
             {session?.live && (
               <div className="composer-notice">

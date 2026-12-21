@@ -371,3 +371,40 @@ test('update during startup lets the awaiting caller register its chat before re
     assert.equal(launches().length, 2);
   } finally { done(); }
 });
+
+test('reloadWhenUnused closes idle canReload runners immediately while keeping busy ones until idle', async () => {
+  const { host, launches, done } = setup([[], []]);
+  try {
+    const first = await host.ensure();
+    let idleClosed = false;
+    let busyIdle = false;
+    const idleRunner = {
+      onServerRequest: async () => ({}),
+      canReload: () => true,
+      close() {
+        idleClosed = true;
+        host.unregisterRunner('idle-chat', idleRunner);
+      },
+    };
+    const busyRunner = {
+      onServerRequest: async () => ({}),
+      canReload: () => busyIdle,
+      close() {
+        host.unregisterRunner('busy-chat', busyRunner);
+      },
+    };
+    host.registerRunner('idle-chat', idleRunner);
+    host.registerRunner('busy-chat', busyRunner);
+
+    host.reloadWhenUnused();
+    assert.equal(idleClosed, true);
+    assert.equal(host.hasPendingReload(), true);
+    assert.equal(await host.ensure(), first);
+    assert.equal(launches().length, 1);
+
+    busyIdle = true;
+    host.reloadWhenUnused();
+    await waitFor(() => !host.hasPendingReload() && launches().length === 2, 'reloaded after busy runner became idle');
+    assert.notEqual(await host.ensure(), first);
+  } finally { done(); }
+});

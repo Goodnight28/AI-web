@@ -954,9 +954,21 @@ test('personal sidebar groups all team chats under one collapsible team section 
 });
 
 test('Codex picker follows the server catalog, including new and unknown model IDs', async () => {
-  const { engineData } = await moduleOf('format');
+  const { codexModelLabel, EFFORT_LABELS, engineData, modelLabel } = await moduleOf('format');
   const models = [{ value: 'gpt-6.3-astra' }, { value: 'gpt-6.2-sol' }, { value: 'future-model' }];
   const boot = { codex: { models, modes: ['default'] } };
   assert.equal(engineData(boot, 'codex').models, models);
   assert.deepEqual(engineData(undefined, 'codex').models, []);
+
+  assert.equal(codexModelLabel('gpt-6-astra', 'Astra'), 'GPT-6.0 Astra');
+  assert.equal(codexModelLabel('gpt-6.1-sol', 'Sol 6.1'), 'GPT-6.1 Sol');
+  assert.equal(codexModelLabel('gpt-6.2-sol', 'GPT-6.2-Sol'), 'GPT-6.2 Sol');
+  assert.equal(codexModelLabel('gpt-6.3-astra', 'GPT-6.3-Astra'), 'GPT-6.3 Astra');
+  assert.equal(modelLabel('gpt-6-astra'), 'GPT-6.0 Astra');
+  assert.equal(modelLabel('gpt-6.3-astra-2026-12-01'), 'GPT-6.3 Astra');
+  assert.equal(modelLabel('claude-opus-4-7'), 'Opus 4.7');
+
+  assert.equal(EFFORT_LABELS.max, 'Максимальное');
+  assert.equal(EFFORT_LABELS.ultra, 'Ультра');
+  assert.equal(EFFORT_LABELS.persistent, 'Непрерывное');
 });

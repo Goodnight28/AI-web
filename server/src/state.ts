@@ -1,5 +1,5 @@
 import { STATE_FILE, readJson, writeJsonSync } from './config.ts';
-import type { Engine } from './engine.ts';
+import type { Engine, UserContent } from './engine.ts';
 import type { ComputerInfo, ComputerBinding } from './computer/protocol.ts';
 
 /** Valid values depend on the model and engine; routes check them against the model's list. */
@@ -151,6 +151,8 @@ export interface AppState {
   updates?: UpdatesState;
   /** default behavior for messages sent while an agent is working: steer immediately or enqueue */
   busySendMode?: BusySendMode;
+  /** paused/waiting message queues persisted across graceful server restarts */
+  savedQueues?: Record<string, Array<{ uuid: string; content: UserContent; at: number }>>;
 }
 
 const EMPTY: AppState = {

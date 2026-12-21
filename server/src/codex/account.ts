@@ -55,6 +55,10 @@ export interface CodexAccountStatus {
   loggedIn: boolean;
   plan?: string;
   login?: CodexLoginState;
+  version?: string;
+  activeVersion?: string;
+  reloadPending?: boolean;
+  canUpdate?: boolean;
 }
 
 export type CodexAccountEvent =
@@ -130,12 +134,42 @@ export function fastTierOf(m: Pick<Model, 'serviceTiers' | 'additionalSpeedTiers
   return tier?.id ?? null;
 }
 
+/**
+ * Приводит имя модели Codex к единому виду с явной версией (`gpt-6-astra` / `"Astra"` → `"GPT-6.0 Astra"`,
+ * `gpt-6.1-sol` → `"GPT-6.1 Sol"`, `gpt-6.3-astra` → `"GPT-6.3 Astra"`, `gpt-5.5` → `"GPT-5.5"`).
+ * Нестандартные id сохраняют `displayName` (добавляя версию из slug, если в `displayName` её нет).
+ */
+export function formatCodexModelName(slug: string, displayName?: string): string {
+  const clean = slug.trim().replace(/-\d{4}-\d{2}-\d{2}$/, '');
+  const gpt = /^gpt-(\d+)(?:\.(\d+))?(?:-([a-z][a-z0-9-]*))?$/i.exec(clean);
+  if (gpt) {
+    const [, major, minor, tail] = gpt;
+    const ver = minor !== undefined ? `${major}.${minor}` : tail && Number(major) >= 6 ? `${major}.0` : major;
+    if (!tail) return `GPT-${ver}`;
+    const words = tail
+      .split('-')
+      .filter(Boolean)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+      .join(' ');
+    return `GPT-${ver} ${words}`;
+  }
+  const name = displayName?.trim();
+  if (name) {
+    if (!/\d/.test(name)) {
+      const ver = /(?:^|[-_])v?(\d+(?:\.\d+)?)(?:$|[-_])/i.exec(clean)?.[1];
+      if (ver) return `${name} ${ver}`;
+    }
+    return name;
+  }
+  return slug;
+}
+
 export function modelInfoOf(m: Model, defaultContextWindow?: number): CodexModelInfo {
   const fast = fastTierOf(m);
   const levels = (m.supportedReasoningEfforts ?? []).map((e) => e.reasoningEffort);
   const info: CodexModelInfo = {
     value: m.model,
-    displayName: m.displayName || m.model,
+    displayName: formatCodexModelName(m.model, m.displayName),
     description: m.description ?? '',
     supportsEffort: levels.length > 0,
     supportedEffortLevels: levels,

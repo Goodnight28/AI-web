@@ -194,6 +194,17 @@ test('shutdown discards a pending generated title', async (t) => {
   assert.equal(s.sent('thread/unsubscribe').length, 1);
 });
 
+test('versioned gpt-6.x-luna is preferred for chat naming when available', async (t) => {
+  const s = await setup(t, {
+    models: [
+      { value: 'gpt-6.2-luna', supportedEffortLevels: ['low', 'medium', 'high'] },
+      { value: 'gpt-6-luna', supportedEffortLevels: ['low', 'medium', 'high'] },
+    ],
+  });
+  await s.titles.maybeName('chat', 'Проверка новой версии Luna');
+  assert.equal(s.sent('thread/start')[0].params.model, 'gpt-6.2-luna');
+});
+
 async function waitFor(check: () => boolean) {
   const until = Date.now() + 2000;
   while (!check()) {

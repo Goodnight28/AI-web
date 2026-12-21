@@ -327,3 +327,212 @@ readline.createInterface({ input: process.stdin }).on('line', (line) => {
   );
   assert.equal(events.filter((e) => e.event === 'cancel').length, 3);
 });
+
+test('Gemini normalizeGeminiTool maps update_steps, MultiEdit, invoke_subagent, ask_question and call_mcp_tool', async () => {
+  const { normalizeGeminiTool } = await import('./gemini/tools.ts');
+
+  assert.deepEqual(
+    normalizeGeminiTool({
+      toolCallId: 't-steps',
+      name: 'update_steps',
+      kind: 'other',
+      rawInput: {
+        steps: [
+          { title: 'Check git', status: 'done' },
+          { title: 'Fix queue', status: 'in_progress' },
+          { title: 'Run tests', status: 'pending' },
+        ],
+      },
+    }),
+    {
+      name: 'TodoWrite',
+      input: {
+        todos: [
+          { content: 'Check git', status: 'completed' },
+          { content: 'Fix queue', status: 'in_progress' },
+          { content: 'Run tests', status: 'pending' },
+        ],
+      },
+    },
+  );
+
+  assert.deepEqual(
+    normalizeGeminiTool({
+      toolCallId: 't-multi',
+      name: 'edit_file',
+      kind: 'other',
+      rawInput: {
+        Path: '/tmp/app.ts',
+        Edits: [
+          { Target: 'a', Replacement: 'b' },
+          { Target: 'c', Replacement: 'd' },
+        ],
+      },
+    }),
+    {
+      name: 'MultiEdit',
+      input: {
+        file_path: '/tmp/app.ts',
+        edits: [
+          { old_string: 'a', new_string: 'b' },
+          { old_string: 'c', new_string: 'd' },
+        ],
+      },
+    },
+  );
+
+  assert.deepEqual(
+    normalizeGeminiTool({
+      toolCallId: 't-agent',
+      name: 'invoke_subagent',
+      kind: 'other',
+      rawInput: { Role: 'Queue Auditor', TypeName: 'research', Prompt: 'Audit runner.ts' },
+    }),
+    {
+      name: 'Agent',
+      input: { subagent_type: 'Queue Auditor', description: 'Queue Auditor', prompt: 'Audit runner.ts' },
+    },
+  );
+
+  assert.deepEqual(
+    normalizeGeminiTool({
+      toolCallId: 't-ask',
+      name: 'ask_question',
+      kind: 'other',
+      rawInput: { questions: [{ question: 'Mode?', options: ['Turbo', 'Auto'], is_multi_select: true }] },
+    }),
+    {
+      name: 'AskUserQuestion',
+      input: {
+        questions: [
+          {
+            question: 'Mode?',
+            multiSelect: true,
+            options: [
+              { label: 'Turbo', description: '' },
+              { label: 'Auto', description: '' },
+            ],
+          },
+        ],
+      },
+    },
+  );
+
+  assert.deepEqual(
+    normalizeGeminiTool({
+      toolCallId: 't-mcp',
+      name: 'call_mcp_tool',
+      kind: 'other',
+      rawInput: { ServerName: 'computer', ToolName: 'read_file', Arguments: { path: 'README.md' } },
+    }),
+    { name: 'mcp__computer__read_file', input: { path: 'README.md' } },
+  );
+});
+
+test('Gemini force-aborts hung turns on interrupt, holds paused queue in order, and supports bypassPermissions (Turbo)', async (t) => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'ai-web-gemini-hung-'));
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  process.env.CLAUDE_WEB_CONFIG_DIR = cwd;
+  process.env.CLAUDE_WEB_DATA_DIR = cwd;
+  const { DEFAULT_CONFIG } = await import('./config.ts');
+  const { GeminiRunner } = await import('./gemini/runner.ts');
+  const { geminiHistory } = await import('./gemini/history.ts');
+
+  const logFile = path.join(cwd, 'hung.jsonl');
+  const fake = path.join(cwd, 'agy');
+  // Fake ACP server that ignores session/cancel on 'hung:*' prompts, logs CLI args, and sends a permission request on 'perm:*'.
+  fs.writeFileSync(fake, `#!${process.execPath}
+const fs = require('node:fs');
+const readline = require('node:readline');
+const log = (entry) => fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(entry) + '\\n');
+log({ event: 'spawn', args: process.argv.slice(2) });
+const send = (value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\\n');
+const result = (id, body) => send({ id, result: body });
+let pendingPromptId = null;
+readline.createInterface({ input: process.stdin }).on('line', (line) => {
+  const msg = JSON.parse(line);
+  const { id, method, params } = msg;
+  if (method === 'initialize') result(id, { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { resume: {}, fork: {} } } });
+  if (method === 'session/new') result(id, { sessionId: 'acp-hung', configOptions: [] });
+  if (method === 'session/resume') result(id, { configOptions: [] });
+  if (method === 'session/set_mode') result(id, {});
+  if (method === 'session/prompt') {
+    const text = params.prompt.map((b) => b.text || '').join('');
+    log({ event: 'prompt', text });
+    if (text.startsWith('hung:')) {
+      send({ method: 'session/update', params: { sessionId: 'acp-hung', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Stuck...' } } } });
+      return; // deliberately never resolves, even on session/cancel!
+    }
+    if (text.startsWith('perm:')) {
+      pendingPromptId = id;
+      send({ id: 'perm-1', method: 'session/request_permission', params: {
+        sessionId: 'acp-hung', toolCall: { toolCallId: 't1', title: 'Run command' },
+        options: [{ optionId: 'always', name: 'Always', kind: 'allow_always' }, { optionId: 'no', name: 'No', kind: 'reject_once' }],
+      } });
+      return;
+    }
+    send({ method: 'session/update', params: { sessionId: 'acp-hung', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'OK:' + text } } } });
+    result(id, { stopReason: 'end_turn' });
+  }
+  if (id === 'perm-1') {
+    const opt = msg.result?.outcome?.optionId;
+    send({ method: 'session/update', params: { sessionId: 'acp-hung', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Perm:' + opt } } } });
+    result(pendingPromptId, { stopReason: 'end_turn' });
+  }
+});
+`, { mode: 0o700 });
+
+  const id = randomUUID();
+  geminiHistory.create(id, cwd);
+  const turnEnds: Array<{ text: string; interrupted?: boolean; isError?: boolean }> = [];
+  const waiters: Array<() => void> = [];
+  const notify = () => { for (const fn of waiters.splice(0)) fn(); };
+  const waitFor = (cond: () => boolean, label: string) => new Promise<void>((resolve, reject) => {
+    if (cond()) return resolve();
+    const timer = setTimeout(() => reject(new Error(`Timed out: ${label}`)), 4000);
+    const check = () => { if (cond()) { clearTimeout(timer); resolve(); } else waiters.push(check); };
+    waiters.push(check);
+  });
+
+  const runner = new GeminiRunner({
+    sessionId: id,
+    cwd,
+    settings: { permissionMode: 'bypassPermissions' },
+    config: { ...DEFAULT_CONFIG, geminiPath: fake },
+    onExit() {},
+    emit(_id, event: any) {
+      if (event.type === 'turn_end') turnEnds.push({ text: event.text, interrupted: event.result?.interrupted, isError: event.result?.isError });
+      notify();
+    },
+  });
+  runner.cancelGraceMs = 80;
+  t.after(() => runner.close());
+
+  // 1. Hung turn is forcefully aborted after grace timeout, leaving paused queue intact.
+  runner.send('hung:1');
+  await waitFor(() => runner.state.stream?.blocks.some((b) => b.text.includes('Stuck...')) ?? false, 'hung streaming');
+  runner.enqueue('q1', '00000000-0000-4000-8000-000000000011');
+  await runner.interrupt();
+  await waitFor(() => runner.state.status === 'idle' && turnEnds.length === 1, 'force abort finished');
+  assert.equal(turnEnds[0].interrupted, true);
+  assert.equal(turnEnds[0].isError, false);
+  assert.deepEqual(runner.state.queued.map((m) => m.text), ['q1']);
+
+  // 2. Enqueueing while paused appends behind q1 instead of jumping ahead!
+  runner.enqueue('q2', '00000000-0000-4000-8000-000000000012');
+  assert.deepEqual(runner.state.queued.map((m) => m.text), ['q1', 'q2']);
+  assert.equal(runner.state.status, 'idle');
+
+  // 3. Promoting q1 resumes the session cleanly in a fresh worker and drains q1 -> q2 in order,
+  // while bypassPermissions auto-approves permission requests without pausing!
+  runner.cancelQueued('00000000-0000-4000-8000-000000000012');
+  runner.enqueue('perm:auto', '00000000-0000-4000-8000-000000000013');
+  assert.equal(runner.sendQueued('00000000-0000-4000-8000-000000000011'), true);
+  await waitFor(() => turnEnds.length === 3 && runner.state.status === 'idle', 'q1 and perm:auto drained');
+  assert.equal(turnEnds[1].text, 'OK:q1');
+  assert.equal(turnEnds[2].text, 'Perm:always');
+
+  const spawns = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((e) => e.event === 'spawn');
+  assert.ok(spawns.length >= 2, 'restarted ACP worker after hung turn');
+  assert.ok(spawns.every((s) => s.args.includes('--dangerously-skip-permissions')), 'Turbo flag passed to agy acp');
+});

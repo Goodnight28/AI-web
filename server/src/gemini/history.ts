@@ -28,6 +28,29 @@ export const geminiHistory = {
     state.data.engines[id] = 'gemini';
     state.save();
   },
+  fork(sourceId: string, newId: string, cwd: string) {
+    const src = find(sourceId);
+    if (!src) throw new Error('Чат Gemini не найден');
+    fs.mkdirSync(DIRECTORY, { recursive: true, mode: 0o700 });
+    const srcFile = filename(sourceId);
+    if (fs.existsSync(srcFile)) fs.copyFileSync(srcFile, filename(newId), fs.constants.COPYFILE_EXCL);
+    else fs.writeFileSync(filename(newId), '', { flag: 'wx', mode: 0o600 });
+    fs.chmodSync(filename(newId), 0o600);
+    const now = Date.now();
+    (state.data.geminiChats ??= {})[newId] = {
+      cwd,
+      createdAt: now,
+      updatedAt: now,
+      prompts: src.prompts,
+      ...(src.title ? { title: src.title, titleSource: src.titleSource } : {}),
+      ...(src.firstPrompt ? { firstPrompt: src.firstPrompt } : {}),
+      ...(src.lastPrompt ? { lastPrompt: src.lastPrompt } : {}),
+      ...(src.lastEntry ? { lastEntry: src.lastEntry } : {}),
+      ...(src.context ? { context: { ...src.context } } : {}),
+    };
+    state.data.engines[newId] = 'gemini';
+    state.save();
+  },
   discard(id: string) {
     if (state.data.geminiChats) delete state.data.geminiChats[id];
     delete state.data.engines[id];

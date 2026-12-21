@@ -57,11 +57,113 @@ function fallbackInput(tool: GeminiTool): Record<string, unknown> {
   return {};
 }
 
+function normalizeSpecialTool(tool: GeminiTool, raw: Record<string, unknown> | undefined): { name: string; input: Record<string, unknown> } | undefined {
+  const toolName = (tool.name || '').trim();
+  if (toolName.startsWith('mcp__')) {
+    return { name: toolName, input: fallbackInput(tool) };
+  }
+
+  // call_mcp_tool({ ServerName, ToolName, Arguments }) → mcp__<server>__<tool>
+  if (toolName === 'call_mcp_tool' || (raw && typeof raw.ServerName === 'string' && typeof raw.ToolName === 'string')) {
+    const server = firstString(raw, ['ServerName', 'serverName', 'server']);
+    const target = firstString(raw, ['ToolName', 'toolName', 'tool']);
+    if (server && target) {
+      const args = asRecord(raw?.Arguments ?? raw?.arguments) ?? {};
+      return { name: `mcp__${server}__${target}`, input: args };
+    }
+  }
+
+  // update_steps({ steps: [{ title, status }] }) → TodoWrite
+  if (toolName === 'update_steps' || Array.isArray(raw?.steps)) {
+    const steps = Array.isArray(raw?.steps) ? raw.steps : [];
+    const todos = steps
+      .map((item) => asRecord(item))
+      .filter((item): item is Record<string, unknown> => Boolean(item))
+      .map((item) => {
+        const st = String(item.status ?? 'pending');
+        const status = st === 'done' || st === 'completed' || st === 'skipped' ? 'completed' : st === 'in_progress' ? 'in_progress' : 'pending';
+        return { content: String(item.title ?? item.content ?? ''), status };
+      });
+    if (todos.length || toolName === 'update_steps') {
+      return { name: 'TodoWrite', input: { todos } };
+    }
+  }
+
+  // ask_question({ questions: [{ question, options, is_multi_select }] }) → AskUserQuestion
+  if (toolName === 'ask_question' || toolName === 'AskUserQuestion' || Array.isArray(raw?.questions)) {
+    const list = Array.isArray(raw?.questions) ? raw.questions : [];
+    const questions = list
+      .map((item) => asRecord(item))
+      .filter((item): item is Record<string, unknown> => Boolean(item))
+      .map((item) => ({
+        ...(typeof item.header === 'string' ? { header: item.header } : {}),
+        question: String(item.question ?? ''),
+        multiSelect: Boolean(item.multiSelect ?? item.is_multi_select),
+        options: Array.isArray(item.options)
+          ? item.options.map((opt) => {
+              const rec = asRecord(opt);
+              return typeof opt === 'string'
+                ? { label: opt, description: '' }
+                : { label: String(rec?.label ?? ''), description: String(rec?.description ?? '') };
+            })
+          : [],
+      }));
+    return { name: 'AskUserQuestion', input: { questions } };
+  }
+
+  // invoke_subagent({ Role, TypeName, Prompt }) → Agent
+  if (toolName === 'invoke_subagent' || (raw && typeof raw.Prompt === 'string' && (typeof raw.Role === 'string' || typeof raw.TypeName === 'string'))) {
+    const role = firstString(raw, ['Role', 'role']);
+    const typeName = firstString(raw, ['TypeName', 'typeName', 'subagent_type']);
+    const prompt = firstString(raw, ['Prompt', 'prompt']) ?? '';
+    return {
+      name: 'Agent',
+      input: {
+        ...(typeName || role ? { subagent_type: role || typeName } : {}),
+        description: role || typeName || tool.title || 'Сабагент',
+        prompt,
+      },
+    };
+  }
+
+  // edit_file with Edits: [{ Target, Replacement }] → MultiEdit
+  const filePath = firstString(raw, ['file_path', 'path', 'Path', 'AbsolutePath', 'TargetFile']) ?? tool.locations?.[0]?.path;
+  if (filePath && Array.isArray(raw?.Edits) && raw.Edits.length > 0) {
+    const edits = raw.Edits
+      .map((e) => asRecord(e))
+      .filter((e): e is Record<string, unknown> => Boolean(e))
+      .map((e) => ({
+        old_string: typeof e.old_string === 'string' ? e.old_string : typeof e.Target === 'string' ? e.Target : '',
+        new_string: typeof e.new_string === 'string' ? e.new_string : typeof e.Replacement === 'string' ? e.Replacement : '',
+      }));
+    if (edits.length) return { name: 'MultiEdit', input: { file_path: filePath, edits } };
+  }
+
+  return undefined;
+}
+
 /** Map an ACP tool call to the standard ToolCard / ActivityGroup tool name and structured input. */
 export function normalizeGeminiTool(tool: GeminiTool): { name: string; input: Record<string, unknown> } {
   const raw = asRecord(tool.rawInput);
+  const special = normalizeSpecialTool(tool, raw);
+  if (special) return special;
+
   const loc = tool.locations?.[0];
-  switch (tool.kind) {
+  const toolName = (tool.name || '').trim();
+  const effectiveKind: ToolKind | undefined =
+    tool.kind && tool.kind !== 'other'
+      ? tool.kind
+      : toolName === 'run_command'
+        ? 'execute'
+        : toolName === 'read_file'
+          ? 'read'
+          : toolName === 'edit_file' || toolName === 'write_file'
+            ? 'edit'
+            : toolName === 'search_web'
+              ? 'fetch'
+              : tool.kind;
+
+  switch (effectiveKind) {
     case 'execute': {
       const command =
         firstString(raw, ['command', 'CommandLine', 'cmd', 'script'])
@@ -90,7 +192,17 @@ export function normalizeGeminiTool(tool: GeminiTool): { name: string; input: Re
       return { name: tool.title || tool.name || 'Read', input: fallbackInput(tool) };
     }
     case 'edit': {
-      const diff = tool.content?.find((item): item is Extract<ToolCallContent, { type: 'diff' }> => item.type === 'diff');
+      const diffs = tool.content?.filter((item): item is Extract<ToolCallContent, { type: 'diff' }> => item.type === 'diff') ?? [];
+      if (diffs.length > 1 && diffs.every((d) => d.path === diffs[0].path && d.oldText != null)) {
+        return {
+          name: 'MultiEdit',
+          input: {
+            file_path: diffs[0].path,
+            edits: diffs.map((d) => ({ old_string: d.oldText ?? '', new_string: d.newText })),
+          },
+        };
+      }
+      const diff = diffs[0];
       if (diff) {
         if (diff.oldText == null) return { name: 'Write', input: { file_path: diff.path, content: diff.newText } };
         return { name: 'Edit', input: { file_path: diff.path, old_string: diff.oldText, new_string: diff.newText } };

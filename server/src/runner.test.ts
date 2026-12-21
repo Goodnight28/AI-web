@@ -142,6 +142,39 @@ test('stop holds the queue; sending something else releases it', async () => {
   assert.deepEqual(texts(), ['something else', 'later']);
 });
 
+test('enqueueing on a paused queue appends in order without jumping ahead; clearQueue and restoreQueue work', async () => {
+  const { r, texts, drain, setStatus } = bare('running');
+  r.enqueue('first', '00000000-0000-4000-8000-000000000001');
+  r.enqueue('second', '00000000-0000-4000-8000-000000000002');
+  await r.interrupt();
+  setStatus('idle');
+  drain();
+  assert.deepEqual(texts(), []);
+
+  // Explicitly enqueueing while paused must append behind 'first' and 'second', keeping the pause.
+  r.enqueue('third', '00000000-0000-4000-8000-000000000003');
+  assert.deepEqual(texts(), []);
+  assert.deepEqual(r.state.queued.map((m) => m.text), ['first', 'second', 'third']);
+
+  const snapshot = r.queuedEntries();
+  assert.equal(snapshot.length, 3);
+  assert.equal(r.clearQueue(), true);
+  assert.equal(r.hasQueue, false);
+  assert.equal(r.clearQueue(), false);
+
+  r.restoreQueue(snapshot);
+  assert.deepEqual(r.state.queued.map((m) => m.text), ['first', 'second', 'third']);
+  drain();
+  assert.deepEqual(texts(), [], 'restored queue starts paused');
+
+  assert.equal(r.sendQueued('00000000-0000-4000-8000-000000000001'), true);
+  setStatus('idle');
+  drain();
+  setStatus('idle');
+  drain();
+  assert.deepEqual(texts(), ['first', 'second', 'third']);
+});
+
 test('a queued message can be sent at once or dropped', () => {
   const { r, texts, drain, setStatus } = bare('running');
   r.enqueue('a', '00000000-0000-4000-8000-000000000001');

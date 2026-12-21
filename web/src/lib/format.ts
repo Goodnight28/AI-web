@@ -83,10 +83,38 @@ export function baseName(p: string | null | undefined): string {
   return parts[parts.length - 1] || '/';
 }
 
+export function codexModelLabel(slug: string | undefined, displayName?: string): string {
+  if (!slug) return displayName?.trim() || '';
+  const clean = slug.trim().replace(/-\d{4}-\d{2}-\d{2}$/, '');
+  const gpt = /^gpt-(\d+)(?:\.(\d+))?(?:-([a-z][a-z0-9-]*))?$/i.exec(clean);
+  if (gpt) {
+    const [, major, minor, tail] = gpt;
+    const ver = minor !== undefined ? `${major}.${minor}` : tail && Number(major) >= 6 ? `${major}.0` : major;
+    if (!tail) return `GPT-${ver}`;
+    const words = tail
+      .split('-')
+      .filter(Boolean)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1).toLowerCase())
+      .join(' ');
+    return `GPT-${ver} ${words}`;
+  }
+  const name = displayName?.trim();
+  if (name) {
+    if (!/\d/.test(name)) {
+      const ver = /(?:^|[-_])v?(\d+(?:\.\d+)?)(?:$|[-_])/i.exec(clean)?.[1];
+      if (ver) return `${name} ${ver}`;
+    }
+    return name;
+  }
+  return slug;
+}
+
 export function modelLabel(model: string | undefined): string {
   if (!model) return '';
   const m = /claude-(opus|sonnet|haiku|fable)-(\d+)-(\d+)/.exec(model);
   if (m) return `${m[1][0].toUpperCase()}${m[1].slice(1)} ${m[2]}.${m[3]}`;
+  const clean = model.trim().replace(/-\d{4}-\d{2}-\d{2}$/, '');
+  if (/^gpt-\d+/i.test(clean)) return codexModelLabel(model);
   return model.replace(/^claude-/, '');
 }
 
@@ -129,12 +157,14 @@ export function uuid(): string {
 export const EFFORT_LABELS: Record<string, string> = {
   none: 'Без усилия',
   minimal: 'Минимальное',
-  ultra: 'Максимальное',
   low: 'Низкое',
   medium: 'Среднее',
   high: 'Высокое',
   xhigh: 'Очень высокое',
+  extra: 'Очень высокое',
   max: 'Максимальное',
+  ultra: 'Ультра',
+  persistent: 'Непрерывное',
 };
 
 export const MODE_LABELS: Record<string, { label: string; hint: string }> = {

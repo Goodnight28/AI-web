@@ -402,9 +402,9 @@ export class Runner implements ChatRunner {
     this.emitState();
   }
 
-  /** Waits for the turn to end and then goes as a turn of its own; an idle chat just sends. */
+  /** Waits for the turn to end and then goes as a turn of its own; an idle chat without a paused queue just sends. */
   enqueue(content: UserContent, uuid: string = randomUUID()) {
-    if (!this.busy) return this.send(content, uuid);
+    if (!this.busy && !(this.queueHeld && this.waiting.length > 0)) return this.send(content, uuid);
     this.lastActivity = Date.now();
     this.waiting.push({ content, msg: this.describe(content, uuid) });
     this.syncQueue();
@@ -424,8 +424,31 @@ export class Runner implements ChatRunner {
     const k = this.waiting.findIndex((w) => w.msg.uuid === uuid);
     if (k < 0) return false;
     this.waiting.splice(k, 1);
+    if (!this.waiting.length) this.queueHeld = false;
     this.syncQueue();
     return true;
+  }
+
+  clearQueue(): boolean {
+    if (!this.waiting.length) return false;
+    this.waiting.length = 0;
+    this.queueHeld = false;
+    this.syncQueue();
+    return true;
+  }
+
+  restoreQueue(items: Array<{ content: UserContent; uuid: string; at?: number }>) {
+    if (!items.length) return;
+    this.queueHeld = true;
+    for (const item of items) {
+      if (this.waiting.some((w) => w.msg.uuid === item.uuid)) continue;
+      this.waiting.push({ content: item.content, msg: this.describe(item.content, item.uuid, item.at) });
+    }
+    this.syncQueue();
+  }
+
+  queuedEntries() {
+    return this.waiting.map((w) => ({ content: w.content, uuid: w.msg.uuid, at: w.msg.at }));
   }
 
   /** A chat with waiting messages must outlive its idle timeout: closing would lose them. */
