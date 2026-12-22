@@ -11,7 +11,7 @@ import { handoff, toast } from '../lib/toast';
 import { copyWithToast } from '../lib/markdown';
 import { displayItems, isPersisted, parsePartialToolInput, persistedBlockIndices, retainStream, visibleRunnerError } from '../lib/chatDisplay';
 import { buildRows, firstRowIndex, type ChatRow } from '../lib/chatRows';
-import { EngineContext, effortLevelsFor } from '../lib/engine';
+import { EngineContext, effortLevelsFor, findModel } from '../lib/engine';
 import { chatEngine, ENGINE_NAMES, engineData, uuid as makeUuid } from '../lib/format';
 import { useFileLinks } from '../lib/files';
 import { usesComputerFiles } from '../lib/computers';
@@ -908,14 +908,17 @@ export function ChatView({ id, onMenu }: { id: string; onMenu: () => void }) {
         handoff.newChatCwd = arg || session?.cwd || undefined;
         navigate('/new');
         return true;
-      case 'model':
+      case 'model': {
         if (!arg) {
           toast('Укажите модель: /model opus — или выберите в шапке');
           return false;
         }
-        await updateSettings({ model: arg });
+        const info = findModel(models, arg);
+        const disableFast = engine === 'claude' && effective.fast && info && !info.supportsFastMode;
+        await updateSettings(disableFast ? { model: arg, fast: false } : { model: arg });
         toast(`Модель: ${arg}`, 'ok');
         return true;
+      }
       case 'effort': {
         const levels = effortLevelsFor(engine, models, effective.model, effective.resolved, boot?.efforts);
         if (!levels.includes(arg)) {

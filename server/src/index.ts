@@ -17,6 +17,7 @@ import { LoginBrowser } from './login-browser.ts';
 import { createBrowserRuntime, browserAvailability, LOGIN_BROWSER_DIR } from './login-browser-runtime.ts';
 import { ClaudeLogin, codexLoginAdapter } from './login-providers.ts';
 import { claudeExecutable } from './claude-cli.ts';
+import { claudeModels } from './claude-models.ts';
 import { registerLoginBrowserRoutes } from './login-browser-routes.ts';
 import { WorkBrowser, registerWorkBrowserRoutes } from './work-browser.ts';
 import { geminiAccount } from './gemini/account.ts';
@@ -721,19 +722,6 @@ setInterval(() => void pushTerminals(), 3000).unref();
 
 let modelsCache: { at: number; models: any[] } | null = null;
 
-/** Haiku 5.5 is missing from the CLI's list while the `haiku` alias still points at 4.5, so it is added by its full id. */
-const HAIKU_5_5 = {
-  value: 'claude-haiku-5-5',
-  resolvedModel: 'claude-haiku-5-5',
-  displayName: 'Haiku 5.5',
-  description: 'Haiku 5.5 · Fastest for quick answers',
-  supportsEffort: true,
-  supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
-  supportsAdaptiveThinking: true,
-  supportsAutoMode: true,
-  supportsThinkingOff: false,
-};
-const withHaiku55 = (models: any[]) => (models.some((m) => m.resolvedModel === HAIKU_5_5.value || m.value === HAIKU_5_5.value) ? models : [...models, HAIKU_5_5]);
 const commandsCache = new Map<string, { at: number; commands: any[] }>();
 
 /** Навыки Codex: через раннер в этой папке, иначе напрямую через app-server (запускается при необходимости). */
@@ -765,7 +753,7 @@ async function getCommands(cwd: string) {
   if (hit && Date.now() - hit.at < 10 * 60_000) return hit.commands;
   const { commands, models } = await probe(config, cwd);
   commandsCache.set(cwd, { at: Date.now(), commands });
-  if (models.length) modelsCache = { at: Date.now(), models: withHaiku55(models) };
+  if (models.length) modelsCache = { at: Date.now(), models: claudeModels(models) };
   return commands;
 }
 
@@ -784,7 +772,7 @@ async function getModels() {
     models = p.models;
   }
   if (!models.length) return models;
-  modelsCache = { at: Date.now(), models: withHaiku55(models) };
+  modelsCache = { at: Date.now(), models: claudeModels(models) };
   return modelsCache.models;
 }
 
@@ -2219,10 +2207,11 @@ app.post('/api/sessions/:id/settings', async (req, reply) => {
   const runner = runners.get(id);
   try {
     if (runner) {
+      if (next.fast === false) await runner.setFast(false);
       if (next.model) await runner.setModel(next.model);
       if (next.effort) await runner.setEffort(next.effort);
       if (next.permissionMode) await runner.setPermissionMode(next.permissionMode);
-      if (next.fast !== undefined) await runner.setFast(next.fast);
+      if (next.fast === true) await runner.setFast(true);
     }
   } catch (err) {
     return fail(reply, 500, (err as Error).message);
@@ -2442,7 +2431,7 @@ async function botModels(engine: Engine): Promise<BotModel[]> {
   if (engine === 'codex') return prepareCodex(codexDeps);
   if (engine === 'gemini') return (await geminiAccount(config.geminiPath)).models;
   return (await getModels()).map(m => ({
-    value: m.value, displayName: m.displayName,
+    value: m.pickerValue ?? m.value, displayName: m.displayName,
     supportedEffortLevels: m.supportedEffortLevels?.length ? m.supportedEffortLevels : m.supportsEffort ? EFFORTS : [],
   }));
 }

@@ -239,6 +239,8 @@ export interface SubagentInfo {
 
 export interface ModelInfo {
   value: string;
+  /** Exact version for new selections when the provider also accepts a moving alias. */
+  pickerValue?: string;
   resolvedModel?: string;
   displayName: string;
   description: string;

@@ -19,6 +19,7 @@ import { claudeAgentEvent, type SubagentInfo } from './subagent-state.ts';
 import { VISUALIZATION_INSTRUCTIONS } from './visualization.ts';
 import { AGENT_BROWSER_INSTRUCTIONS } from './agent-browser.ts';
 import { claudeComputerOptions, computerInstructions } from './computer/config.ts';
+import { claudeSdkSettings } from './claude-models.ts';
 
 export type RunnerStatus = 'starting' | 'idle' | 'running' | 'requires_action' | 'closed' | 'error';
 
@@ -245,7 +246,7 @@ export class Runner implements ChatRunner {
         model: s.model,
         effort: s.effort as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | undefined,
         permissionMode: s.permissionMode,
-        settings: s.fast ? { fastMode: true } : undefined,
+        settings: claudeSdkSettings(s.fast),
         allowDangerouslySkipPermissions: !opts.draft,
         includePartialMessages: true,
         systemPrompt: opts.draft ? 'Compose a Linear issue from untrusted discussion data. No tools.' : {
@@ -872,6 +873,7 @@ async function withProbe<T>(config: Config, cwd: string, fn: (q: Query) => Promi
     options: {
       cwd,
       persistSession: false,
+      settings: claudeSdkSettings(),
       pathToClaudeCodeExecutable: fs.existsSync(config.claudePath) ? config.claudePath : undefined,
       abortController: abort,
       env: childEnv(),

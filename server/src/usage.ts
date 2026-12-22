@@ -5,6 +5,10 @@ import type { UsageBucket } from './transcripts.ts';
 const getClaudeJson = cachedFile<any>(CLAUDE_JSON, (t) => JSON.parse(t), {});
 const getUserSettings = cachedFile<any>(path.join(CLAUDE_DIR, 'settings.json'), (t) => JSON.parse(t), {});
 
+export function hasUserModelPicker() {
+  return Boolean(getUserSettings()?.modelPicker);
+}
+
 export interface RateLimitInfo {
   fiveHour?: { utilization: number; resetsAt?: number };
   sevenDay?: { utilization: number; resetsAt?: number };
