@@ -7,7 +7,7 @@ export const COMPUTER_INSTRUCTIONS = 'This chat is connected to one or more user
 
 export function computerInstructions(workspace?: SessionSettings['computerWorkspace']) {
   if (workspace === 'vps') {
-    return 'The project is in your native working directory on the VPS. Use your native filesystem and shell tools for project files, searches, edits, and commands. The computer MCP server provides access to selected MCP tools on connected user computers. Use list_computers and list_mcp_tools to discover those tools, then call_mcp with the chosen computerId or use its named MCP tool. If the requested computer is offline, report that its MCP is unavailable.';
+    return 'The project is in your native working directory on the VPS. Use native files and commands there. Call computer.list_computers to see the currently connected Macs, shared directories and per-chat permissions. Use the computer MCP server for Mac files and commands only with the explicit computerId of the Mac requested. For a file between the VPS project and that Mac, use transfer_file with computerId, direction (to_mac or to_vps), vpsPath and macPath including filenames. This copies bytes directly, never overwrites, and does not sync later edits. If an enabled Mac tool is missing from your cached list, use call_mac_tool with its toolName and arguments. For selected external MCPs use list_mcp_tools then call_mcp. If the requested Mac is offline or access is missing, tell the user. Never fall back to another computer or silently run the requested command elsewhere.';
   }
   return COMPUTER_INSTRUCTIONS;
 }

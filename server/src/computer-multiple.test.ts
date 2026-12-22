@@ -21,7 +21,8 @@ const value = (result: ToolResult) => JSON.parse(String(result.content[0]?.text)
 async function rig() {
   let mode: PermissionMode = 'bypassPermissions';
   const data = { computers: {}, computerBindings: {} };
-  const manager = new ComputerManager(data, () => {}, () => mode, () => {}, () => {});
+  const vpsRoot = await fs.mkdtemp(path.join(directory, 'vps-'));
+  const manager = new ComputerManager(data, () => {}, () => mode, () => {}, () => {}, () => vpsRoot);
   const machines = await Promise.all(['MacBook', 'Mac mini', 'iMac'].map(async (name) => {
     const root = await fs.mkdtemp(path.join(directory, 'project-'));
     const manifest: ComputerManifest = { id: randomUUID(), name, platform: 'macos', roots: [{ id: 'project', name: 'Project', path: root }], commands: true, mcps: [{ id: 'same-mcp', name: 'Shared name', source: 'test', enabled: true, tools: [{ name: 'echo', inputSchema: { type: 'object', properties: { computerId: { type: 'string' } } }, annotations: { readOnlyHint: true } }, { name: 'change', inputSchema: { type: 'object' } }] }] };
@@ -38,6 +39,7 @@ async function rig() {
         else await machine.local.project(params.binding); // Existing Connect releases require a shared root.
         return {};
       }
+      if (method === 'transfer') return machine.local.transfer(params);
       return machine.local.execute(params);
     });
     machine.server = server; machine.remote = remote;
@@ -49,8 +51,85 @@ async function rig() {
   const { binding } = await manager.create(selection);
   const sessionId = randomUUID(); manager.attach(binding.id, sessionId);
   const call = (name: string, args: Record<string, unknown> = {}, operationId = randomUUID()) => manager.call(binding.id, name, args, operationId);
-  return { manager, data, machines, a, b, c, selection, binding, sessionId, call, register, mode: (next: PermissionMode) => { mode = next; }, close: async () => { manager.stop(); for (const machine of machines) { machine.remote?.close(); await machine.local.close(); } } };
+  return { manager, data, machines, a, b, c, selection, binding, sessionId, call, register, vpsRoot, mode: (next: PermissionMode) => { mode = next; }, close: async () => { manager.stop(); for (const machine of machines) { machine.remote?.close(); await machine.local.close(); } } };
 }
+
+test('a VPS chat can opt into a Mac folder without granting commands or upgrading older bindings', async () => {
+  const r = await rig();
+  try {
+    const computerId = r.a.manifest.id;
+    const base = { workspace: 'vps', targets: [{ computerId, cwd: '', rootId: '', mcpIds: ['same-mcp'] }] };
+    const grant = { workspace: 'vps', targets: [{ ...r.a.target, access: 'read' }] };
+    await assert.rejects(r.manager.create(grant), /обновите AI-web Connect/);
+    const { binding } = await r.manager.create(base);
+    const id = randomUUID(); r.manager.attach(binding.id, id);
+    const call = (name: string, args: Record<string, unknown> = {}) => r.manager.call(binding.id, name, args, randomUUID());
+    assert.ok(r.manager.tools(binding.id).some((t) => t.name === 'call_mac_tool'));
+    Object.assign(r.a.manifest, { hybridWorkspace: true, rootlessMcp: true, commands: false });
+    r.register(r.a);
+    await fs.mkdir(path.join(r.a.root, 'other'));
+    await fs.symlink('other', path.join(r.a.root, 'alias'));
+    await assert.rejects(r.manager.update(id, { targets: [{ ...grant.targets[0], cwd: path.join(r.a.root, 'alias') }] }), /символических ссылок/);
+    const cached = { computerId, toolName: 'read_file', arguments: { path: 'input', computerId: r.b.manifest.id } };
+    await assert.rejects(call('call_mac_tool', cached), /VPS/);
+    await assert.rejects(r.manager.update(id, { ...grant, targets: [{ ...r.a.target, access: 'commands' }] }), /команд отключён/);
+    const saved = await r.manager.update(id, grant);
+    assert.equal(saved.targets[0].commands, false);
+    const list = value(await call('list_computers', { includeSchemas: true }));
+    assert.deepEqual(list.defaults, { files: 'vps', commands: 'vps' });
+    assert.ok(list.schemas.some((tool: any) => tool.name === 'read_file' && tool.inputSchema));
+    assert.ok(!list.schemas.some((tool: any) => ['write_file', 'run_command'].includes(tool.name)));
+    await fs.writeFile(path.join(r.a.root, 'input'), 'only the requested Mac');
+    assert.equal(value(await call('call_mac_tool', cached)).content, 'only the requested Mac');
+    await assert.rejects(call('read_file', { path: 'input' }), /computerId/);
+    for (const tool of ['write_file', 'run_command']) {
+      await assert.rejects(call('call_mac_tool', { ...cached, toolName: tool }), /отключён/);
+      await assert.rejects(r.a.local.execute({ binding: saved, operationId: randomUUID(), tool, arguments: {} }), /не разрешено/);
+    }
+    const copy = { computerId, direction: 'to_vps', vpsPath: 'copy', macPath: 'input', revision: 1, expectedVpsCwd: r.vpsRoot };
+    await assert.rejects(r.manager.transfer(id, { ...copy, direction: 'to_mac' }), /Нет доступа/);
+    await assert.rejects(r.manager.transfer(id, { ...copy, revision: 0 }), /Настройки чата/);
+    await r.manager.transfer(id, copy);
+    assert.equal(await fs.readFile(path.join(r.vpsRoot, 'copy'), 'utf8'), 'only the requested Mac');
+    r.manager.disconnected(r.a.server!);
+    await assert.rejects(call('call_mac_tool', cached), /отключён/);
+    const revoked = await r.manager.update(id, base);
+    assert.equal(revoked.access, undefined);
+    assert.equal(revoked.cwd, '');
+    r.register(r.a);
+    await assert.rejects(call('call_mac_tool', cached), /VPS/);
+    await assert.rejects(call('transfer_file', copy), /Нет доступа/);
+    assert.ok(!r.manager.tools(binding.id).some((t) => t.name === 'transfer_file'));
+  } finally { await r.close(); }
+});
+
+test('agent transfers ask once per file and pending transfers cannot survive a change of access', async () => {
+  const r = await rig();
+  try {
+    r.a.manifest.hybridWorkspace = true; r.register(r.a);
+    const computerId = r.a.manifest.id;
+    const { binding } = await r.manager.create({ workspace: 'vps', targets: [{ ...r.a.target, access: 'write' }] });
+    const id = randomUUID(); r.manager.attach(binding.id, id);
+    await fs.writeFile(path.join(r.vpsRoot, 'source'), 'contents');
+    const copy = (macPath: string) => r.manager.call(binding.id, 'transfer_file', { computerId, direction: 'to_mac', vpsPath: 'source', macPath }, randomUUID());
+    for (const mode of ['plan', 'dontAsk'] as const) {
+      r.mode(mode); await assert.rejects(copy('denied'), /Режим чата/);
+    }
+    r.mode('acceptEdits');
+    const allowed = copy('result');
+    const approval = r.manager.pending(id)[0];
+    assert.equal(approval.canAlwaysAllow, false);
+    assert.match(approval.description!, /VPS .*source → MacBook .*result/);
+    r.manager.respond(id, approval.id, { decision: 'allow_always' });
+    assert.equal(value(await allowed).bytes, 8);
+    const pending = assert.rejects(copy('revoked'), /изменился/);
+    assert.equal(r.manager.pending(id).length, 1);
+    await r.manager.update(id, { targets: [{ ...r.a.target, access: 'read' }] });
+    await pending;
+    await assert.rejects(fs.stat(path.join(r.a.root, 'revoked')), { code: 'ENOENT' });
+    assert.equal(await fs.readFile(path.join(r.a.root, 'result'), 'utf8'), 'contents');
+  } finally { await r.close(); }
+});
 
 test('one chat routes file and command defaults to different computers and explicit IDs override them', async () => {
   const r = await rig();

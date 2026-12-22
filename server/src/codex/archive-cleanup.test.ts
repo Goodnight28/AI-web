@@ -1,6 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ArchiveCleanup } from './archive-cleanup.ts';
+import { ArchiveCleanup, detachIdleCodexThread } from './archive-cleanup.ts';
+
+test('refreshing a chat for its first Mac detaches only the requested idle Codex thread', async () => {
+  for (const status of ['active', 'ephemeral', 'goal', 'becameBusy', 'notLoaded', 'idle']) {
+    const calls: string[] = [];
+    const server = { request: async (method: string, params: any) => {
+      assert.equal(params.threadId, 'chosen');
+      calls.push(method);
+      if (method === 'thread/read') return { thread: { ephemeral: status === 'ephemeral',
+        status: { type: ['active', 'notLoaded'].includes(status) ? status : 'idle' } } };
+      if (method === 'thread/goal/get') return { goal: status === 'goal' ? { status: 'active' } : null };
+      assert.equal(method, 'thread/unsubscribe');
+      return { status: 'unsubscribed' };
+    } };
+    const detached = await detachIdleCodexThread(server, 'chosen', () => {
+      if (status === 'becameBusy') return false;
+      calls.push('close');
+      return true;
+    });
+    assert.equal(detached, status === 'idle' || status === 'notLoaded');
+    assert.equal(calls.includes('close'), detached);
+    assert.equal(calls.includes('thread/unsubscribe'), status === 'idle');
+  }
+});
 
 test('archived idle Codex chat is closed and unsubscribed, without deleting its history', async () => {
   const calls: string[] = [];

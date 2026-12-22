@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import type { SharedSummary } from '../../../server/src/team/project-types';
 import { useStore } from '../lib/store';
 import { ENGINE_NAMES, chatEngine, compact, money, shortPath } from '../lib/format';
 import { copyWithToast } from '../lib/markdown';
@@ -8,9 +9,10 @@ import { usesComputerFiles } from '../lib/computers';
 import { navigate } from '../lib/router';
 import { openTerminal } from '../lib/terminals';
 import { ChatMoveDialog } from './ChatMoveDialog';
+import { ComputerAccessModal } from './ChatComputers';
 import { ScrollingTitle } from './ScrollingTitle';
 import type { RunnerState, SessionItem } from '../lib/types';
-import { IconArchive, IconClaude, IconCopy, IconEdit, IconFolder, IconMenu, IconMore, IconOpenAI, IconSparkle, IconTerminal, IconUnarchive } from './icons';
+import { IconArchive, IconClaude, IconCopy, IconEdit, IconFolder, IconMenu, IconMore, IconOpenAI, IconShield, IconSparkle, IconTerminal, IconUnarchive } from './icons';
 
 export function ChatTabs({ id, tab }: { id: string; tab?: 'changes' | 'browser' }) {
   const mac = useStore((s) => s.sessions.get(id)?.target === 'mac' || usesComputerFiles(s.sessions.get(id)?.computer));
@@ -44,7 +46,7 @@ export function ChatPageHeader({ id, onMenu, tab, label, children }: {
 }
 
 interface Props {
-  teamArchived: boolean;
+  shared?: SharedSummary;
   onFork: () => void;
   id: string;
   onMenu: () => void;
@@ -54,13 +56,15 @@ interface Props {
   runner: RunnerState | null;
 }
 
-export function ChatHeader({ id, teamArchived, onFork, onMenu, session, onArchive, onRename, runner }: Props) {
+export function ChatHeader({ id, shared, onFork, onMenu, session, onArchive, onRename, runner }: Props) {
   const home = useStore((s) => s.bootstrap?.home);
   const names = useStore((s) => s.projectNames);
   const [editing, setEditing] = useState(false);
   const [title, setTitle] = useState('');
   const [menu, setMenu] = useState(false);
   const [move, setMove] = useState(false);
+  const [attach, setAttach] = useState(false);
+  const hasOnlineMac = useStore((state) => state.computers.some((item) => item.online && !item.disabled));
   const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -72,10 +76,11 @@ export function ChatHeader({ id, teamArchived, onFork, onMenu, session, onArchiv
     return () => document.removeEventListener('mousedown', close);
   }, [menu]);
 
-  const archived = session?.teamChat ? teamArchived : session?.archived;
+  const archived = session?.teamChat ? !!shared?.archived : session?.archived;
   const mac = session?.target === 'mac';
   const computer = session?.computer;
   const remote = mac || usesComputerFiles(computer);
+  const canAttach = session && !shared && !session.teamChat && !mac && !computer;
   const online = useStore((s) => computer ? s.computers.find((item) => item.id === computer.computerId)?.online : false);
   const engine = chatEngine(session ?? runner);
   const Mark = engine === 'gemini' ? IconSparkle : engine === 'codex' ? IconOpenAI : IconClaude;
@@ -129,7 +134,8 @@ export function ChatHeader({ id, teamArchived, onFork, onMenu, session, onArchiv
           )}
           <div className="chat-sub">
             {session?.teamChat && <span className="badge" title="Текст чата автоматически видят все участники">Команда</span>}
-            {computer && <span className="badge" title={online ? 'Компьютер подключён' : 'Компьютер отключён'}>{computer.workspace === 'vps' && 'MCP · '}{computer.name}{(computer.targets?.length ?? 1) > 1 ? ` +${computer.targets.length - 1}` : online ? '' : ' · не в сети'}</span>}
+            {computer && computer.workspace !== 'vps' && <span className="badge" title={online ? 'Компьютер подключён' : 'Компьютер отключён'}>{computer.name}{(computer.targets?.length ?? 1) > 1 ? ` +${computer.targets.length - 1}` : online ? '' : ' · не в сети'}</span>}
+            {computer?.workspace === 'vps' && <span className="badge" title="Рабочая папка на VPS">VPS</span>}
             {mac && <span className="badge" title="Команды и MCP выполняются на Mac">Мой Mac</span>}
             <span className="ellipsis" title={session?.cwd || runner?.cwd || ''}>{names[session?.cwd || runner?.cwd || ''] || shortPath(session?.cwd || runner?.cwd, home)}</span>
             {session?.live && (
@@ -165,6 +171,11 @@ export function ChatHeader({ id, teamArchived, onFork, onMenu, session, onArchiv
               {session && !remote && (
                 <button role="menuitem" onClick={() => { setMenu(false); setMove(true); }}>
                   <IconFolder size={14} /> Перенести в другую папку
+                </button>
+              )}
+              {canAttach && hasOnlineMac && (
+                <button role="menuitem" onClick={() => { setMenu(false); setAttach(true); }}>
+                  <IconShield size={14} /> Подключить Mac
                 </button>
               )}
               <button
@@ -223,6 +234,7 @@ export function ChatHeader({ id, teamArchived, onFork, onMenu, session, onArchiv
       </div>
       <ChatTabs id={id} />
       {move && session && <ChatMoveDialog chats={[session]} onClose={() => setMove(false)} />}
+      {attach && canAttach && <ComputerAccessModal key={id} id={id} onClose={() => setAttach(false)} />}
     </header>
   );
 }

@@ -2,7 +2,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { COMMAND_TOOLS, resolveMcpTool, textResult, type ComputerBinding, type ComputerManifest, type Operation, type ToolResult } from './protocol.ts';
+import { COMMAND_TOOLS, projectTools, resolveMcpTool, textResult, type ComputerBinding, type ComputerManifest, type Operation, type ToolResult } from './protocol.ts';
+import { TransferReceiver } from './transfer.ts';
 
 const MAX_TEXT = 2 * 1024 * 1024;
 const MAX_OUTPUT = 4 * 1024 * 1024;
@@ -25,7 +26,10 @@ interface Command {
 interface JournalEntry { status: 'running' | 'done'; fingerprint?: string; result?: ToolResult }
 
 export class LocalComputer {
-  busy() { return this.operations.size > 0 || [...this.commands.values()].some((command) => command.status === 'running'); }
+  private transfers = new TransferReceiver((binding) => this.project(binding));
+  transfer(params: unknown) { return this.transfers.handle(params); }
+  closeTransfers() { return this.transfers.close(); }
+  busy() { return this.transfers.busy() || this.operations.size > 0 || [...this.commands.values()].some((command) => command.status === 'running'); }
   private operations = new Map<string, Promise<ToolResult>>();
   private journal: Record<string, JournalEntry> = {};
   private commands = new Map<string, Command>();
@@ -72,11 +76,20 @@ export class LocalComputer {
     const realRoot = await fs.realpath(root.path);
     const project = await fs.realpath(binding.cwd);
     if (!inside(realRoot, project) || !(await fs.stat(project)).isDirectory()) throw new Error('Рабочая папка находится вне выбранного проекта');
+    if (binding.workspace === 'vps' && binding.access) {
+      // A shared subfolder must not silently switch to a sibling via a symlink.
+      const relative = path.relative(root.path, binding.cwd);
+      if (!manifest.hybridWorkspace || binding.cwd.split('/').includes('..') ||
+        path.resolve(realRoot, relative).normalize() !== project.normalize()) {
+        throw new Error('Выберите подпапку внутри проекта без символических ссылок и переходов вверх');
+      }
+    }
     return project;
   }
 
   async validate(binding: ComputerBinding) {
-    if (binding.workspace !== 'vps') {
+    if (binding.workspace !== 'vps' || binding.access !== undefined) {
+      if (binding.workspace === 'vps' && !projectTools(this.manifest(), binding, binding.workspace).length) throw new Error('Доступ к папке Mac не разрешён');
       await this.project(binding);
       return;
     }
@@ -100,7 +113,12 @@ export class LocalComputer {
 
   async execute(operation: Operation): Promise<ToolResult> {
     if (!/^[0-9a-f-]{36}$/.test(operation.operationId)) return Promise.reject(new Error('Неверный идентификатор операции'));
-    if (operation.binding.workspace === 'vps' && !operation.tool.startsWith('mcp_')) throw new Error('Для этого чата на компьютере доступны только MCP');
+    if (operation.binding.workspace === 'vps' && !operation.tool.startsWith('mcp_')) {
+      if (!operation.binding.access) throw new Error('Для этого чата на компьютере доступны только MCP');
+      if (!projectTools(this.manifest(), operation.binding, 'vps').some((tool) => tool.name === operation.tool)) {
+        throw new Error('Действие не разрешено для этой папки Mac');
+      }
+    }
     await this.validate(operation.binding);
     if (COMMAND_TOOLS.some((item) => item.name === operation.tool) && !this.manifest().commands) throw new Error('Доступ к командам отключён на компьютере');
     if (operation.tool.startsWith('mcp_') && !resolveMcpTool(this.manifest(), operation.binding, operation.tool)) throw new Error('MCP отключён');
@@ -281,6 +299,7 @@ export class LocalComputer {
   revokeCommands() { for (const command of this.commands.values()) this.stop(command); }
   async close() {
     clearTimeout(this.outputSave);
+    await this.closeTransfers();
     this.revokeCommands();
     const running = [...this.commands.values()].filter((command) => command.proc);
     await Promise.race([Promise.all(running.map((command) => new Promise((resolve) => command.proc?.once('close', resolve)))), new Promise((resolve) => setTimeout(resolve, 2500))]);

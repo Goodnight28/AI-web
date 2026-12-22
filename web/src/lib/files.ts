@@ -78,7 +78,7 @@ export function setFilePreviewHandler(fn: FilePreviewHandler | null): () => void
 /** Opens a file; inside a chat opens the side preview panel unless `fullPage` is set. */
 export function openFile(p: string, opts: OpenFileOptions = {}) {
   const id = /^\/s\/([0-9a-f-]{36})/.exec(location.pathname)?.[1];
-  if (id && usesComputerFiles(getState().sessions.get(id)?.computer)) {
+  if (id && (opts.computerId || usesComputerFiles(getState().sessions.get(id)?.computer))) {
     window.dispatchEvent(new CustomEvent('computer-file', { detail: { sessionId: id, path: p, ...opts } }));
     return;
   }

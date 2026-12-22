@@ -6,7 +6,8 @@ import { ComputerPeer, MAX_FRAME_BYTES, bindingTargets } from './protocol.ts';
 function errorReply(reply: any, error: unknown) {
   return reply.code(error instanceof ComputerError ? error.status : 503).send({ error: error instanceof Error ? error.message : 'Компьютер недоступен' });
 }
-export function registerComputerRoutes(app: FastifyInstance, manager: ComputerManager) {
+export function registerComputerRoutes(app: FastifyInstance, manager: ComputerManager,
+  connectToVpsChat?: (sessionId: string, value: unknown) => Promise<unknown>) {
   app.get('/api/computers', async () => ({ computers: manager.list() }));
   app.post('/api/computers/:id/enabled', async (req, reply) => {
     try {
@@ -22,7 +23,17 @@ export function registerComputerRoutes(app: FastifyInstance, manager: ComputerMa
     return { binding: binding ? manager.describe(binding) : null, pending: manager.pending(id) };
   });
   app.post('/api/sessions/:id/computer', async (req, reply) => {
-    try { return { computer: await manager.update((req.params as any).id, req.body) }; }
+    const id = (req.params as any).id;
+    try {
+      const computer = connectToVpsChat && !manager.forSession(id)
+        ? await connectToVpsChat(id, req.body)
+        : await manager.update(id, req.body);
+      return { computer };
+    }
+    catch (error) { return errorReply(reply, error); }
+  });
+  app.post('/api/sessions/:id/computer/transfer', async (req, reply) => {
+    try { return await manager.transfer((req.params as any).id, req.body); }
     catch (error) { return errorReply(reply, error); }
   });
   app.get('/api/sessions/:id/computer/file', async (req, reply) => {

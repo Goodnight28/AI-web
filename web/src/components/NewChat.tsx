@@ -1,6 +1,6 @@
 import { forkPrompt } from '../lib/shared-chat';
 import { ComputerPicker, type ComputerChoice } from './ComputerPicker';
-import { defaultTarget, usesComputerFiles } from '../lib/computers';
+import { defaultTarget, needsMacGrant, usesComputerFiles } from '../lib/computers';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../lib/api';
 import { rememberNewChat, useStore } from '../lib/store';
@@ -326,6 +326,10 @@ export function NewChat({ onMenu, team, fork }: {
   }
 
   async function send(text: string, attachments: File[], newGoal?: GoalPatch): Promise<boolean> {
+    if (needsMacGrant(computer)) {
+      toast('Выберите права на папку или MCP для каждого подключаемого Mac', 'error');
+      return false;
+    }
     if (team && !team.key) {
       toast('Откройте проект команды заново', 'error');
       return false;
