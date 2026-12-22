@@ -249,7 +249,10 @@ export function ModelEffortPicker({
                       className={`popover-option${on ? ' on' : ''}`}
                       title={m.value}
                       onClick={() => {
-                        onModel(m.value);
+                        // Fast mode can make the CLI resolve opus to a previous release.
+                        const value = m.pickerValue ?? m.value;
+                        if (engine === 'claude' && fast && !m.supportsFastMode) onFast(false, value);
+                        else onModel(value);
                         setView('effort');
                       }}
                     >

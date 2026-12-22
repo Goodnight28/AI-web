@@ -5,7 +5,7 @@ import path from 'node:path';
 import net from 'node:net';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import WebSocket from 'ws';
 import { hashPassword, generateTotpSecret, totpAt, currentStep } from './crypto.ts';
 import { LocalComputer } from './computer/local.ts';
@@ -57,6 +57,7 @@ test('Gemini API → ACP → computer MCP → selected Mac enforces routing, per
     const peer = machine.peer = new ComputerPeer(message => ws.send(JSON.stringify(message)), async (method, params) => {
       if (method === 'validate') { await machine.local.validate(params.binding); return {}; }
       if (method === 'execute') return machine.local.execute(params);
+      if (method === 'transfer') return machine.local.transfer(params);
       if (method === 'disconnect') { ws.close(); return {}; }
       throw new Error('Unknown fixture method');
     });
@@ -201,6 +202,99 @@ test('Gemini API → ACP → computer MCP → selected Mac enforces routing, per
     assert.deepEqual(vpsResume.params.mcpServers, vpsSetup.params.mcpServers);
     const vpsPrompt = (await records()).filter(row => row.method === 'session/prompt').at(-1);
     assert.match(vpsPrompt.params.prompt[0].text, /native working directory on the VPS/);
+
+    a.manifest.hybridWorkspace = true;
+    await register(a);
+    const computerId = a.manifest.id;
+    await t.test('one VPS chat uses Mac tools and copies binary files both ways through MCP and the chat API', async () => {
+      const mac = { ...target(a), access: 'commands', mcpIds: [] };
+      const computer = { workspace: 'vps', targets: [mac], primaryComputerId: computerId, fileComputerId: computerId };
+      const cwd = path.join(directory, 'mixed-project');
+      await fs.mkdir(cwd);
+      const payload = randomBytes(1024 * 1024 + 17);
+      const sha256 = createHash('sha256').update(payload).digest('hex');
+      const toMac = { direction: 'to_mac', computerId, vpsPath: 'build.bin', macPath: 'Сборка 1.bin' };
+      const toVps = { ...toMac, direction: 'to_vps', vpsPath: 'returned.bin' };
+      await fs.writeFile(path.join(cwd, toMac.vpsPath), payload);
+      const actions = [
+        { name: 'list_computers' },
+        { name: 'read_file', arguments: { computerId, path: 'seed.txt' } },
+        { name: 'run_command', arguments: { computerId, command: 'printf mac > mixed-marker.txt' } },
+        { name: 'transfer_file', arguments: toMac },
+        { name: 'transfer_file', arguments: toVps },
+        { name: 'transfer_file', arguments: { ...toMac, computerId: b.manifest.id } },
+        { name: 'read_file', arguments: { path: 'seed.txt' } },
+      ];
+      const text = JSON.stringify({ nativeMarker: 'vps', actions });
+      const chat = await api('/api/sessions', { engine: 'gemini', cwd, computer, permissionMode: 'bypassPermissions', text });
+      const done = await finished(chat.id);
+      assert.equal(done.runner.lastResult.isError, false);
+      assert.equal(done.runner.cwd, cwd);
+      const tools = (await records()).filter(row => row.method === 'fixture/tools').at(-1).names;
+      for (const name of ['read_file', 'run_command', 'transfer_file']) assert.ok(tools.includes(name), name);
+      const results = await answer(chat.id);
+      assert.deepEqual(value(results[0]).defaults, { files: 'vps', commands: 'vps' });
+      assert.equal(value(results[1]).content, 'A');
+      assert.notEqual(results[2].isError, true);
+      assert.equal(await fs.readFile(path.join(cwd, 'native-marker.txt'), 'utf8'), 'vps');
+      await until(() => fs.readFile(path.join(a.root, 'mixed-marker.txt'), 'utf8').catch(() => ''), v => v === 'mac', 'command on Mac');
+      await assert.rejects(fs.stat(path.join(cwd, 'mixed-marker.txt')), { code: 'ENOENT' });
+      for (const result of results.slice(3, 5)) {
+        assert.notEqual(result.isError, true, result.content[0].text);
+        assert.equal(value(result).sha256, sha256);
+        assert.equal(value(result).bytes, payload.length);
+      }
+      assert.ok(payload.equals(await fs.readFile(path.join(a.root, toMac.macPath))));
+      assert.ok(payload.equals(await fs.readFile(path.join(cwd, toVps.vpsPath))));
+      assert.equal(results[5].isError, true);
+      await assert.rejects(fs.stat(path.join(b.root, toMac.macPath)), { code: 'ENOENT' });
+      assert.equal(results[6].isError, true, 'Mac file actions must specify a computer in a VPS chat');
+
+      const url = '/api/sessions/' + chat.id + '/computer';
+      const revision = done.session.computer.revision;
+      const sent = await api(url + '/transfer', { ...toMac, revision, expectedVpsCwd: cwd, macPath: 'manual.bin' });
+      assert.equal(sent.sha256, sha256);
+      assert.ok(payload.equals(await fs.readFile(path.join(a.root, 'manual.bin'))));
+      const changed = await api(url, { ...computer, revision, targets: [{ ...mac, access: 'read' }] });
+      const current = changed.computer.revision;
+      await api(url + '/transfer', { ...toMac, revision: current, expectedVpsCwd: cwd, macPath: 'blocked.bin' }, 403);
+      await assert.rejects(fs.stat(path.join(a.root, 'blocked.bin')), { code: 'ENOENT' });
+
+      // Moving closes the runner. A manual copy must still use the chat's current VPS directory.
+      await api('/api/sessions/' + chat.id + '/move', { cwd: movedProject });
+      const moved = await api(url);
+      const manual = { ...toVps, revision: moved.binding.revision, vpsPath: 'manual-return.bin' };
+      await api(url + '/transfer', { ...manual, expectedVpsCwd: cwd }, 409);
+      const received = await api(url + '/transfer', { ...manual, expectedVpsCwd: movedProject });
+      assert.equal(received.sha256, sha256);
+      assert.ok(payload.equals(await fs.readFile(path.join(movedProject, 'manual-return.bin'))));
+      await assert.rejects(fs.stat(path.join(cwd, 'manual-return.bin')), { code: 'ENOENT' });
+    });
+
+    await t.test('an existing VPS chat can attach its first Mac and use it on the next turn', async () => {
+      const cwd = path.join(directory, 'existing-project');
+      await fs.mkdir(cwd);
+      const chat = await api('/api/sessions', { engine: 'gemini', cwd, permissionMode: 'default', text: JSON.stringify({ nativeMarker: 'before attach' }) });
+      const before = await finished(chat.id);
+      assert.equal(before.runner.lastResult.isError, false);
+      assert.equal(before.settings.computerBinding, undefined);
+      const url = '/api/sessions/' + chat.id;
+      const { computer } = await api(url + '/computer', {
+        workspace: 'vps', revision: 0, targets: [{ ...target(a), access: 'read', mcpIds: [] }],
+        primaryComputerId: computerId, fileComputerId: computerId,
+      });
+      assert.equal(computer.workspace, 'vps');
+      assert.equal(computer.revision, 1);
+      await api(url + '/computer', { workspace: 'vps', revision: 0, targets: [{ ...target(a), access: 'write' }] }, 409);
+      const actions = [{ name: 'read_file', arguments: { computerId, path: 'seed.txt' } }];
+      await api(url + '/send', { text: JSON.stringify({ nativeMarker: 'after attach', actions }) });
+      const next = await finished(chat.id, before.runner.lastResult.turnId);
+      assert.equal(next.runner.lastResult.isError, false);
+      assert.equal(next.runner.cwd, cwd);
+      assert.equal(next.settings.computerBinding, computer.id);
+      assert.equal(value((await answer(chat.id))[0]).content, 'A');
+      assert.equal(await fs.readFile(path.join(cwd, 'native-marker.txt'), 'utf8'), 'after attach');
+    });
 
     const beforeFailure = await savedState(); await fs.writeFile(caps, JSON.stringify({ failOpen: true }));
     await api('/api/sessions', { engine: 'gemini', computer: target(a), text: '{"actions":[]}' }, 409);

@@ -27,6 +27,8 @@ export interface ComputerManifest {
   commands: boolean;
   /** Connect can serve selected MCPs without a local project directory. */
   rootlessMcp?: boolean;
+  /** Can enforce per-chat folder grants and stream files alongside a VPS project. */
+  hybridWorkspace?: boolean;
   mcps: ComputerMcp[];
 }
 export interface ComputerInfo extends ComputerManifest { online: boolean; disabled: boolean; lastSeenAt: number }
@@ -35,6 +37,8 @@ export interface ComputerTarget {
   rootId: string;
   cwd: string;
   mcpIds: string[];
+  /** Explicit opt-in for a VPS chat. Missing means MCP only, even on an upgraded Mac. */
+  access?: 'read' | 'write' | 'commands';
 }
 export interface ComputerBinding extends ComputerTarget {
   id: string;
@@ -51,7 +55,7 @@ export interface ComputerBindingView extends ComputerBinding {
   targets: Array<ComputerTarget & { name: string; online: boolean; commands: boolean }>;
 }
 export function bindingTargets(binding: ComputerBinding): ComputerTarget[] {
-  return binding.targets?.length ? binding.targets : [{ computerId: binding.computerId, rootId: binding.rootId, cwd: binding.cwd, mcpIds: binding.mcpIds }];
+  return binding.targets?.length ? binding.targets : [{ computerId: binding.computerId, rootId: binding.rootId, cwd: binding.cwd, mcpIds: binding.mcpIds, ...(binding.access ? { access: binding.access } : {}) }];
 }
 export interface ToolResult { content: Array<{ type: string; [key: string]: unknown }>; isError?: boolean; _meta?: Record<string, unknown> }
 export interface Operation {
@@ -146,8 +150,29 @@ export const COMMAND_TOOLS = [
   tool('write_command_input', 'Write to stdin of a command started by this chat.', { commandId: { type: 'string' }, text: { type: 'string' } }, ['commandId', 'text']),
   tool('stop_command', 'Stop a command and its child processes on the connected computer.', { commandId: { type: 'string' } }, ['commandId']),
 ];
+export const TRANSFER_TOOL = tool('transfer_file',
+  'Copy one file, including binary files up to 512 MiB, between the VPS chat folder and an explicitly shared Mac folder. Paths include the filename. The parent must exist. Never overwrites or deletes. Returns byte count and SHA-256, not file contents.',
+  {
+    computerId: { type: 'string', description: 'Mac ID from list_computers' },
+    direction: { type: 'string', enum: ['to_mac', 'to_vps'] },
+    vpsPath: { type: 'string', description: 'File in the VPS project (relative to its root or absolute inside it)' },
+    macPath: { type: 'string', description: 'File in the selected Mac project (relative to its root or absolute inside it)' },
+  }, ['computerId', 'direction', 'vpsPath', 'macPath']);
+
+export function projectTools(manifest: ComputerManifest, target: ComputerTarget, workspace?: 'vps'): ComputerTool[] {
+  if (workspace !== 'vps') return [...FILE_TOOLS, ...(manifest.commands ? COMMAND_TOOLS : [])];
+  if (manifest.hybridWorkspace !== true || !manifest.roots.some((root) => root.id === target.rootId)) return [];
+  switch (target.access) {
+    case 'read': return FILE_TOOLS.filter((item) => item.annotations?.readOnlyHint);
+    case 'write': return FILE_TOOLS;
+    case 'commands': return [...FILE_TOOLS, ...(manifest.commands ? COMMAND_TOOLS : [])];
+    default: return [];
+  }
+}
 export const DISCOVERY_TOOLS = [
-  tool('list_computers', 'List the computers allowed in this chat, their online state and selected MCPs, and where project files and commands run. Use the computerId when invoking a tool on a particular computer.', {}, [], true),
+  tool('list_computers', 'List the computers allowed in this chat, their online state and selected MCPs, and where project files and commands run. Use the computerId when invoking a tool on a particular computer.', {
+    includeSchemas: { type: 'boolean', description: 'Include schemas for tools available through call_mac_tool in a VPS chat.' },
+  }, [], true),
   tool('list_mcp_tools', 'List selected MCP tools and their input schemas on a chat computer, including newly added computers. This only lists tools; it does not execute them.', { computerId: { type: 'string' }, mcpId: { type: 'string' } }, [], true),
   tool('call_mcp', 'Invoke a selected MCP tool on one specific chat computer. Discover computerId with list_computers and mcpId/toolName/input schema with list_mcp_tools. Pass the MCP tool input under arguments.', { computerId: { type: 'string' }, mcpId: { type: 'string' }, toolName: { type: 'string' }, arguments: { type: 'object', additionalProperties: true } }, ['computerId', 'mcpId', 'toolName', 'arguments']),
 ];
@@ -160,8 +185,7 @@ export function mcpToolName(serverId: string, toolName: string) {
 }
 export function toolsFor(manifest: ComputerManifest, binding: ComputerBinding): ComputerTool[] {
   const mcps = selectedMcps(manifest, binding);
-  const projectTools = binding.workspace === 'vps' ? [] : [...FILE_TOOLS, ...(manifest.commands ? COMMAND_TOOLS : [])];
-  return [...projectTools, ...mcps.flatMap((mcp) => mcp.tools.map((item) => ({
+  return [...projectTools(manifest, binding, binding.workspace), ...mcps.flatMap((mcp) => mcp.tools.map((item) => ({
     ...item, name: mcpToolName(mcp.id, item.name), description: '[' + mcp.name + '] ' + (item.description || item.name),
   })))];
 }

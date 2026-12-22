@@ -6,7 +6,7 @@ import { useStore } from '../lib/store';
 import { computerSelection } from '../lib/computers';
 import { highlight, renderMarkdown, handleMarkdownClick } from '../lib/markdown';
 import type { ClientBlock, ToolResult } from '../lib/types';
-import { IconBot, IconCheck, IconChevron, IconEdit, IconFile, IconGlobe, IconList, IconSearch, IconTerminal, IconTool, IconAlert } from './icons';
+import { IconBot, IconCheck, IconChevron, IconCopy, IconEdit, IconFile, IconGlobe, IconList, IconSearch, IconTerminal, IconTool, IconAlert } from './icons';
 
 const str = (v: unknown) => (typeof v === 'string' ? v : v === undefined || v === null ? '' : JSON.stringify(v));
 
@@ -25,10 +25,26 @@ function langFromPath(p: string) {
   return ext;
 }
 
+function computerAction(name: string, input: any) {
+  const tool = /^mcp__computer__(.+)$/.exec(name)?.[1];
+  if (tool === 'call_mac_tool' && typeof input?.toolName === 'string') {
+    return { computerTool: input.toolName as string, i: { ...input.arguments, computerId: input.computerId } };
+  }
+  return { computerTool: tool, i: input || {} };
+}
+
 export function toolSummary(name: string, input: any, cwd?: string | null): { icon: React.ReactNode; label: string; detail: string } {
-  const i = input || {};
-  const computerTool = /^mcp__computer__(.+)$/.exec(name)?.[1];
+  const { computerTool, i } = computerAction(name, input);
   if (computerTool) {
+    if (computerTool === 'transfer_file') {
+      const toMac = i.direction === 'to_mac';
+      const paths = toMac ? [i.vpsPath, i.macPath] : [i.macPath, i.vpsPath];
+      return {
+        icon: <IconCopy size={14} />,
+        label: toMac ? 'VPS → Mac' : i.direction === 'to_vps' ? 'Mac → VPS' : 'Передача файла',
+        detail: firstLine(paths.filter(Boolean).map(str).join(' → ')),
+      };
+    }
     const titles: Record<string, string> = { list_computers: 'Компьютеры чата', list_mcp_tools: 'MCP на Mac', call_mcp: 'Вызов MCP · Mac', read_file: 'Чтение файла · Mac', write_file: 'Запись файла · Mac', edit_file: 'Правка файла · Mac', create_directory: 'Новая папка · Mac', list_directory: 'Файлы · Mac', search_files: 'Поиск · Mac', run_command: 'Команда · Mac', list_commands: 'Команды · Mac', read_command_output: 'Вывод команды · Mac', write_command_input: 'Ввод команды · Mac', stop_command: 'Остановка команды · Mac' };
     return { icon: computerTool.includes('command') ? <IconTerminal size={14} /> : <IconFile size={14} />, label: titles[computerTool] ?? `MCP · ${computerTool}`, detail: firstLine(str(i.command || i.query || (i.path ? relPath(str(i.path), cwd) : i.commandId))) };
   }
@@ -127,16 +143,16 @@ function FileLink({ path, cwd, line, find, note, computerId }: { path: string; c
   );
 }
 
-function InputDetails({ name, input, cwd }: { name: string; input: any; cwd?: string | null }) {
-  const i = input || {};
-  const computerTool = /^mcp__computer__(.+)$/.exec(name)?.[1];
+function InputDetails({ name, input, cwd, vps }: { name: string; input: any; cwd?: string | null; vps: boolean }) {
+  const { computerTool, i } = computerAction(name, input);
   if (computerTool) {
+    if (computerTool === 'transfer_file') return <pre className="tool-pre">{'Mac · ' + str(i.macPath) + '\nVPS · ' + str(i.vpsPath)}</pre>;
     if (computerTool === 'run_command') return <Code text={str(i.command)} lang="bash" />;
     if (['read_file', 'write_file', 'edit_file'].includes(computerTool)) {
       const file = str(i.path);
       const absolute = file.startsWith('/') ? file : cwd ? cwd + '/' + file : file;
       return <>
-        <FileLink path={absolute} cwd={cwd} computerId={i.computerId} />
+        {vps && !i.computerId ? <span className="tool-file-path">{file}</span> : <FileLink path={absolute} cwd={cwd} computerId={i.computerId} />}
         {computerTool === 'write_file' && <Code text={str(i.content)} lang={langFromPath(file)} />}
         {computerTool === 'edit_file' && <Diff oldText={str(i.oldText)} newText={str(i.newText)} />}
       </>;
@@ -284,7 +300,10 @@ export const ToolCard = memo(function ToolCard({
   const computer = useStore((state) => state.sessions.get(sessionId)?.computer);
   const target = computer && typeof input?.computerId === 'string' ? computerSelection(computer).targets.find((target) => target.computerId === input.computerId) : undefined;
   const targetName = useStore((state) => target ? state.computers.find((computer) => computer.id === target.computerId)?.name : undefined);
-  const targetCwd = target?.cwd ?? cwd;
+  const vps = computer?.workspace === 'vps';
+  const macTool = name.startsWith('mcp__computer__');
+  const targetCwd = macTool && vps ? target?.cwd : target?.cwd ?? cwd;
+  const location = macTool ? targetName : vps && ['Bash', 'Read', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit', 'Grep', 'Glob'].includes(name) ? 'VPS' : undefined;
   const { icon, label, detail } = toolSummary(name, input, targetCwd);
   const pending = !result && (block.status === 'in_progress' || block.status === 'pending' || (running && block.status !== 'completed' && block.status !== 'failed'));
   const isError = Boolean(result?.isError || (!result && block.status === 'failed'));
@@ -314,7 +333,7 @@ export const ToolCard = memo(function ToolCard({
         <IconChevron size={12} className="chev" />
         <span className="tool-icon">{icon}</span>
         <span className="tool-name">{label}</span>
-        {name.startsWith('mcp__computer__') && targetName && <span className="tool-computer ellipsis" title={targetName}>{targetName}</span>}
+        {location && <span className="tool-computer ellipsis" title={location}>{location}</span>}
         <span className="tool-detail ellipsis">{detail}</span>
         <span className="tool-status">
           {pending ? <span className="spinner" /> : isError ? <IconAlert size={13} /> : isDone ? <IconCheck size={13} /> : null}
@@ -323,7 +342,7 @@ export const ToolCard = memo(function ToolCard({
       {isTodo && !open && <Todos todos={input?.todos || []} />}
       {open && (
         <div className="tool-body">
-          <InputDetails name={name} input={input} cwd={targetCwd} />
+          <InputDetails name={name} input={input} cwd={targetCwd} vps={vps} />
           {block.truncated && !fullInput && (
             <button className="link-btn" onClick={loadFullInput}>Входные данные обрезаны — показать полностью</button>
           )}

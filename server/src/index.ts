@@ -17,6 +17,7 @@ import { LoginBrowser } from './login-browser.ts';
 import { createBrowserRuntime, browserAvailability, LOGIN_BROWSER_DIR } from './login-browser-runtime.ts';
 import { ClaudeLogin, codexLoginAdapter } from './login-providers.ts';
 import { claudeExecutable } from './claude-cli.ts';
+import { claudeModels } from './claude-models.ts';
 import { registerLoginBrowserRoutes } from './login-browser-routes.ts';
 import { WorkBrowser, registerWorkBrowserRoutes } from './work-browser.ts';
 import { geminiAccount } from './gemini/account.ts';
@@ -42,12 +43,12 @@ import { searchLocal } from './history-worker.ts';
 import { HistorySearchCursors, legacyEntry, untilSearchAbort, type HistorySource } from './history-search.ts';
 import { CODEX_MODES, ChatError, CodexHistories, adoptHistory, codexModels, codexRunnerFactory, codexThreadCwd, openCodexChat, parseCodexSettings, prepareCodex, resolveEngine as resolveEngineOf, updateCodexSettings, withinMs } from './codex/chats.ts';
 import { CodexRunner, skillCommands } from './codex/runner.ts';
-import { ArchiveCleanup } from './codex/archive-cleanup.ts';
+import { ArchiveCleanup, detachIdleCodexThread } from './codex/archive-cleanup.ts';
 import { CAPACITY_CONTINUE, savedCapacityTurnId } from './codex/capacity.ts';
 import { CodexCatalog } from './codex/catalog.ts';
 import { CodexHost } from './codex/host.ts';
 import { registerProviderInstallRoutes } from './provider-install.ts';
-import { ComputerManager } from './computer/manager.ts';
+import { ComputerError, ComputerManager } from './computer/manager.ts';
 import { registerComputerControl, registerComputerRoutes } from './computer/routes.ts';
 import { CodexAutoUpdater, readCodexCliVersion } from './codex/auto-update.ts';
 import { codexConfigArgs, codexThreadConfig, projectSkillRoot, syncCodexEnv } from './codex/env-sync.ts';
@@ -409,7 +410,15 @@ const computers = new ComputerManager(state.data, () => state.saveNow(),
   (id) => runners.get(id)?.state.settings.permissionMode ?? state.data.sessionSettings[id]?.permissionMode ?? 'default',
   () => { for (const client of clients) send(client, { type: 'computers', computers: computers.list() }); void pushSessionDiffs(); },
   (id, pending) => emit(id, { type: 'computer_pending', pending }),
+  (id) => movingChats.has(id) || isMacChat(id) ? undefined : vpsChatFolder(id),
 );
+
+function vpsChatFolder(id: string) {
+  const active = runners.get(id);
+  if (active) return active.cwd;
+  const session = catalog.get(id) ?? codexCatalog.get(id) ?? geminiHistory.find(id);
+  return session && chatFolder(id, session.cwd);
+}
 
 function usesComputerFolder(id: string) {
   const binding = computers.forSession(id);
@@ -419,7 +428,7 @@ function usesComputerFolder(id: string) {
 const runners = new RunnerManager(getConfig, emit, scheduleActivity,
   { codex: codexRunnerFactory(codexHost, codexAccount), gemini: (opts) => new GeminiRunner(opts) }, codexRunnerFactory(macHost, macAccount));
 const archiveCleanup = new ArchiveCleanup({
-  archived: (id) => Boolean(state.data.archived[id]),
+  archived: (id) => Boolean(state.data.archived[id]) && !movingChats.has(id),
   runner: (id) => runners.get(id),
   isCodex: (id) => engineOf(id) === 'codex',
   server: (id) => hostForChat(id).server(),
@@ -713,19 +722,6 @@ setInterval(() => void pushTerminals(), 3000).unref();
 
 let modelsCache: { at: number; models: any[] } | null = null;
 
-/** Haiku 5.5 is missing from the CLI's list while the `haiku` alias still points at 4.5, so it is added by its full id. */
-const HAIKU_5_5 = {
-  value: 'claude-haiku-5-5',
-  resolvedModel: 'claude-haiku-5-5',
-  displayName: 'Haiku 5.5',
-  description: 'Haiku 5.5 · Fastest for quick answers',
-  supportsEffort: true,
-  supportedEffortLevels: ['low', 'medium', 'high', 'xhigh', 'max'],
-  supportsAdaptiveThinking: true,
-  supportsAutoMode: true,
-  supportsThinkingOff: false,
-};
-const withHaiku55 = (models: any[]) => (models.some((m) => m.resolvedModel === HAIKU_5_5.value || m.value === HAIKU_5_5.value) ? models : [...models, HAIKU_5_5]);
 const commandsCache = new Map<string, { at: number; commands: any[] }>();
 
 /** Навыки Codex: через раннер в этой папке, иначе напрямую через app-server (запускается при необходимости). */
@@ -757,7 +753,7 @@ async function getCommands(cwd: string) {
   if (hit && Date.now() - hit.at < 10 * 60_000) return hit.commands;
   const { commands, models } = await probe(config, cwd);
   commandsCache.set(cwd, { at: Date.now(), commands });
-  if (models.length) modelsCache = { at: Date.now(), models: withHaiku55(models) };
+  if (models.length) modelsCache = { at: Date.now(), models: claudeModels(models) };
   return commands;
 }
 
@@ -776,7 +772,7 @@ async function getModels() {
     models = p.models;
   }
   if (!models.length) return models;
-  modelsCache = { at: Date.now(), models: withHaiku55(models) };
+  modelsCache = { at: Date.now(), models: claudeModels(models) };
   return modelsCache.models;
 }
 
@@ -1140,8 +1136,56 @@ const stopGitHubLogin = registerGitHubAccount(app, browserAccess);
 const agentBrowser = new AgentBrowser(() => createBrowserRuntime({ width: 1200, height: 800 }, { agent: true }));
 registerAgentBrowserRoutes(app, { ...browserAccess, manager: agentBrowser });
 
-// Вход в Codex по подписке. Код и ссылка уходят только в ответе на авторизованный запрос и нигде не хранятся.
-registerComputerRoutes(app, computers);
+registerComputerRoutes(app, computers, async (id, body) => {
+  // An existing chat acquires its first computer MCP server on its next resume.
+  // Keep the native project, transcript, and engine unchanged.
+  if (!UUID_RE.test(id) || isMacChat(id) || team.inProject(id)) throw new ComputerError(400, 'Выберите личный чат с рабочей папкой на VPS');
+  const selection = body as { workspace?: string; revision?: number } | null;
+  if (selection?.workspace !== 'vps' || selection.revision !== 0) throw new ComputerError(409, 'Обновите настройки компьютеров этого чата');
+  if (!vpsChatFolder(id)) await refreshCatalogs();
+  if (!vpsChatFolder(id)) throw new ComputerError(404, 'Рабочая папка чата не найдена');
+  if (computers.forSession(id) || movingChats.has(id)) throw new ComputerError(409, 'Настройки чата уже меняются');
+  movingChats.add(id);
+  try {
+    await archiveCleanup.wait(id).catch(() => {});
+    const runner = runners.get(id);
+    const idle = () => runners.get(id) === runner && !runner?.busy && !runner?.hasQueue && !runner?.hasBackgroundWork &&
+      !runner?.state.pending.length && !runner?.state.compacting && !runner?.state.capacityRetry && !state.data.savedQueues?.[id]?.length &&
+      (Boolean(runner) || engineOf(id) !== 'claude' || !liveProcesses().has(id));
+    const busy = new ComputerError(409, 'Подключите Mac, когда чат освободится. Проверьте текущий ответ, цель и очередь сообщений.');
+    if (!idle()) throw busy;
+    const { binding } = await computers.create(body);
+    try {
+      const server = engineOf(id) === 'codex' && codexHost.server();
+      if (server) {
+        const detached = await detachIdleCodexThread(server, id, () => {
+          if (!idle() || codexHost.server() !== server) return false;
+          runner?.close();
+          return true;
+        });
+        if (!detached) throw busy;
+      } else {
+        if (!idle()) throw busy;
+        await runner?.close();
+      }
+      const saved = state.data.sessionSettings[id];
+      // Revision zero was the unbound form. Reject another tab submitting that same form.
+      binding.revision = 1;
+      state.data.sessionSettings[id] = { ...saved, computerBinding: binding.id, computerWorkspace: 'vps' };
+      try { computers.attach(binding.id, id); }
+      catch (error) {
+        if (saved) state.data.sessionSettings[id] = saved;
+        else delete state.data.sessionSettings[id];
+        throw error;
+      }
+    } catch (error) {
+      computers.release(binding.id);
+      throw error;
+    }
+    void pushSessionDiffs();
+    return computers.describe(binding);
+  } finally { movingChats.delete(id); }
+});
 registerCodexContextRoutes(app, () => codexHost.ensure());
 const macSubagents = new CodexSubagents(ensureMac);
 registerSubagentRoutes(app, {
@@ -2004,7 +2048,7 @@ app.post('/api/sessions/:id/send', async (req, reply) => {
       await archiveCleanup.wait(id).catch(() => {});
       archiveCleanup.forget(id);
       if (movingChats.has(id)) return fail(reply, 409, CHAT_MOVING);
-      runner = runners.get(id) ?? runners.start({ engine: 'codex', sessionId: id, cwd, resume: id, settings, target: macTarget(id) });
+      runner = runners.get(id) ?? runners.start({ engine: 'codex', sessionId: id, cwd, resume: id, settings: state.data.sessionSettings[id] ?? settings, target: macTarget(id) });
       hydrateRunnerQueue(id, runner);
     } else if (!runner) {
       await catalog.refresh();
@@ -2153,7 +2197,8 @@ app.post('/api/sessions/:id/settings', async (req, reply) => {
         else delete settings.effort;
       }
       state.data.sessionSettings[id] = settings;
-      state.data.geminiDefaults = { ...state.data.geminiDefaults, ...settings };
+      // Computer grants belong to this particular chat, never to the next one.
+      state.data.geminiDefaults = geminiSettings({ ...state.data.geminiDefaults, ...settings });
       state.save();
       return { settings };
     } catch (error) { return sendError(reply, error); }
@@ -2162,10 +2207,11 @@ app.post('/api/sessions/:id/settings', async (req, reply) => {
   const runner = runners.get(id);
   try {
     if (runner) {
+      if (next.fast === false) await runner.setFast(false);
       if (next.model) await runner.setModel(next.model);
       if (next.effort) await runner.setEffort(next.effort);
       if (next.permissionMode) await runner.setPermissionMode(next.permissionMode);
-      if (next.fast !== undefined) await runner.setFast(next.fast);
+      if (next.fast === true) await runner.setFast(true);
     }
   } catch (err) {
     return fail(reply, 500, (err as Error).message);
@@ -2385,7 +2431,7 @@ async function botModels(engine: Engine): Promise<BotModel[]> {
   if (engine === 'codex') return prepareCodex(codexDeps);
   if (engine === 'gemini') return (await geminiAccount(config.geminiPath)).models;
   return (await getModels()).map(m => ({
-    value: m.value, displayName: m.displayName,
+    value: m.pickerValue ?? m.value, displayName: m.displayName,
     supportedEffortLevels: m.supportedEffortLevels?.length ? m.supportedEffortLevels : m.supportsEffort ? EFFORTS : [],
   }));
 }

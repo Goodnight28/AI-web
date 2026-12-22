@@ -9,7 +9,7 @@ export type BusySendMode = 'steer' | 'queue';
 
 export interface SessionSettings {
   computerBinding?: string;
-  /** A bound chat with a VPS project uses its connected computers only for MCPs. */
+  /** Native tools run on the VPS. Each Mac has a separate, optional folder grant. */
   computerWorkspace?: 'vps';
   model?: string;
   effort?: EffortLevel;

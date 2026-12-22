@@ -4,14 +4,15 @@ import path from 'node:path';
 import type { PendingRequest, PermissionDecision } from '../runner.ts';
 import type { PermissionMode } from '../state.ts';
 import { DATA_DIR } from '../config.ts';
-import { ComputerPeer, PROTOCOL_VERSION, FILE_TOOLS, COMMAND_TOOLS, DISCOVERY_TOOLS, bindingTargets, mcpIds, selectedMcps, mcpToolName, textResult, toolsFor, type ComputerTarget, type ComputerBindingView, type ComputerTool, type ComputerInfo, type ComputerManifest, type ComputerBinding, type Operation, type ToolResult } from './protocol.ts';
+import { ComputerPeer, PROTOCOL_VERSION, FILE_TOOLS, COMMAND_TOOLS, DISCOVERY_TOOLS, TRANSFER_TOOL, bindingTargets, mcpIds, projectTools, selectedMcps, mcpToolName, textResult, toolsFor, type ComputerTarget, type ComputerBindingView, type ComputerTool, type ComputerInfo, type ComputerManifest, type ComputerBinding, type Operation, type ToolResult } from './protocol.ts';
+import { transferFile, type TransferSpec } from './transfer.ts';
 
 export interface ComputerState {
   computers: Record<string, ComputerInfo>;
   computerBindings: Record<string, ComputerBinding>;
 }
 interface PendingApproval { computerId?: string; sessionId: string; request: PendingRequest; resolve(decision: PermissionDecision): void }
-const targetKey = (target: ComputerTarget) => JSON.stringify([target.computerId, target.rootId, target.cwd, [...target.mcpIds].sort()]);
+const targetKey = (target: ComputerTarget) => JSON.stringify([target.computerId, target.rootId, target.cwd, target.access, [...target.mcpIds].sort()]);
 const ID = /^[a-zA-Z0-9_-]{1,100}$/;
 export class ComputerError extends Error {
   status: number;
@@ -28,8 +29,10 @@ export class ComputerManager {
   private mode: (sessionId: string) => PermissionMode;
   private changed: () => void;
   private pendingChanged: (sessionId: string, requests: PendingRequest[]) => void;
-  constructor(data: ComputerState, save: () => void, mode: ComputerManager['mode'], changed: () => void, pendingChanged: ComputerManager['pendingChanged']) {
+  private vpsFolder: (id: string) => string | null | undefined;
+  constructor(data: ComputerState, save: () => void, mode: ComputerManager['mode'], changed: () => void, pendingChanged: ComputerManager['pendingChanged'], vpsFolder: ComputerManager['vpsFolder'] = () => undefined) {
     this.data = data; this.save = save; this.mode = mode; this.changed = changed; this.pendingChanged = pendingChanged;
+    this.vpsFolder = vpsFolder;
   }
 
   list(): ComputerInfo[] { return Object.values(this.data.computers).map((item) => ({ ...item, online: this.peers.has(item.id) && !item.disabled })); }
@@ -85,10 +88,18 @@ export class ComputerManager {
     this.save(); this.changed();
   }
   describe(binding: ComputerBinding): ComputerBindingView {
-    return { ...binding, name: this.data.computers[binding.computerId]?.name ?? 'Компьютер', targets: bindingTargets(binding).map((target) => ({ ...target, name: this.data.computers[target.computerId]?.name ?? 'Компьютер', online: this.peers.has(target.computerId) && !this.data.computers[target.computerId]?.disabled, commands: binding.workspace !== 'vps' && Boolean(this.data.computers[target.computerId]?.commands) })) };
+    const targets = bindingTargets(binding).map((target) => {
+      const computer = this.data.computers[target.computerId];
+      return {
+        ...target, name: computer?.name ?? 'Компьютер',
+        online: this.peers.has(target.computerId) && !computer?.disabled,
+        commands: Boolean(computer?.commands && (binding.workspace !== 'vps' || (target.access === 'commands' && computer.hybridWorkspace))),
+      };
+    });
+    return { ...binding, name: this.data.computers[binding.computerId]?.name ?? 'Компьютер', targets };
   }
   private peerBinding(manifest: ComputerManifest, target: ComputerTarget, id: string, workspace?: 'vps'): ComputerBinding {
-    if (workspace === 'vps') {
+    if (workspace === 'vps' && !target.access) {
       if (manifest.rootlessMcp === true) return { ...target, id, workspace };
       // Older Connect versions require a shared directory to start an MCP. The
       // directory is only sent to that peer; the chat's tools and cwd stay on the VPS.
@@ -96,8 +107,9 @@ export class ComputerManager {
       if (!root) throw new ComputerError(409, manifest.name + ': обновите AI-web Connect для работы с MCP без общей папки');
       return { ...target, id, workspace, rootId: root.id, cwd: root.path };
     }
+    if (workspace === 'vps' && manifest.hybridWorkspace !== true) throw new ComputerError(409, manifest.name + ': обновите AI-web Connect для совместной работы с VPS');
     if (!manifest.roots.some((root) => root.id === target.rootId)) throw new ComputerError(403, manifest.name + ': доступ к папке отключён');
-    return { ...target, id };
+    return { ...target, id, ...(workspace ? { workspace } : {}) };
   }
   private async selection(value: any, id: string, previous?: ComputerBinding) {
     const workspace = value?.workspace ?? previous?.workspace;
@@ -107,10 +119,12 @@ export class ComputerManager {
     if (!entries.length || entries.length > 32) throw new ComputerError(400, 'Выберите от 1 до 32 компьютеров');
     const targets: ComputerTarget[] = entries.map((entry: any) => {
       if (!entry || typeof entry.computerId !== 'string' || !Array.isArray(entry.mcpIds) || !entry.mcpIds.every((id: unknown) => typeof id === 'string')) throw new ComputerError(400, 'Выберите компьютер и MCP');
-      if (workspace === 'vps') {
+      const access = entry.access;
+      if (access !== undefined && (workspace !== 'vps' || !['read', 'write', 'commands'].includes(access))) throw new ComputerError(400, 'Неизвестный режим доступа к Mac');
+      if (workspace === 'vps' && !access) {
         if (entry.rootId !== '' || entry.cwd !== '') throw new ComputerError(400, 'Рабочая папка этого чата находится на VPS');
-      } else if (typeof entry.rootId !== 'string' || typeof entry.cwd !== 'string' || !path.posix.isAbsolute(entry.cwd)) throw new ComputerError(400, 'Выберите рабочую папку на компьютере');
-      return { computerId: entry.computerId, rootId: entry.rootId, cwd: entry.cwd, mcpIds: [...new Set<string>(entry.mcpIds)] };
+      } else if (typeof entry.rootId !== 'string' || !entry.rootId || typeof entry.cwd !== 'string' || !path.posix.isAbsolute(entry.cwd)) throw new ComputerError(400, 'Выберите рабочую папку на компьютере');
+      return { computerId: entry.computerId, rootId: entry.rootId, cwd: entry.cwd, mcpIds: [...new Set<string>(entry.mcpIds)], ...(access ? { access } : {}) };
     });
     if (new Set(targets.map((target) => target.computerId)).size !== targets.length) throw new ComputerError(400, 'Компьютер выбран несколько раз');
     const primaryId = value.primaryComputerId ?? value.computerId ?? targets[0].computerId;
@@ -119,10 +133,13 @@ export class ComputerManager {
     if (!primary || !targets.some((target) => target.computerId === fileComputerId)) throw new ComputerError(400, 'Компьютер по умолчанию должен быть подключён к чату');
     await Promise.all(targets.map(async (target) => {
       // An unchanged grant can remain in a chat while that Mac is asleep.
-      const unchanged = previous && bindingTargets(previous).some((old) => targetKey(old) === targetKey(target));
-      if (unchanged) return;
+      const old = previous && bindingTargets(previous).find((item) => item.computerId === target.computerId);
+      if (old && targetKey(old) === targetKey(target)) return;
+      // Revoking folder access must also work if the Mac went offline.
+      if (old && workspace === 'vps' && !target.access && target.mcpIds.every((id) => old.mcpIds.includes(id))) return;
       const validate = () => {
         const manifest = this.manifest(target.computerId);
+        if (target.access === 'commands' && !manifest.commands) throw new ComputerError(403, manifest.name + ': запуск команд отключён в Connect');
         if (!target.mcpIds.every((id) => manifest.mcps.some((mcp) => mcpIds(mcp).includes(id) && mcp.enabled && !mcp.error))) throw new ComputerError(403, manifest.name + ': выбран недоступный MCP');
         return this.peerBinding(manifest, target, id, workspace);
       };
@@ -151,7 +168,7 @@ export class ComputerManager {
     if (value?.revision !== undefined && value.revision !== (previous.revision ?? 0)) throw new ComputerError(409, 'Выбор компьютеров уже изменился. Обновите настройки.');
     const selected = await this.selection(value, previous.id, previous);
     if (this.forSession(sessionId) !== previous) throw new ComputerError(409, 'Настройки чата изменились. Обновите список компьютеров.');
-    const binding = { ...previous, ...selected, revision: (previous.revision ?? 0) + 1 };
+    const binding = { id: previous.id, sessionId, ...selected, revision: (previous.revision ?? 0) + 1 };
     this.data.computerBindings[binding.id] = binding;
     for (const rule of this.allowed) if (rule.startsWith(binding.id + ':')) this.allowed.delete(rule);
     for (const [id, pending] of this.approvals) if (pending.sessionId === sessionId) this.respond(sessionId, id, { decision: 'deny', message: 'Выбор компьютеров изменился. Повторите действие с нужным Mac.' });
@@ -194,9 +211,31 @@ export class ComputerManager {
   tools(bindingId: string): ComputerTool[] {
     const binding = this.binding(bindingId);
     const targets = bindingTargets(binding);
-    // Keep generic schemas stable for an engine that cached tools/list before
-    // another Mac was added. Execution still checks that Mac's live permissions.
-    const builtins = binding.workspace === 'vps' ? [] : [...FILE_TOOLS, ...COMMAND_TOOLS].map((tool) => ({ ...tool, inputSchema: { ...tool.inputSchema, properties: { ...tool.inputSchema.properties, computerId: { type: 'string', description: 'ID from list_computers. Use the computer named by the user, or its current command/file default. No fallback to another Mac.' } } } }));
+    const vps = binding.workspace === 'vps';
+    const available = vps ? new Set(targets.flatMap((target) => {
+      const manifest = this.data.computers[target.computerId];
+      return manifest ? projectTools(manifest, target, 'vps') : [];
+    })) : [...FILE_TOOLS, ...COMMAND_TOOLS];
+    const builtins: ComputerTool[] = [...available].map((tool) => ({
+      ...tool,
+      inputSchema: {
+        ...tool.inputSchema,
+        properties: { ...tool.inputSchema.properties, computerId: { type: 'string', description: 'Selected Mac ID from list_computers. Never substitute a different computer.' } },
+        required: [...(tool.inputSchema.required ?? []), ...(vps ? ['computerId'] : [])],
+      },
+    }));
+    if (vps && builtins.length) builtins.push(TRANSFER_TOOL);
+    if (vps) {
+      // Some engines cache tools/list for the whole conversation. Dispatch only
+      // the built-ins below, with the same checks as a direct call.
+      builtins.push({
+        name: 'call_mac_tool',
+        description: 'Use a Mac tool granted after this chat started if missing from the cached tool list. Call list_computers with includeSchemas=true for allowed tools and their arguments.',
+        inputSchema: { type: 'object', properties: {
+          computerId: { type: 'string' }, toolName: { type: 'string' }, arguments: { type: 'object', additionalProperties: true },
+        }, required: ['computerId', 'toolName', 'arguments'] },
+      });
+    }
     return [...DISCOVERY_TOOLS, ...builtins, ...targets.flatMap((target) => this.mcps(binding, target).flatMap((mcp) => mcp.tools.map((tool) => ({ ...tool, name: this.forwardedName(binding, target, mcp.id, tool.name), description: '[' + (this.data.computers[target.computerId]?.name ?? target.computerId) + ' · ' + mcp.name + '] ' + (tool.description ?? tool.name) }))))];
   }
   pending(sessionId: string) { return [...this.approvals.values()].filter((item) => item.sessionId === sessionId).map((item) => item.request); }
@@ -249,18 +288,72 @@ export class ComputerManager {
     }
     return { action: 'accept', content };
   }
+  async transfer(sessionId: string, request: unknown, agentBinding?: ComputerBinding) {
+    const binding = this.forSession(sessionId);
+    if (!binding || binding.workspace !== 'vps') throw new ComputerError(403, 'Сначала подключите папку Mac к проекту на VPS');
+    if (agentBinding && binding !== agentBinding) throw new ComputerError(403, 'Подключение этого чата изменилось');
+    const body = request as Record<string, unknown> | null;
+    if (!body || typeof body.computerId !== 'string' || (body.direction !== 'to_mac' && body.direction !== 'to_vps') ||
+      typeof body.vpsPath !== 'string' || typeof body.macPath !== 'string' || !body.vpsPath.trim() || !body.macPath.trim() ||
+      [body.macPath, body.vpsPath].some((p) => p.length > 4096 || /[\x00-\x1f]/.test(p))) {
+      throw new ComputerError(400, 'Укажите Mac, направление и оба пути к файлам');
+    }
+    if (!agentBinding && body.revision !== (binding.revision ?? 0)) throw new ComputerError(409, 'Настройки чата изменились. Обновите список компьютеров.');
+    const spec: TransferSpec = { direction: body.direction, macPath: body.macPath, vpsPath: body.vpsPath };
+    const target = this.selected(binding, body.computerId);
+    if (!target.access || (spec.direction === 'to_mac' && target.access === 'read')) throw new ComputerError(403, 'Нет доступа для передачи файла в этом направлении');
+    const root = this.vpsFolder(sessionId);
+    if (!root || !path.isAbsolute(root)) throw new ComputerError(409, 'Рабочая папка чата на VPS недоступна');
+    // The form may still show the old project after the chat was moved in a different tab.
+    // The expected path is only a precondition. Never take the source/destination root from the client.
+    if (!agentBinding && body.expectedVpsCwd !== root) throw new ComputerError(409, 'Рабочая папка на VPS изменилась. Откройте форму заново.');
+    const manifest = this.manifest(target.computerId);
+    const local = { ...this.peerBinding(manifest, target, binding.id, 'vps'), sessionId, revision: binding.revision };
+    const peer = this.peers.get(target.computerId)!;
+    const mode = this.mode(sessionId);
+    const check = () => {
+      if (this.data.computerBindings[binding.id] !== binding || binding.sessionId !== sessionId || this.vpsFolder(sessionId) !== root ||
+        !this.owns(peer, target.computerId) || this.data.computers[target.computerId]?.disabled) {
+        throw new ComputerError(409, 'Изменилось подключение или рабочая папка. Передача отменена.');
+      }
+      this.peerBinding(this.manifest(target.computerId), target, binding.id, 'vps');
+      if (agentBinding && (this.interrupted.has(sessionId) || this.mode(sessionId) !== mode)) throw new ComputerError(409, 'Передача файла отменена');
+    };
+    if (agentBinding) {
+      check();
+      if (mode === 'plan' || mode === 'dontAsk') throw new ComputerError(403, 'Режим чата не разрешает передачу файла');
+      if (mode !== 'bypassPermissions' && mode !== 'auto') {
+        const mac = manifest.name + ' · ' + path.posix.resolve(target.cwd, spec.macPath);
+        const vps = 'VPS · ' + path.resolve(root, spec.vpsPath);
+        const description = spec.direction === 'to_mac' ? vps + ' → ' + mac : mac + ' → ' + vps;
+        const decision = await this.approval(sessionId, 'MCP', spec, 'Копирование файла · ' + description, false, target.computerId);
+        if (decision.decision === 'deny') throw new ComputerError(403, decision.message || 'Пользователь запретил передачу');
+      }
+    }
+    check();
+    try { return await transferFile(spec, root, local, peer, check); }
+    catch (error) {
+      if (error instanceof ComputerError) throw error;
+      throw new ComputerError(409, (error as Error).message);
+    }
+  }
   async call(bindingId: string, name: string, args: Record<string, unknown>, operationId: string): Promise<ToolResult> {
     const binding = this.binding(bindingId);
     if (!binding.sessionId) throw new ComputerError(403, 'Инструмент недоступен этому чату');
     if (name === 'list_computers') {
       const onVps = binding.workspace === 'vps';
       const computers = this.describe(binding).targets.map((target) => {
-        const info = onVps ? { computerId: target.computerId, name: target.name, online: target.online } : target;
+        const manifest = this.data.computers[target.computerId];
+        const tools = onVps && manifest ? projectTools(manifest, target, 'vps') : [];
+        const info = onVps && !tools.length ? { computerId: target.computerId, name: target.name, online: target.online } : target;
         const mcps = this.mcps(binding, target).map((mcp) => ({ id: mcp.id, name: mcp.name, tools: mcp.tools.length }));
-        return { ...info, mcps };
+        return { ...info, mcps, ...(tools.length ? { tools: [...tools.map((t) => t.name), 'transfer_file'] } : {}) };
       });
       const defaults = onVps ? { commands: 'vps', files: 'vps' } : { commands: binding.computerId, files: binding.fileComputerId ?? binding.computerId };
-      return textResult({ computers, workspace: binding.workspace, defaults });
+      const schemas = onVps && args.includeSchemas === true
+        ? [...FILE_TOOLS, ...COMMAND_TOOLS, TRANSFER_TOOL].filter((tool) => computers.some((mac) => mac.tools?.includes(tool.name)))
+        : undefined;
+      return textResult({ computers, workspace: binding.workspace, defaults, schemas, ...(onVps ? { vpsPath: this.vpsFolder(binding.sessionId) } : {}) });
     }
     if (name === 'list_mcp_tools') {
       const target = this.selected(binding, args.computerId);
@@ -268,14 +361,27 @@ export class ComputerManager {
       if (args.mcpId !== undefined && !mcps.length) throw new ComputerError(403, 'MCP не подключён к чату на этом Mac');
       return textResult({ computerId: target.computerId, name: this.data.computers[target.computerId]?.name, mcps });
     }
+    if (name === 'call_mac_tool' && binding.workspace === 'vps') {
+      const { toolName, computerId, arguments: input } = args;
+      if (![...FILE_TOOLS, ...COMMAND_TOOLS, TRANSFER_TOOL].some((tool) => tool.name === toolName) ||
+        typeof toolName !== 'string' || typeof computerId !== 'string' || !input || typeof input !== 'object' || Array.isArray(input)) {
+        throw new ComputerError(400, 'Укажите computerId, имя инструмента Mac и его аргументы');
+      }
+      name = toolName;
+      args = { ...input, computerId };
+    }
+    if (name === TRANSFER_TOOL.name) return textResult(await this.transfer(binding.sessionId, args, binding));
     const file = FILE_TOOLS.some((tool) => tool.name === name);
     const command = COMMAND_TOOLS.some((tool) => tool.name === name);
-    if (binding.workspace === 'vps' && (file || command)) throw new ComputerError(403, 'Файлы и команды этого чата находятся на VPS. Используйте инструменты рабочей папки сервера.');
+    if (binding.workspace === 'vps' && (file || command) && typeof args.computerId !== 'string') {
+      throw new ComputerError(403, 'Для папки на VPS используйте инструменты сервера. Для Mac укажите computerId.');
+    }
     let target: ComputerTarget;
     let localName = name;
     let input = args;
     if (file || command || name === 'call_mcp') {
       target = this.selected(binding, args.computerId, file);
+      if (binding.workspace === 'vps' && (file || command) && !target.access) throw new ComputerError(403, 'Файлы и команды этого чата находятся на VPS. Папка Mac не подключена.');
       if (name === 'call_mcp') {
         if (typeof args.computerId !== 'string' || typeof args.mcpId !== 'string' || typeof args.toolName !== 'string' || !args.arguments || typeof args.arguments !== 'object' || Array.isArray(args.arguments)) throw new ComputerError(400, 'Укажите computerId, mcpId, toolName и arguments');
         const mcp = this.mcps(binding, target).find((mcp) => mcpIds(mcp).includes(args.mcpId as string));

@@ -1,11 +1,11 @@
 import { forkPrompt } from '../lib/shared-chat';
 import { ComputerPicker, type ComputerChoice } from './ComputerPicker';
-import { defaultTarget, usesComputerFiles } from '../lib/computers';
+import { defaultTarget, needsMacGrant, usesComputerFiles } from '../lib/computers';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { api, ApiError } from '../lib/api';
 import { rememberNewChat, useStore } from '../lib/store';
 import { navigate, onSamePage, useRoute } from '../lib/router';
-import { pickModel, settingsForModel } from '../lib/engine';
+import { findModel, pickModel, settingsForModel } from '../lib/engine';
 import { handoff, toast } from '../lib/toast';
 import { ENGINE_NAMES, engineData, shortPath, uuid as makeUuid } from '../lib/format';
 import type { Bootstrap, EffortLevel, Engine, PermissionMode, SessionItem, SlashCommand } from '../lib/types';
@@ -151,9 +151,9 @@ export function NewChat({ onMenu, team, fork }: {
     if (sourceEngine && engines.includes(sourceEngine)) {
       pickEngine(sourceEngine);
       const available = engineData(boot, sourceEngine).models;
-      const match = available.find(m => m.value === (fork?.model ?? source?.lastModel));
-      if (match) {
-        setModel(match.value);
+      const requested = fork?.model ?? source?.lastModel;
+      if (findModel(available, requested)) {
+        setModel(requested);
         setEffort(undefined);
         setFast(false);
       }
@@ -326,6 +326,10 @@ export function NewChat({ onMenu, team, fork }: {
   }
 
   async function send(text: string, attachments: File[], newGoal?: GoalPatch): Promise<boolean> {
+    if (needsMacGrant(computer)) {
+      toast('Выберите права на папку или MCP для каждого подключаемого Mac', 'error');
+      return false;
+    }
     if (team && !team.key) {
       toast('Откройте проект команды заново', 'error');
       return false;
@@ -365,13 +369,13 @@ export function NewChat({ onMenu, team, fork }: {
         return false;
       }
       const outgoing = history ? forkPrompt(history.messages, text, !!source) : text;
+      const useFast = engine === 'claude' && !model ? fast : fast && supportsFast;
       const r = await api.post<{ id: string }>('/api/sessions', {
         cwd: dir,
         model,
         effort,
         permissionMode: mode,
-        // Codex validates fast mode against the chosen or default model.
-        fast: (engine === 'codex' ? fast && supportsFast : fast) || undefined,
+        fast: engine === 'claude' ? useFast : useFast || undefined,
         engine,
         computer,
         target: mac ? 'mac' : undefined,
@@ -391,7 +395,7 @@ export function NewChat({ onMenu, team, fork }: {
         files,
       });
       handoff.pending = { sessionId: r.id, uuid: msgUuid, text: outgoing, ...preview };
-      if (!mac && !macFiles) rememberNewChat(engine, dir, { model, effort, permissionMode: mode, fast: engine === 'codex' ? fast && supportsFast : fast });
+      if (!mac && !macFiles) rememberNewChat(engine, dir, { model, effort, permissionMode: mode, fast: useFast });
       navigate(`/s/${r.id}`);
       return true;
     } catch (err) {

@@ -7,6 +7,7 @@ const PRICES: [prefix: string, input: number, output: number, cacheRead: number]
   ['claude-mythos-5-1', 10, 50, 0.25],
   ['claude-fable-5', 10, 50, 1],
   ['claude-mythos-5', 10, 50, 1],
+  ['claude-opus-5-6', 4, 20, 0.2],
   ['claude-opus-5-5', 4, 20, 0.2],
   ['claude-opus-5', 5, 25, 0.5],
   ['claude-opus-4-8', 5, 25, 0.5],
@@ -32,7 +33,7 @@ const LONG: Record<string, [input: number, output: number, cacheRead: number]> =
 const FAMILY: [word: string, prefix: string][] = [
   ['fable', 'claude-fable-5-1'],
   ['mythos', 'claude-mythos-5-1'],
-  ['opus', 'claude-opus-5-5'],
+  ['opus', 'claude-opus-5-6'],
   ['sonnet', 'claude-sonnet-5-5'],
   ['haiku', 'claude-haiku-5-5'],
 ];

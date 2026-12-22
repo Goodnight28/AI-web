@@ -226,6 +226,7 @@ async function refreshManifest() {
         name: settings.name,
         platform: 'macos',
         rootlessMcp: true,
+        hybridWorkspace: true,
         roots: settings.roots,
         commands: settings.commands,
         mcps: items,
@@ -301,6 +302,7 @@ async function connect() {
         return {};
       }
       if (method === 'execute') return local.execute(params as Operation);
+      if (method === 'transfer') return local.transfer(params);
       if (method === 'disconnect') {
         disconnect();
         return {};
@@ -343,6 +345,7 @@ async function connect() {
   child.once('close', () => {
     current.close();
     if (connection !== child) return;
+    void local.closeTransfers().catch(showError);
     desktop.controller.invalidate();
     connection = undefined;
     peer = undefined;
@@ -385,6 +388,7 @@ function disconnect() {
   peer = undefined;
   child?.kill();
   current?.close();
+  void local?.closeTransfers().catch(showError);
   state = 'Отключён';
   publish();
 }
@@ -434,6 +438,7 @@ async function main() {
     name: config.name,
     platform: 'macos',
     rootlessMcp: true,
+    hybridWorkspace: true,
     roots: config.roots,
     commands: config.commands,
     mcps: [],

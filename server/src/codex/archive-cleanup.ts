@@ -8,6 +8,18 @@ type Deps = {
   server(id: string): Server | null;
 };
 
+// Closing the web runner only removes its local handlers. An app-server that
+// is still subscribed to the thread can reuse its previous MCP configuration.
+export async function detachIdleCodexThread(server: Server, id: string, closeIfIdle: () => boolean) {
+  const { thread } = await server.request('thread/read', { threadId: id, includeTurns: false }, 5000);
+  if (thread?.status?.type === 'notLoaded') return closeIfIdle();
+  if (thread?.ephemeral || thread?.status?.type !== 'idle') return false;
+  const goal = await server.request('thread/goal/get', { threadId: id }, 5000);
+  if (!goal || !('goal' in goal) || goal.goal?.status === 'active' || !closeIfIdle()) return false;
+  await server.request('thread/unsubscribe', { threadId: id }, 5000);
+  return true;
+}
+
 /** Detach idle archived sessions without affecting saved history or in-flight work. */
 export class ArchiveCleanup {
   private pending = new Map<string, Promise<void>>();
@@ -34,14 +46,11 @@ export class ArchiveCleanup {
     const safe = (r: ChatRunner | undefined) => !r || (r.engine === 'codex' && !r.busy && !r.hasBackgroundWork && !r.hasQueue && !r.state.pending.length && !r.state.compacting && !r.state.capacityRetry);
     const before = d.runner(id);
     if (!safe(before)) return;
-    const read = await server.request('thread/read', { threadId: id, includeTurns: false }, 5000);
-    if (read?.thread?.status?.type === 'notLoaded') { this.detached.set(id, server); return; }
-    if (read?.thread?.status?.type !== 'idle') return;
-    const goal = await server.request('thread/goal/get', { threadId: id }, 5000);
-    if (!goal || !('goal' in goal) || goal.goal?.status === 'active') return;
-    if (!d.archived(id) || d.server(id) !== server || d.runner(id) !== before || !safe(before)) return;
-    before?.close();
-    await server.request('thread/unsubscribe', { threadId: id }, 5000);
-    this.detached.set(id, server);
+    const detached = await detachIdleCodexThread(server, id, () => {
+      if (!d.archived(id) || d.server(id) !== server || d.runner(id) !== before || !safe(before)) return false;
+      before?.close();
+      return true;
+    });
+    if (detached) this.detached.set(id, server);
   }
 }

@@ -953,6 +953,21 @@ test('personal sidebar groups all team chats under one collapsible team section 
   );
 });
 
+test('a pinned Opus selection resolves to the same entry after a switch or fork', async () => {
+  const { findModel, pickModel } = await moduleOf('engine');
+  const { modelLabel, contextWindow } = await moduleOf('format');
+  const id = 'claude-opus-5-6';
+  const opus = { value: 'opus', pickerValue: id, resolvedModel: id, displayName: 'Opus 5.6' };
+  const previous = { value: 'claude-opus-5-5', supportsFastMode: true };
+  const models = [{ value: 'default', resolvedModel: id }, opus, previous];
+  assert.equal(findModel(models, 'opus'), opus);
+  assert.equal(findModel(models, opus.pickerValue), opus);
+  assert.equal(pickModel(models, id, previous.value), opus);
+  assert.equal(pickModel(models, previous.value, id), previous);
+  assert.equal(modelLabel(id), 'Opus 5.6');
+  assert.equal(contextWindow(id), 1_000_000);
+});
+
 test('Codex picker follows the server catalog, including new and unknown model IDs', async () => {
   const { codexModelLabel, EFFORT_LABELS, engineData, modelLabel } = await moduleOf('format');
   const models = [{ value: 'gpt-6.3-astra' }, { value: 'gpt-6.2-sol' }, { value: 'future-model' }];
